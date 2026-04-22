@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -33,7 +33,7 @@
 
   ***** END LICENSE BLOCK *****
 
- * 
+ *
  */
 
 #ifdef HAVE_CONFIG_H
@@ -45,7 +45,6 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <dlfcn.h>
-#include <dirent.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -67,13 +66,14 @@
 #include "clixon_cli_api.h"
 
 #include "cli_plugin.h"
-#include "cli_autocli.h"
 #include "cli_generate.h"
 #include "cli_common.h"
 #include "cli_handle.h"
 
 /* Command line options to be passed to getopt(3) */
-#define CLI_OPTS "+hVD:f:E:l:C:F:1a:u:d:m:qp:GLy:c:U:o:"
+#define CLI_OPTS "+hVD:f:E:l:C:F:1sa:u:d:m:qp:GLy:c:U:o:"
+
+static char *_restarg = NULL; /* what remains after options XXX just to avoid mem-leakage, try to fix wo global var */
 
 /*! Check if there is a CLI history file and if so dump the CLI histiry to it
  *
@@ -90,6 +90,7 @@ cli_history_load(clixon_handle h)
     char     *filename;
     FILE     *f = NULL;
     wordexp_t result = {0,}; /* for tilde expansion */
+    int       ret;
 
     /* Get history size from clixon option, if not use cligen default. */
     if (clicon_option_exists(h, "CLICON_CLI_HIST_SIZE"))
@@ -101,8 +102,8 @@ cli_history_load(clixon_handle h)
         goto done;
     if ((filename = clicon_option_str(h,"CLICON_CLI_HIST_FILE")) == NULL)
         goto ok; /* ignore */
-    if (wordexp(filename, &result, 0) < 0){
-        clixon_err(OE_UNIX, errno, "wordexp");
+    if ((ret = wordexp(filename, &result, 0)) != 0){
+        clixon_err(OE_UNIX, errno, "wordexp(%s) %d", filename, ret);
         goto done;
     }
     if ((f = fopen(result.we_wordv[0], "r")) == NULL){
@@ -123,7 +124,7 @@ cli_history_load(clixon_handle h)
     return retval;
 }
 
-/*! Start CLI history and load from file 
+/*! Start CLI history and load from file
  *
  * Just log if file does not exist or is not readable
  * @param[in]  h    Clixon handle
@@ -162,28 +163,28 @@ cli_history_save(clixon_handle h)
     return retval;
 }
 
-/*! Clean and close all state of cli process (but dont exit). 
+/*! Clean and close all state of cli process (but dont exit)
  *
- * Cannot use h after this 
+ * Cannot use h after this
  * @param[in]  h  Clixon handle
  */
 static int
 cli_terminate(clixon_handle h)
 {
-    cvec       *nsctx;
-    cxobj      *x;
+    cvec  *nsctx;
+    cxobj *x;
 
     if (clixon_exit_get() == 0)
         clixon_exit_set(1);
     if (clicon_data_get(h, "session-transport", NULL) == 0)
         clicon_rpc_close_session(h);
+    xml_exit(h);
     yang_exit(h);
     if ((nsctx = clicon_nsctx_global_get(h)) != NULL)
         cvec_free(nsctx);
     if ((x = clicon_conf_xml(h)) != NULL)
         xml_free(x);
-    clicon_data_cvec_del(h, "cli-edit-cvv");;
-    clicon_data_cvec_del(h, "cli-edit-filter");;
+    autocli_exit(h);
     xpath_optimize_exit();
     /* Delete all plugins, and RPC callbacks */
     clixon_plugin_module_exit(h);
@@ -192,8 +193,11 @@ cli_terminate(clixon_handle h)
 
     cli_history_save(h);
     cli_handle_exit(h);
+    clixon_debug_exit();
     clixon_err_exit();
     clixon_log_exit();
+    if (_restarg)
+        free(_restarg);
     return 0;
 }
 
@@ -242,8 +246,8 @@ cli_interactive(clixon_handle h)
     char         *cmd;
     char         *new_mode;
     cligen_result result;
-    int           ret;
     pt_head      *ph;
+    int           ret;
 
     /* Loop through all commands */
     while(!cligen_exiting(cli_cligen(h))) {
@@ -272,152 +276,6 @@ cli_interactive(clixon_handle h)
     return retval;
 }
 
-/*! Create pre-5.5 tree-refs for backward compatibility
- *
- * should probably be moved to clispec default 
- */
-static int
-autocli_trees_default(clixon_handle h)
-{
-    int         retval = -1;
-    cbuf       *cb = NULL;
-    int         mode = 0;
-    parse_tree *pt = NULL;
-    pt_head    *ph;
-
-    /* Create backward compatible tree: @datamodel */
-    if ((ph = cligen_ph_add(cli_cligen(h), "datamodel")) == NULL)
-        goto done;
-    if ((pt = pt_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "pt_new");
-        goto done;
-    }
-    if (clispec_parse_str(cli_cligen(h),
-                         "@basemodel, @remove:act-prekey, @remove:act-list, @remove:act-leafconst, @remove:ac-state;",
-                         "datamodel", NULL, pt, NULL) < 0)
-        goto done;
-    if (cligen_ph_parsetree_set(ph, pt) < 0)
-        goto done;
-
-    /* Create backward compatible tree: @datamodelshow */
-    if ((ph = cligen_ph_add(cli_cligen(h), "datamodelshow")) == NULL)
-        goto done;
-    if ((pt = pt_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "pt_new");
-        goto done;
-    }
-    if (clispec_parse_str(cli_cligen(h),
-                         "@basemodel, @remove:act-leafvar, @remove:ac-state;",
-                         "datamodelshow", NULL, pt, NULL) < 0)
-        goto done;
-    if (cligen_ph_parsetree_set(ph, pt) < 0)
-        goto done;
-    /* Create backward compatible tree: @datamodelstate */
-    if ((ph = cligen_ph_add(cli_cligen(h), "datamodelstate")) == NULL)
-        goto done;
-    if ((pt = pt_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "pt_new");
-        goto done;
-    }
-    if (clispec_parse_str(cli_cligen(h),
-                         "@basemodel, @remove:act-leafvar;",
-                         "datamodelstate", NULL, pt, NULL) < 0)
-        goto done;
-    if (cligen_ph_parsetree_set(ph, pt) < 0)
-        goto done;
-
-    /* Create new tree: @datamodelmode */
-    if ((ph = cligen_ph_add(cli_cligen(h), "datamodelmode")) == NULL)
-        goto done;
-    if ((pt = pt_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "pt_new");
-        goto done;
-    }
-    if ((cb = cbuf_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "cbuf_new");
-        goto done;
-    }
-    cprintf(cb, "@basemodel, @remove:act-prekey, @remove:act-leafconst, @remove:ac-state");
-    /* Check if container and list are allowed edit modes */
-    mode = 0;
-    if (autocli_edit_mode(h, "container", &mode) < 0)
-        goto done;
-    if (mode == 0)
-        cprintf(cb, ", @remove:act-container");
-    mode = 0;
-    if (autocli_edit_mode(h, "listall", &mode) < 0)
-        goto done;
-    if (mode == 0)
-        cprintf(cb, ", @remove:act-list");
-    mode = 0;
-    if (autocli_edit_mode(h, "list", &mode) < 0)
-        goto done;
-    if (mode == 0)
-        cprintf(cb, ", @remove:act-lastkey");
-    mode = 0;
-    if (autocli_edit_mode(h, "leaf", &mode) < 0)
-        goto done;
-    if (mode == 0)
-        cprintf(cb, ", @remove:ac-leaf");
-    cprintf(cb, ";");
-    if (clispec_parse_str(cli_cligen(h), cbuf_get(cb), "datamodelmode", NULL, pt, NULL) < 0)
-        goto done;
-    if (cligen_ph_parsetree_set(ph, pt) < 0)
-        goto done;
-    retval = 0;
- done:
-    if (cb)
-        cbuf_free(cb);
-    return retval;
-}
-
-/*! Generate autocli, ie if enabled, generate clispec from YANG and add to cligen parse-trees
- *
- * Generate clispec (basemodel) from YANG dataspec and add to the set of cligen trees 
- * This tree is referenced from the main CLI spec (CLICON_CLISPEC_DIR) using the 
- * "tree reference" syntax.
- *
- * @param[in]  h        Clixon handle
- * @retval     0        OK
- * @retval    -1        Error
- */
-static int
-autocli_start(clixon_handle h)
-{
-    int           retval = -1;
-    yang_stmt    *yspec;
-    int           enable = 0;
-
-    clixon_debug(CLIXON_DBG_CLI, "");
-    /* There is no single "enable-autocli" flag,
-     * but set 
-     *   <module-default>false</module-default> 
-     * with no rules:
-     *   <rule><operation>enable</operation>
-     * is disable
-     */
-    if (autocli_module(h, NULL, &enable) < 0)
-        goto done;
-    if (!enable){
-        clixon_debug(CLIXON_DBG_CLI, "Autocli not enabled (clixon-autocli)");
-        goto ok;
-    }
-    /* Init yang2cli */
-    if (yang2cli_init(h) < 0)
-        goto done;
-    yspec = clicon_dbspec_yang(h);
-    /* The actual generating call from yang to clispec for the complete yang spec, @basemodel */
-    if (yang2cli_yspec(h, yspec, AUTOCLI_TREENAME) < 0)
-        goto done;
-    /* XXX Create pre-5.5 tree-refs for backward compatibility */
-    if (autocli_trees_default(h) < 0)
-        goto done;
- ok:
-    retval = 0;
- done:
-    return retval;
-}
-
 /*! Split remaining argv/argc into [commands] and [-- <extra-options>]
  *
  * CLI command-line is: [options] [commands] [-- extra-options]"
@@ -427,7 +285,7 @@ autocli_start(clixon_handle h)
  * @þaram[in]  argc      Input commands after <options>
  * @þaram[in]  argv      Input commands after <options>
  * @þaram[in]  argv0     First command
- * @þaram[out] restcmd   Commands   
+ * @þaram[out] restcmd   Commands
  * @retval     0         OK
  * @retval    -1         Error
  */
@@ -486,7 +344,7 @@ rest_commands(clixon_handle h,
     int           nvec;
     int           i;
 
-    if ((vec = clicon_strsep(restarg, ";", &nvec)) == NULL)
+    if ((vec = clixon_strsep3(restarg, ";", &nvec)) == NULL)
         goto done;
     for (i=0; i<nvec; i++){
         v = vec[i];
@@ -519,10 +377,11 @@ usage(clixon_handle h,
             "\t-D <level> \tDebug level (see available levels below)\n"
             "\t-f <file> \tConfig-file\n"
             "\t-E <dir>  \tExtra configuration file directory\n"
-            "\t-l <s|e|o|n|f<file>> \tLog on (s)yslog, std(e)rr, std(o)ut, (n)one or (f)ile (stderr is default)\n"
+            "\t-l (s|e|o|n|f<file>) \tLog on (s)yslog, std(e)rr, std(o)ut, (n)one or (f)ile (stderr is default)\n"
             "\t-C <format>\tDump configuration options on stdout after loading. Format is xml|json|text\n"
             "\t-F <file> \tRead commands from file (default stdin)\n"
             "\t-1\t\tDo not enter interactive mode\n"
+            "\t-s\t\tDisable output scrolling\n"
             "\t-a UNIX|IPv4|IPv6\tInternal backend socket family\n"
             "\t-u <path|addr>\tInternal socket domain path or IP addr (see -a)\n"
             "\t-d <dir>\tSpecify plugin directory (default: %s)\n"
@@ -541,6 +400,7 @@ usage(clixon_handle h,
     fprintf(stderr, "Debug keys: ");
     clixon_debug_key_dump(stderr);
     fprintf(stderr, "\n");
+    cli_terminate(h);
     exit(1);
 }
 
@@ -559,7 +419,6 @@ main(int    argc,
     int            logclisyntax  = 0;
     int            help = 0;
     uint32_t       logdst = 0;
-    char          *restarg = NULL; /* what remains after options */
     yang_stmt     *yspec;
     struct passwd *pw;
     char          *str;
@@ -568,6 +427,7 @@ main(int    argc,
     size_t         cligen_buflen;
     size_t         cligen_bufthreshold;
     uint32_t       dbg=0;
+    uint32_t       dbgundef = 0;
     int            nr;
     int            config_dump;
     enum format_enum config_dump_format = FORMAT_XML;
@@ -587,7 +447,7 @@ main(int    argc,
     if (clixon_err_init(h) < 0)
         goto done;
 
-    /* Set username to clicon handle. Use in all communication to backend 
+    /* Set username to clicon handle. Use in all communication to backend
      * Note, can be overridden by -U
      */
     if ((pw = getpwuid(getuid())) == NULL){
@@ -601,7 +461,7 @@ main(int    argc,
     cligen_lexicalorder_set(cli_cligen(h), 1);
 
     /*
-     * First-step command-line options for help, debug, config-file and log, 
+     * First-step command-line options for help, debug, config-file and log,
      */
     optind = 1;
     opterr = 0;
@@ -610,7 +470,7 @@ main(int    argc,
         case 'h':
             /* Defer the call to usage() to later. Reason is that for helpful
                text messages, default dirs, etc, are not set until later.
-               But this means that we need to check if 'help' is set before 
+               But this means that we need to check if 'help' is set before
                exiting, and then call usage() before exit.
             */
             help = 1;
@@ -622,11 +482,15 @@ main(int    argc,
         case 'D' :  /* debug, if set here overrides option CLICON_DEBUG */
             /* Try first symbolic, then numeric match
              * Cant use yang_bits_map, too early in bootstrap, there is no yang */
-            if ((d = clixon_debug_str2key(optarg)) < 0 &&
-                sscanf(optarg, "%d", &d) != 1){
-                usage(h, argv[0]);
+            if ((d = clixon_debug_str2key(optarg)) < 0){
+                uint32_t u;
+                if (parse_uint32(optarg, &u, NULL) <= 0)
+                    dbgundef++;
+                else
+                    dbg |= u;
             }
-            dbg |= d;
+            else
+                dbg |= d;
             break;
         case 'f': /* config file */
             if (!strlen(optarg))
@@ -658,6 +522,7 @@ main(int    argc,
      */
     clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst?logdst:CLIXON_LOG_STDERR);
     clixon_debug_init(h, dbg);
+    xml_init(h);
     yang_init(h);
 
     /* Find, read and parse configfile */
@@ -692,6 +557,10 @@ main(int    argc,
             break;
         case '1' : /* Quit after reading database once - dont wait for events */
             once = 1;
+            break;
+        case 's' : /* Disable scrolling */
+            if (clicon_option_add(h, "CLICON_CLI_LINES_DEFAULT", "0") < 0)
+                goto done;
             break;
         case 'a': /* internal backend socket address family */
             if (clicon_option_add(h, "CLICON_SOCK_FAMILY", optarg) < 0)
@@ -770,8 +639,10 @@ main(int    argc,
     if (clixon_options_main_helper(h, dbg, logdst, __PROGRAM__) < 0)
         goto done;
     /* Split remaining argv/argc into <cmd> and <extra-options> */
-    if (options_split(h, argv0, argc, argv, &restarg) < 0)
+    if (options_split(h, argv0, argc, argv, &_restarg) < 0)
         goto done;
+    argc += optind;
+    argv -= optind;
 
     /* Init cligen buffers */
     cligen_buflen = clicon_option_int(h, "CLICON_CLI_BUF_START");
@@ -803,6 +674,9 @@ main(int    argc,
     if ((nr = clicon_option_int(h, "CLICON_LOG_STRING_LIMIT")) != 0)
         clixon_log_string_limit_set(nr);
 
+    /* Init event handler */
+    clixon_event_init(h);
+
     /* Setup signal handlers */
     if (cli_signal_init(h) < 0)
         goto done;
@@ -817,16 +691,36 @@ main(int    argc,
     if (clixon_plugin_module_init(h) < 0)
         goto done;
 
-#ifndef CLIXON_STATIC_PLUGINS
     {
         char *dir;
-        /* Load cli .so plugins before yangs are loaded (eg extension callbacks) and 
+        /* Load cli .so plugins before yangs are loaded (eg extension callbacks) and
          * before CLI is loaded by clispec_load below */
         if ((dir = clicon_cli_dir(h)) != NULL &&
             clixon_plugins_load(h, CLIXON_PLUGIN_INIT, dir, NULL) < 0)
             goto done;
     }
-#endif
+    /* If any debug flags were undefined, try again after all plugins may have loaded */
+    if (dbgundef){
+        int dbg0 = dbg;
+
+        opterr = 1;
+        optind = 1;
+        while ((c = getopt(argc, argv, CLI_OPTS)) != -1){
+            switch (c){
+            case 'D' :
+                /* May match extended debug flags not available previously */
+                if ((d = clixon_debug_str2key(optarg)) < 0){
+                    usage(h, argv[0]);
+                }
+                dbg |= d;
+                break;
+            default:
+                break;
+            }
+        }
+        if (dbg != dbg0)
+            clixon_debug_init(h, dbg);
+    }
     /* Print version, customized variant must wait for plugins to load */
     if (print_version){
         if (clixon_plugin_version_all(h, stdout) < 0)
@@ -879,19 +773,25 @@ main(int    argc,
     /* Add netconf yang spec, used as internal protocol */
     if (netconf_module_load(h) < 0)
         goto done;
-    /* Here all modules are loaded 
+    /* Here all modules are loaded
      * Compute and set canonical namespace context
      */
     if (xml_nsctx_yangspec(yspec, &nsctx_global) < 0)
         goto done;
     if (clicon_nsctx_global_set(h, nsctx_global) < 0)
         goto done;
-
-    /* Create autocli from YANG */
-    if (autocli_start(h) < 0)
-        goto done;
-
-    /* Initialize cli syntax. 
+    {
+        int enable;
+        /* Create autocli from YANG,
+           If not autocli enabled is true, you can start it later from a cli callback by calling autocli_start( h) */
+        if (autocli_enabled(h, &enable) < 0)
+            goto done;
+        if (!enable)
+            clixon_debug(CLIXON_DBG_CLI, "Autocli-enabled is false, skipping autocli generation");
+        else if (autocli_start(h) < 0)
+            goto done;
+    }
+    /* Initialize cli syntax.
      * Plugins have already been loaded by clixon_plugins_load above */
     if (clispec_load(h) < 0)
         goto done;
@@ -900,7 +800,7 @@ main(int    argc,
     if (clicon_option_exists(h, "CLICON_CLI_MODE"))
         if ((tmp = clicon_cli_mode(h)) != NULL)
             if (cli_set_syntax_mode(h, tmp) == 0) {
-                fprintf(stderr, "FATAL: Failed to set syntax mode '%s'\n", tmp);
+                fprintf(stderr, "FATAL: Failed to set syntax mode '%s' (not found)\n", tmp);
                 goto done;
             }
 
@@ -921,19 +821,19 @@ main(int    argc,
         cli_logsyntax_set(h, logclisyntax);
 
     /* Clixon hardcodes variable tie-breaks to non-terminals (2)
-     * There are cases in the autocli such as: 
+     * There are cases in the autocli such as:
      *    (<string regexp:"r1" | <string regexp:"r2"){ ... }
      *  where r1 and r2 are regexps that overlap.
-     * Alterntaive is to add "preference" keyword in the CLIgen syntax that overrides this.
-     * Note there may be terminal tiebreaks liuke this which would motivate a setting to "3"?
+     * Alternative is to add "preference" keyword in the CLIgen syntax that overrides this.
+     * Note there may be terminal tiebreaks like this which would motivate a setting to "3"?
      */
     cligen_preference_mode_set(cli_cligen(h), 2);
 
-    /* Call start function in all plugins before we go interactive 
+    /* Call start function in all plugins before we go interactive
      */
     if (clixon_plugin_start_all(h) < 0)
         goto done;
-    /* Explicit dump of config 
+    /* Explicit dump of config
      * (there is also debug dump below).
      */
     if (config_dump){
@@ -955,27 +855,31 @@ main(int    argc,
      */
     clicon_data_set(h, "session-transport", "cl:cli");
 
-    /* Launch interfactive event loop, 
+    /* Launch interfactive event loop,
      * unless options, in which case they are catched by clicon_argv_get/set */
-    if (restarg != NULL && strlen(restarg) && restarg[0] != '-'){
-        if (rest_commands(h, restarg) < 0)
+    if (_restarg != NULL && strlen(_restarg) && _restarg[0] != '-'){
+        if (rest_commands(h, _restarg) < 0)
             goto done;
     }
-
-    /* Go into event-loop unless -1 command-line */
-    if (!once){
-        retval = cli_interactive(h);
+    { /* Make a syslog of cli start but do not log on stderr or stdout */
+        uint16_t flags = clixon_logflags_get();
+        clixon_log_init(h, __PROGRAM__, LOG_INFO,
+                        flags & ~(CLIXON_LOG_STDERR|CLIXON_LOG_STDOUT));
+        clixon_log(h, LOG_NOTICE, "%s: %u Started", __PROGRAM__, getpid());
+        clixon_log_init(h, __PROGRAM__, LOG_INFO, flags);
     }
-    else
+    /* Go into event-loop unless -1 command-line */
+    if (once)
         retval = 0;
+    else
+        retval = cli_interactive(h);
   done:
-    if (restarg)
-        free(restarg);
-    /* Dont log terminate on stderr or stdout */
-    clixon_log_init(h, __PROGRAM__, LOG_INFO,
-                    clixon_logflags_get() & ~(CLIXON_LOG_STDERR|CLIXON_LOG_STDOUT));
-    clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
-    if (h)
+    if (h){
+        /* Dont log terminate on stderr or stdout */
+        clixon_log_init(h, __PROGRAM__, LOG_INFO,
+                        clixon_logflags_get() & ~(CLIXON_LOG_STDERR|CLIXON_LOG_STDOUT));
+        clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
         cli_terminate(h);
+    }
     return retval;
 }

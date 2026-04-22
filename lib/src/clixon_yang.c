@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -24,7 +24,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -91,6 +91,27 @@
 #include "clixon_yang_schema_mount.h"
 #include "clixon_yang_internal.h" /* internal included by this file only, not API */
 
+/* Context for matching an import by module name and capturing its prefix */
+struct import_mod_ctx {
+    const char *modname;
+    const char *prefix;
+};
+
+/* Callback for yang_imports_foreach_scope: match import by module name and capture prefix */
+static int
+import_match_module_cb(yang_stmt *yimport, void *arg)
+{
+    struct import_mod_ctx *c = arg;
+    yang_stmt *yprefix;
+
+    if (strcmp(c->modname, yang_argument_get(yimport)) != 0)
+        return 0;
+    if ((yprefix = yang_find(yimport, Y_PREFIX, NULL)) == NULL)
+        return 0;
+    c->prefix = yang_argument_get(yprefix);
+    return 1; /* stop */
+}
+
 #ifdef XML_EXPLICIT_INDEX
 static int yang_search_index_extension(clixon_handle h, yang_stmt *yext, yang_stmt *ys);
 #endif
@@ -98,7 +119,7 @@ static int yang_search_index_extension(clixon_handle h, yang_stmt *yext, yang_st
 /*
  * Local variables
  */
-/* Mapping between yang keyword string <--> clixon constants 
+/* Mapping between yang keyword string <--> clixon constants
  * Here is also the place where doc on some types store variables (cv)
  */
 static const map_str2int ykmap[] = {
@@ -171,20 +192,26 @@ static const map_str2int ykmap[] = {
     {"when",             Y_WHEN},
     {"yang-version",     Y_YANG_VERSION},
     {"yin-element",      Y_YIN_ELEMENT},
-    {"yang-specification", Y_SPEC}, /* XXX: NOTE NOT YANG STATEMENT, reserved
-                                       for top level spec */
+    /* Note from here not actual yang statements, but meta-yang for the implementation */
+    {"yang-mounts",      Y_MOUNTS},
+    {"yang-domain",      Y_DOMAIN},
+    {"yang-specification",Y_SPEC},
     {NULL,               -1}
 };
 
 /* XXX: Global variables, should really be on handle but not available in some cases */
+
 static map_ptr2ptr *_yang_when_map = NULL;
+static size_t       _yang_when_map_len = 0;
 static map_ptr2ptr *_yang_mymodule_map = NULL;
+static size_t       _yang_mymodule_map_len = 0;
 
 /* See option CLICON_YANG_USE_ORIGINAL */
 static int _yang_use_orig = 0;
 
 /* Forward static */
 static int yang_type_cache_free(yang_type_cache *ycache);
+static int uses_orig_ptr(enum rfc_6020 keyword);
 
 /* Access functions
  */
@@ -241,7 +268,7 @@ yang_argument_get(yang_stmt *ys)
     return ys->ys_argument;
 }
 
-/*! Set yang argument, not not copied
+/*! Set yang argument, not copied
  *
  * @param[in] ys   Yang statement node
  * @param[in] arg  Argument, note must be malloced
@@ -264,8 +291,8 @@ yang_argument_set(yang_stmt *ys,
  * @retval   -1    Error
  */
 int
-yang_argument_dup(yang_stmt *ys,
-                  char      *arg)
+yang_argument_dup(yang_stmt  *ys,
+                  const char *arg)
 {
     char *dup;
 
@@ -324,7 +351,7 @@ yang_cv_get(yang_stmt *ys)
  *
  * @param[in] ys  Yang statement node
  * @param[in] cv  cligen variable
- * @note: Frees on replace, not if cv is NULL. This is for some ys_cp/ys_dup cases, which means 
+ * @note: Frees on replace, not if cv is NULL. This is for some ys_cp/ys_dup cases, which means
  *        you need to free it explicitly to set it to NULL proper.
  */
 int
@@ -375,9 +402,9 @@ yang_cvec_set(yang_stmt *ys,
  * @retval    NULL  Error
  */
 cg_var *
-yang_cvec_add(yang_stmt    *ys,
+yang_cvec_add(yang_stmt   *ys,
               enum cv_type type,
-              char        *name)
+              const char  *name)
 {
     cg_var *cv;
     cvec   *cvv;
@@ -408,8 +435,8 @@ yang_cvec_add(yang_stmt    *ys,
  * @retval   -1     Error
  */
 int
-yang_cvec_rm(yang_stmt *ys,
-             char      *name)
+yang_cvec_rm(yang_stmt  *ys,
+             const char *name)
 {
     cvec   *cvv;
     cg_var *cv;
@@ -423,6 +450,47 @@ yang_cvec_rm(yang_stmt *ys,
             cvec_del(cvv, cv);
     }
     return 0;
+}
+
+/*! Get yang object reference count
+ *
+ * @param[in]  ys    Yang statement
+ * @retval     ref   Reference coun t
+ */
+int
+yang_ref_get(yang_stmt *ys)
+{
+    return ys->ys_ref;
+}
+
+/*! Increment yang object reference count with +1
+ *
+ * @param[in]  ys    Yang statement
+ * @retval     0
+ */
+int
+yang_ref_inc(yang_stmt *ys)
+{
+    ys->ys_ref++;
+    return 0;
+}
+
+/*! Decrement yang object reference count with -1
+ *
+ * @param[in]  ys    Yang statement
+ * @retval     0     Ok
+ * @retval    -1     Error
+ */
+int
+yang_ref_dec(yang_stmt *ys)
+{
+    int retval = -1;
+
+    if (ys->ys_ref > 0)
+        ys->ys_ref--;
+    retval = 0;
+    // done:
+    return retval;
 }
 
 /*! Get yang stmt flags, used for internal algorithms
@@ -477,15 +545,11 @@ yang_when_get(clixon_handle h,
               yang_stmt    *ys)
 {
     map_ptr2ptr *mp = _yang_when_map;
+    size_t       len = _yang_when_map_len;
 
-    if (mp == NULL){
-        clixon_log(h, LOG_WARNING, "when_map not defined, yang_init() not called?");
-        return NULL;
-    }
-    else {
-        if (yang_flag_get(ys, YANG_FLAG_WHEN) != 0x0 && mp != NULL)
-            return clixon_ptr2ptr(mp, ys);
-    }
+    if (yang_flag_get(ys, YANG_FLAG_WHEN) != 0x0 && mp != NULL)
+        return clixon_ptr2ptr(mp, len, ys);
+
     return NULL;
 }
 
@@ -503,18 +567,9 @@ yang_when_set(clixon_handle h,
               yang_stmt    *ywhen)
 {
     int          retval = -1;
-    map_ptr2ptr *mp = _yang_when_map;
-
-    if (mp == NULL){
-        clixon_log(h, LOG_WARNING, "when_map not defined, yang_init() not called?");
-        goto done;
-    }
-    else {
-        if (clixon_ptr2ptr(mp, ys) != NULL) {
-            clixon_err(OE_YANG, 0, "when pointer already set");
-            goto done;
-        }
-        if (clixon_ptr2ptr_add(&_yang_when_map, ys, ywhen) < 0)
+    /* Attach to this node; copies inherit via ys_cp_one. */
+    if (clixon_ptr2ptr(_yang_when_map, _yang_when_map_len, ys) == NULL) {
+        if (clixon_ptr2ptr_add(&_yang_when_map, &_yang_when_map_len, ys, ywhen) < 0)
             goto done;
         yang_flag_set(ys, YANG_FLAG_WHEN);
     }
@@ -533,8 +588,8 @@ yang_when_set(clixon_handle h,
  */
 int
 yang_when_xpath_get(yang_stmt *ys,
-                    char      **xpath,
-                    cvec      **nsc)
+                    char     **xpath,
+                    cvec     **nsc)
 {
     int        retval = -1;
     yang_stmt *ywhen;
@@ -558,8 +613,10 @@ yang_when_xpath_get(yang_stmt *ys,
  * Ie, for yang structures like: augment <path> { when <xpath>; ... }
  * Inserts new yang nodes at <path> with this special "when" struct (not yang node)
  * @param[in]  ys     Yang statement
- * @param[out] xpath  Free after use
- * @param[out] nsc    Free with cvec_free
+ * @param[out] xpath  XPath, free after use
+ * @param[out] nsc    Namespace context, free with cvec_free
+ * @retval     0      OK
+ * @retval    -1      Error
  */
 int
 yang_when_canonical_xpath_get(yang_stmt *ys,
@@ -683,15 +740,12 @@ yang_stmt*
 yang_mymodule_get(yang_stmt *ys)
 {
     map_ptr2ptr *mp = _yang_mymodule_map;
+    size_t       len = _yang_mymodule_map_len;
 
-    if (mp == NULL){
-        clixon_log(NULL, LOG_WARNING, "mymodule_map not defined, yang_init() not called?");
-        return NULL;
-    }
-    else if (yang_flag_get(ys, YANG_FLAG_MYMODULE) == 0x0)
+    if (yang_flag_get(ys, YANG_FLAG_MYMODULE) == 0x0)
         return NULL;
     else
-        return clixon_ptr2ptr(mp, ys);
+        return clixon_ptr2ptr(mp, len, ys);
 }
 
 /*! Set mymodule
@@ -708,16 +762,11 @@ yang_mymodule_set(yang_stmt *ys,
 {
     int          retval = -1;
     map_ptr2ptr *mp = _yang_mymodule_map;
+    size_t       len = _yang_mymodule_map_len;
 
-    if (mp == NULL){
-        clixon_log(NULL, LOG_WARNING, "mymodule_map not defined, yang_init() not called?");
-        goto done;
-    }
-    else {
-        if (clixon_ptr2ptr(mp, ys) == NULL) {
-            if (clixon_ptr2ptr_add(&_yang_mymodule_map, ys, ym) < 0)
-                goto done;
-        }
+    if (clixon_ptr2ptr(mp, len, ys) == NULL) {
+        if (clixon_ptr2ptr_add(&_yang_mymodule_map, &_yang_mymodule_map_len, ys, ym) < 0)
+            goto done;
     }
     yang_flag_set(ys, YANG_FLAG_MYMODULE);
     retval = 0;
@@ -842,12 +891,12 @@ yang_stats(yang_stmt    *yt,
  */
 yang_stmt *
 yspec_new(clixon_handle h,
-          char         *name)
+          const char   *name)
 {
     return yspec_new1(h, YANG_DOMAIN_TOP, name);
 }
 
-/*! Create new yang specification, addd as child to top-level yang_mounts
+/*! Create new yang specification, add as child to top-level yang_mounts
  *
  * @param[in] h      Clixon handle
  * @param[in] domain Yang domain
@@ -858,8 +907,8 @@ yspec_new(clixon_handle h,
  */
 yang_stmt *
 yspec_new1(clixon_handle h,
-           char         *domain,
-           char         *name)
+           const char   *domain,
+           const char   *name)
 {
     yang_stmt *ymounts;
     yang_stmt *ydomain;
@@ -884,43 +933,6 @@ yspec_new1(clixon_handle h,
     return NULL;
 }
 
-/*! Create or add a shared yspec
- *
- * @param[in]   h       Clixon handle
- * @param[in]   xpath   Mount xpath, saved in cvec
- * @param[in]   domain  YANG domain
- * @param[in]   domain  YANG spec name
- * @param[in]   yspec0  Input NULL if no previous shared exist, otherwise a shared yspec but new name
- * @retval      yspec1  New or (previously shared)
- * @retval      NULL    Error
- * @note yspec name used by concatenating domain and a unique number.
- */
-yang_stmt *
-yspec_new_shared(clixon_handle h,
-                 char         *xpath,
-                 char         *domain,
-                 char         *name,
-                 yang_stmt    *yspec0)
-{
-    yang_stmt *yspec1 = NULL;
-
-    if (yspec0 != NULL){ /* shared */
-        yspec1 = yspec0;
-    }
-    else {
-        if ((yspec1 = yspec_new1(h, domain, name)) == NULL)
-            goto done;
-        yang_flag_set(yspec1, YANG_FLAG_SPEC_MOUNT);
-        clixon_debug(CLIXON_DBG_YANG, "new yang-spec: %p", yspec1);
-    }
-    if (yang_cvec_add(yspec1, CGV_STRING, xpath) < 0){
-        yspec1 = NULL;
-        goto done;
-    }
- done:
-    return yspec1;
-}
-
 /*! Create new yang domain
  *
  * @param[in] h       Clixon handle
@@ -930,7 +942,7 @@ yspec_new_shared(clixon_handle h,
  */
 yang_stmt *
 ydomain_new(clixon_handle h,
-            char         *domain)
+            const char   *domain)
 {
     yang_stmt *ymounts;
     yang_stmt *ydomain;
@@ -962,7 +974,7 @@ ydomain_new(clixon_handle h,
  * @retval    ys    New yang-stmt. Free with ys_free()
  * @retval    NULL  Error
  */
-static yang_stmt *
+static void* // yang_stmt *
 ys_new_sz(enum rfc_6020 keyw,
           size_t        sz)
 {
@@ -992,8 +1004,8 @@ ys_new(enum rfc_6020 keyw)
 }
 
 /*! Free a single yang statement, dont remove children, called after children freed
- * 
- * @param[in]  ys   Yang node to remove 
+ *
+ * @param[in]  ys   Yang node to remove
  * @param[in]  self Free own node including child vector
  * @retval     0    OK
  * @retval    -1    Error
@@ -1043,6 +1055,18 @@ ys_free1(yang_stmt *ys,
         if (ys->ys_filename)
             free(ys->ys_filename);
         break;
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+    case Y_CONTAINER:
+        if (ys->ys_nopres_cache)
+            xml_free(ys->ys_nopres_cache);
+        break;
+#endif
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+    case Y_SPEC:
+        if (ys->ys_nscache)
+            free(ys->ys_nscache);
+        break;
+#endif
     default:
         break;
     }
@@ -1053,7 +1077,7 @@ ys_free1(yang_stmt *ys,
     return 0;
 }
 
-/*! Remove child i from parent yp (dont free) 
+/*! Remove child i from parent yp (dont free)
  *
  * @param[in]  yp   Parent node
  * @param[in]  i    Order of child to remove
@@ -1100,21 +1124,18 @@ ys_prune_self(yang_stmt *ys)
     int        retval = -1;
     yang_stmt *yp;
     yang_stmt *yc;
-    int        i;
     int        inext;
 
     if ((yp = yang_parent_get(ys)) != NULL){
-        i = 0;
         inext = 0;
         /* Find order of ys in child-list */
         while ((yc = yn_iter(yp, &inext)) != NULL) {
             if (ys == yc)
                 break;
-            i++;
         }
         if (yc != NULL){
             assert(yc == ys);
-            ys_prune(yp, i);
+            ys_prune(yp, inext-1);
         }
     }
     retval = 0;
@@ -1122,7 +1143,7 @@ ys_prune_self(yang_stmt *ys)
     return retval;
 }
 
-/*! Free all yang children tree recursively 
+/*! Free all yang children tree recursively
  *
  * @param[in]  ys   Yang node to its children recursively
  */
@@ -1144,7 +1165,7 @@ ys_freechildren(yang_stmt *ys)
     return 0;
 }
 
-/*! Free a yang statement tree recursively 
+/*! Free a yang statement tree recursively
  *
  * @param[in]  ys   Yang node to remove and all its children recursively
  * @note does not remove yang node from tree
@@ -1154,12 +1175,17 @@ ys_freechildren(yang_stmt *ys)
 int
 ys_free(yang_stmt *ys)
 {
-    ys_freechildren(ys);
-    ys_free1(ys, 1);
+    if (yang_ref_get(ys) > 0){
+        yang_ref_dec(ys);
+    }
+    else {
+        ys_freechildren(ys);
+        ys_free1(ys, 1);
+    }
     return 0;
 }
 
-/*! Allocate larger yang statement vector adding empty field last 
+/*! Allocate larger yang statement vector adding empty field last
  */
 static int
 yn_realloc(yang_stmt *yn)
@@ -1171,6 +1197,11 @@ yn_realloc(yang_stmt *yn)
         return -1;
     }
     yn->ys_stmt[yn->ys_len - 1] = NULL; /* init field */
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+    if (yn->ys_keyword == Y_SPEC && yn->ys_nscache){         /* Clear cache */
+        yspec_nscache_clear(yn);
+    }
+#endif
     return 0;
 }
 
@@ -1198,19 +1229,21 @@ static int
 uses_orig_ptr(enum rfc_6020 keyword)
 {
     return
-        //        keyword == Y_CONFIG // NO (test_openconfig.sh) + refine
+        // keyword == Y_CONFIG // NO (test_openconfig.sh) + refine
         // keyword == Y_DEFAULT // NO (test_augment.sh) + refine
         keyword == Y_DESCRIPTION // XXX refine
         || keyword == Y_ENUM // children
         || keyword == Y_ERROR_APP_TAG
         || keyword == Y_ERROR_MESSAGE
         || keyword == Y_FRACTION_DIGITS
+        // || keyword == Y_IF_FEATURE // XXX refine
         // || keyword ==  Y_KEY // NO
         || keyword == Y_LENGTH // children
         || keyword == Y_MANDATORY // XXX refine
         || keyword == Y_MAX_ELEMENTS // XXX refine
         || keyword == Y_MIN_ELEMENTS // XXX refine
         || keyword == Y_MODIFIER
+        // || keyword == Y_MUST // XXX refine
         || keyword == Y_ORDERED_BY
         || keyword == Y_PATH
         || keyword == Y_PATTERN // children
@@ -1254,7 +1287,6 @@ ys_cp_one(yang_stmt *ynew,
 
     sz = sizeof(*yold);
     memcpy(ynew, yold, sz);
-    yang_flag_reset(ynew, YANG_FLAG_WHEN); /* Dont inherit WHENs */
     ynew->ys_parent = NULL;
     if (yold->ys_stmt)
         if ((ynew->ys_stmt = calloc(yold->ys_len, sizeof(yang_stmt *))) == NULL){
@@ -1287,9 +1319,21 @@ ys_cp_one(yang_stmt *ynew,
         if (yang_typecache_get(yold)) /* Dont copy type cache, use only original */
             yang_typecache_set(ynew, NULL);
         break;
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+    case Y_CONTAINER:
+        yold->ys_nopres_cache = NULL;
+        break;
+#endif
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+    case Y_SPEC:
+        yold->ys_nscache = NULL;
+        break;
+#endif
     default:
         break;
     }
+    if (yang_flag_get(ynew, YANG_FLAG_WHEN) != 0x0)
+        yang_when_set(NULL, ynew, yang_when_get(NULL, yold));
     if (yang_flag_get(yold, YANG_FLAG_MYMODULE) != 0x0)
         yang_mymodule_set(ynew, yang_mymodule_get(yold));
     retval = 0;
@@ -1301,6 +1345,8 @@ ys_cp_one(yang_stmt *ynew,
  *
  * @param[in] ynew  New empty (but created) yang statement (to)
  * @param[in] yold  Old existing yang statement (from)
+ * @param[in] orig  Set an orig pointer from the new object to the existing
+ * @param[in] mini  Create a reduced yang object relying on the orig-pointer
  * @retval    0     OK
  * @retval   -1     Error
  * @code
@@ -1310,9 +1356,11 @@ ys_cp_one(yang_stmt *ynew,
  * @endcode
  * @see ys_replace
  */
-int
+static int
 ys_cp(yang_stmt *ynew,
-      yang_stmt *yold)
+      yang_stmt *yold,
+      int        orig,
+      int        mini)
 {
     int        retval = -1;
     int        i;
@@ -1322,14 +1370,15 @@ ys_cp(yang_stmt *ynew,
 
     if (ys_cp_one(ynew, yold) < 0)
         goto done;
+    yang_orig_set(ynew, yold); /* 2: set pointer to original object */
     for (i=0,j=0; i<yold->ys_len; i++){
         yco = yold->ys_stmt[i];
-        if (_yang_use_orig &&
+        if (orig && /* 3: skip some sub-objects */
             uses_orig_ptr(yang_keyword_get(yco))) {
             ynew->ys_len--;
             continue;
         }
-        if ((ycn = ys_dup(yco)) == NULL)
+        if ((ycn = ys_dup(yco, orig, mini)) == NULL)
             goto done;
          ynew->ys_stmt[j++] = ycn;
         ycn->ys_parent = ynew;
@@ -1341,27 +1390,41 @@ ys_cp(yang_stmt *ynew,
 
 /*! Create a new yang node and copy the contents recursively from the original.  *
  *
- * @param[in] old  Old existing yang statement (from)
- * @retval    NULL Error
- * @retval    nw   New created yang statement
- * @retval    0     OK
- * @retval   -1     Error
+ * Also note a back-pointer is set to the original object, which means it is not a
+ * complete stand-alone new yang-object
+ * The orig + mini flags alter a regular duplication as follows:
+ * 1) mini: Allocate a reduced object: yang_stmt_mini and set YANG_FLAG_MINI flag
+ * 2) orig: Set back pointer to original object
+ * 3) orig: Skip some sub-objects as given by uses_orig_ptr()
+ * @param[in] old   Old existing yang statement (from)
+ * @param[in] orig  Set an orig pointer from the new object to the existing, see CLICON_YANG_USE_ORIGINAL
+ * @param[in] mini  Create a reduced yang object relying on the orig-pointer
+ * @retval    nw    New created yang object
+ * @retval    NULL  Error
  * This may involve duplicating strings, etc.
  * The new yang tree needs to be freed by ys_free().
- * The parent of new is NULL, it needs to be explicityl inserted somewhere
+ * The parent of new is NULL, it needs to be explicitly inserted somewhere
+ *     orig + mini  (uses / augment)
+ *    orig + !mini (refine / deviate)
+ *   !orig + !mini (replace? but unsure this is used)
+ *   !orig + mini (does not make sense)
+ * @note Special case if leaf->default. Then do not allocate a mini object since leaf->cv stores default value, ie
+ *       if default is refined (non-mini), leaf also needs to be non-mini
  */
 yang_stmt *
-ys_dup(yang_stmt *old)
+ys_dup(yang_stmt *yold,
+       int        orig,
+       int        mini)
 {
-    yang_stmt *nw;
+    yang_stmt    *ynew;
 
-    if ((nw = ys_new(old->ys_keyword)) == NULL)
+    if ((ynew = ys_new(yold->ys_keyword)) == NULL)
         return NULL;
-    if (ys_cp(nw, old) < 0){
-        ys_free(nw);
+    if (ys_cp(ynew, yold, orig, mini) < 0){
+        ys_free(ynew);
         return NULL;
     }
-    return nw;
+    return ynew;
 }
 
 /*! Replace yold with ynew (insert ynew at the exact place of yold). Keep yold pointer as-is.
@@ -1388,7 +1451,7 @@ ys_replace(yang_stmt *yorig,
     /* Remove old yangs all children */
     ys_freechildren(yorig);
     ys_free1(yorig, 0); /* Remove all in yold except the actual object */
-    if (ys_cp(yorig, yfrom) < 0)
+    if (ys_cp(yorig, yfrom, 0, 0) < 0)
         goto done;
     yorig->ys_parent = yp;
     retval = 0;
@@ -1437,12 +1500,13 @@ yn_insert1(yang_stmt *ys_parent,
  * @param[in] yparent   yang statement whose children are iterated
  * @param[in,out] inext Iterator, or 0 on init
  * @code
- *   yang_stmt *yprev;
+ *   yang_stmt *ynext;
  *   int inext = 0;
  *   while ((ynext = yn_iter(yparent, &inext)) != NULL) {
  *     ...ynext...
  *   }
  * @endcode
+ * @note  NULL children are skipped, which means inext may increment by more than 1
  */
 yang_stmt *
 yn_iter(yang_stmt *yparent,
@@ -1466,14 +1530,17 @@ yn_iter(yang_stmt *yparent,
 /*! Find first child yang_stmt with matching keyword and argument
  *
  * Find child given keyword and argument.
- * Special case: look in imported INPUTs as well (for (sub)modules.
+ * Special case: look in imported INPUTs as well for (sub)modules.
  * This could need an optimized lookup, especially the INPUT case.
  * Most common use for the special case, ie in openconfig, is grouping and identity
+ * Note also in the case of the use-orig optimization that uses the child of
+ * the original if that exists rather than the actual child.
  * @param[in]  yn         Yang node, current context node.
  * @param[in]  keyword    if 0 match any keyword. Actual type: enum rfc_6020
  * @param[in]  argument   String compare w argument. if NULL, match any.
  * @retval     ys         Yang statement, if any
  * @see yang_find_datanode
+ * @note  There is a special case for submodules that need a recursion flag YANG_FLAG_FIND
  */
 yang_stmt *
 yang_find(yang_stmt  *yn,
@@ -1488,23 +1555,25 @@ yang_find(yang_stmt  *yn,
     yang_stmt *yspec;
     yang_stmt *ym;
     yang_stmt *yorig;
+    char      *arg;
 
-    if (_yang_use_orig &&
-        (yorig = yang_orig_get(yn)) != NULL &&
-        uses_orig_ptr(keyword)){
-        return yang_find(yorig, keyword, argument);
-    }
+    /* Recursion check */
+    if (yang_flag_get(yn, YANG_FLAG_FIND) != 0x0)
+        return NULL;
+    yang_flag_set(yn, YANG_FLAG_FIND);
     for (i=0; i<yn->ys_len; i++){
         ys = yn->ys_stmt[i];
         if (keyword == 0 || ys->ys_keyword == keyword){
             if (argument == NULL ||
-                (ys->ys_argument && strcmp(argument, ys->ys_argument) == 0)){
+                ((arg = yang_argument_get(ys)) != NULL && strcmp(arg, argument) == 0)) {
                 yret = ys;
                 break;
             }
         }
         /* Special case: if not match and yang node is module or submodule, extend
-         * search to include submodules 
+         * search to include submodules
+         * It would be nice to get rid of this special case, and then also remove
+         * the YANG_FLAG_FIND mechanism
          */
         if (yretsub == NULL &&
             yang_keyword_get(ys) == Y_INCLUDE &&
@@ -1518,6 +1587,17 @@ yang_find(yang_stmt  *yn,
             }
         }
     }
+
+    if (yret == NULL || yang_flag_get(yret, YANG_FLAG_REFINE)==0x0){
+        if (_yang_use_orig &&
+            (yorig = yang_orig_get(yn)) != NULL &&
+            uses_orig_ptr(keyword)){
+            yret = yang_find(yorig, keyword, argument);
+            yang_flag_reset(yn, YANG_FLAG_FIND);
+            return yret;
+        }
+    }
+    yang_flag_reset(yn, YANG_FLAG_FIND);
     return yret?yret:yretsub;
 }
 
@@ -1530,19 +1610,41 @@ yang_find(yang_stmt  *yn,
  *
  * @see yang_find   Looks for any node
  * @note May deviate from RFC since it explores choice/case not just return it.
- * XXX: differentiate between not found and error
  */
 yang_stmt *
-yang_find_datanode(yang_stmt *yn,
-                   char      *argument)
+yang_find_datanode(yang_stmt  *yn,
+                   const char *argument)
+{
+    return yang_find_datanode_ns(yn, argument, NULL);
+}
+
+/*! Find child data node (container, leaf, list, leaf-list) with matching argument  and namespace
+ *
+ * @param[in]  yn         Yang node, current context node.
+ * @param[in]  argument   Argument that child should match with
+ * @param[in]  namespace  Matching namespace, if NULL first
+ * @retval     ymatch     Matching child
+ * @retval     NULL       No match or error
+ *
+ * @see yang_find   Looks for any node
+ * @note May deviate from RFC since it explores choice/case not just return it.
+ * XXX: differentiate between not found and error
+ */
+
+yang_stmt *
+yang_find_datanode_ns(yang_stmt  *yn,
+                      const char *argument,
+                      const char *namespace)
 {
     yang_stmt *ys = NULL;
     yang_stmt *yc = NULL;
     yang_stmt *yspec;
     yang_stmt *ysmatch = NULL;
     char      *name;
+    char      *ns;
     int        inext;
     int        inext2;
+    char      *arg;
 
     inext = 0;
     while ((ys = yn_iter(yn, &inext)) != NULL){
@@ -1550,10 +1652,10 @@ yang_find_datanode(yang_stmt *yn,
             inext2 = 0;
             while ((yc = yn_iter(ys, &inext2)) != NULL){
                 if (yang_keyword_get(yc) == Y_CASE) /* Look for its children */
-                    ysmatch = yang_find_datanode(yc, argument);
+                    ysmatch = yang_find_datanode_ns(yc, argument, namespace);
                 else
                     if (yang_datanode(yc)){
-                        if (yc->ys_argument && strcmp(argument, yc->ys_argument) == 0)
+                        if ((arg = yang_argument_get(yc)) != NULL && strcmp(arg, argument) == 0)
                             ysmatch = yc;
                     }
                 if (ysmatch)
@@ -1562,15 +1664,21 @@ yang_find_datanode(yang_stmt *yn,
         } /* Y_CHOICE */
         else if (yang_keyword_get(ys) == Y_INPUT ||
                  yang_keyword_get(ys) == Y_OUTPUT){ /* Look for its children */
-            if ((ysmatch = yang_find_datanode(ys, argument)) != NULL)
+            if ((ysmatch = yang_find_datanode_ns(ys, argument, namespace)) != NULL)
                 break;
         }
         else if (yang_datanode(ys)){
             if (argument == NULL)
                 ysmatch = ys;
-            else
-                if (ys->ys_argument && strcmp(argument, ys->ys_argument) == 0)
+            else if ((arg = yang_argument_get(ys)) != NULL && strcmp(arg, argument) == 0){
+                if (namespace == NULL)
                     ysmatch = ys;
+                else {
+                    if ((ns = yang_find_mynamespace(ys)) != NULL &&
+                        strcmp(namespace, ns) == 0)
+                        ysmatch = ys;
+                }
+            }
             if (ysmatch)
                 goto done; // maybe break?
         }
@@ -1586,7 +1694,7 @@ yang_find_datanode(yang_stmt *yn,
             if (yang_keyword_get(ys) == Y_INCLUDE){
                 name = yang_argument_get(ys);
                 yc = yang_find_module_by_name(yspec, name);
-                if ((ysmatch = yang_find_datanode(yc, argument)) != NULL)
+                if ((ysmatch = yang_find_datanode_ns(yc, argument, namespace)) != NULL)
                     break;
             }
         }
@@ -1604,21 +1712,23 @@ yang_find_datanode(yang_stmt *yn,
  * @see yang_abs_schema_nodeid  Top level function
  */
 yang_stmt *
-yang_find_schemanode(yang_stmt *yn,
-                     char      *argument)
+yang_find_schemanode(yang_stmt  *yn,
+                     const char *argument)
 {
     yang_stmt *ys = NULL;
     yang_stmt *yc = NULL;
     yang_stmt *yspec;
     yang_stmt *ysmatch = NULL;
     char      *name;
-    int        i, j;
+    char      *arg;
+    int        i;
+    int        j;
 
     for (i=0; i<yn->ys_len; i++){
         ys = yn->ys_stmt[i];
         if (yang_keyword_get(ys) == Y_CHOICE){
             /* First check choice itself */
-            if (ys->ys_argument && strcmp(argument, ys->ys_argument) == 0){
+            if ((arg = yang_argument_get(ys)) != NULL && argument && strcmp(arg, argument) == 0){
                 ysmatch = ys;
                 goto match;
             }
@@ -1631,9 +1741,10 @@ yang_find_schemanode(yang_stmt *yn,
                     if (yang_schemanode(yc)){
                         if (argument == NULL)
                             ysmatch = yc;
-                        else
-                            if (yc->ys_argument && strcmp(argument, yc->ys_argument) == 0)
+                        else{
+                            if ((arg = yang_argument_get(yc)) != NULL && strcmp(arg, argument) == 0)
                                 ysmatch = yc;
+                        }
                     }
                 if (ysmatch)
                     goto match;
@@ -1641,14 +1752,14 @@ yang_find_schemanode(yang_stmt *yn,
         } /* Y_CHOICE */
         else
             if (yang_schemanode(ys)){
-                if (strcmp(argument, "input") == 0 && yang_keyword_get(ys) == Y_INPUT)
+                if (argument == NULL)
+                    ysmatch = ys;
+                else if (strcmp(argument, "input") == 0 && yang_keyword_get(ys) == Y_INPUT)
                     ysmatch = ys;
                 else if (strcmp(argument, "output") == 0 && yang_keyword_get(ys) == Y_OUTPUT)
                     ysmatch = ys;
-                else if (argument == NULL)
-                    ysmatch = ys;
                 else
-                    if (ys->ys_argument && strcmp(argument, ys->ys_argument) == 0)
+                    if ((arg = yang_argument_get(ys)) != NULL && strcmp(arg, argument) == 0)
                         ysmatch = ys;
                 if (ysmatch)
                     goto match;
@@ -1726,11 +1837,13 @@ yang_find_mynamespace(yang_stmt *ys)
 
     if (ys_real_module(ys, &ymod) < 0)
         goto done;
-    if ((ynamespace = yang_find(ymod, Y_NAMESPACE, NULL)) == NULL){
-        clixon_err(OE_YANG, ENOENT, "No namespace found for module %s", yang_argument_get(ymod));
-        goto done;
+    if (ymod){
+        if ((ynamespace = yang_find(ymod, Y_NAMESPACE, NULL)) == NULL){
+            clixon_err(OE_YANG, ENOENT, "No namespace found for module %s", yang_argument_get(ymod));
+            goto done;
+        }
+        ns = yang_argument_get(ynamespace);
     }
-    ns = yang_argument_get(ynamespace);
  done:
     return ns;
 }
@@ -1757,9 +1870,9 @@ yang_find_mynamespace(yang_stmt *ys)
  * @see yang_find_module_by_namespace
  */
 int
-yang_find_prefix_by_namespace(yang_stmt *ys,
-                              char      *ns,
-                              char     **prefix)
+yang_find_prefix_by_namespace(yang_stmt  *ys,
+                              const char *ns,
+                              char      **prefix)
 {
     int        retval = -1;
     yang_stmt *my_ymod; /* My module */
@@ -1770,24 +1883,44 @@ yang_find_prefix_by_namespace(yang_stmt *ys,
     yang_stmt *yimport;
     yang_stmt *yprefix;
     int        inext;
+    yang_stmt *yscope; /* lexical origin */
+    yang_stmt *yinst;  /* instantiated node */
+    char      *scope_ns;
+    char      *scope_prefix;
+    struct import_mod_ctx ctx;
 
     clixon_debug(CLIXON_DBG_YANG | CLIXON_DBG_DETAIL, "namespace %s", ns);
     if (prefix == NULL){
         clixon_err(OE_YANG, EINVAL, "prefix is NULL");
         goto done;
     }
-    /* First check if namespace is my own module */
-    myns = yang_find_mynamespace(ys);
+    yscope = yang_orig_get(ys) ? yang_orig_get(ys) : ys;
+    yinst = ys;
+    /* First check if namespace is my own module (instantiated) */
+    if ((myns = yang_find_mynamespace(yinst)) == NULL)
+        goto done;
     if (strcmp(myns, ns) == 0){
-        *prefix = yang_find_myprefix(ys); /* or NULL? */
+        *prefix = yang_find_myprefix(yinst); /* or NULL? */
         goto found;
     }
+    /* Then check lexical origin module (eg grouping from another module) */
+    if (yscope != yinst){
+        if ((scope_ns = yang_find_mynamespace(yscope)) == NULL)
+            goto done;
+        if (strcmp(scope_ns, ns) == 0){
+            scope_prefix = yang_find_myprefix(yscope);
+            if (scope_prefix == NULL)
+                goto done;
+            *prefix = scope_prefix;
+            goto found;
+        }
+    }
     /* Next, find namespaces in imported modules */
-    yspec = ys_spec(ys);
+    yspec = ys_spec(yscope);
     if ((ymod = yang_find_module_by_namespace(yspec, ns)) == NULL)
         goto notfound;
     modname = yang_argument_get(ymod);
-    my_ymod = ys_module(ys);
+    my_ymod = ys_module(yinst);
     /* Loop through import statements to find a match with ymod */
     inext = 0;
     while ((yimport = yn_iter(my_ymod, &inext)) != NULL) {
@@ -1797,6 +1930,17 @@ yang_find_prefix_by_namespace(yang_stmt *ys,
             *prefix = yang_argument_get(yprefix);
             goto found;
         }
+    }
+    /* If not found, also check lexical module/import scope upwards */
+    ctx.modname = modname;
+    ctx.prefix = NULL;
+    if (yang_imports_foreach_scope(yscope, yspec,
+                                   import_match_module_cb,
+                                   &ctx) < 0)
+        goto done;
+    if (ctx.prefix){
+        *prefix = (char*)ctx.prefix;
+        goto found;
     }
  notfound:
     retval = 0; /* not found */
@@ -1822,14 +1966,14 @@ yang_find_prefix_by_namespace(yang_stmt *ys,
  *    if ((found = yang_find_namespace_by_prefix(ys, "ex", &ns)) < 0)
  *      err;
  *    if (found)
- *      // use ns *    
+ *      // use ns *
  * @endcode
  * @see yang_find_module_by_prefix
  */
 int
-yang_find_namespace_by_prefix(yang_stmt *ys,
-                              char      *prefix,
-                              char     **ns)
+yang_find_namespace_by_prefix(yang_stmt  *ys,
+                              const char *prefix,
+                              char      **ns)
 {
     int        retval = -1;
     yang_stmt *ym;
@@ -2049,7 +2193,7 @@ yang_order(yang_stmt *y)
     while (yang_keyword_get(yp) == Y_CASE || yang_keyword_get(yp) == Y_CHOICE)
         yp = yp->ys_parent;
 
-    /* XML nodes with yang specs that are children of modules are special - 
+    /* XML nodes with yang specs that are children of modules are special -
      * In clixon, they are seen as an "implicit" container where the XML can come from different
      * modules. The order must therefore be global among yang top-symbols to be unique.
      * Example: <x xmlns="foo"/><y xmlns="bar"/>
@@ -2076,12 +2220,12 @@ yang_order(yang_stmt *y)
 /*! Map from YANG keywords ints to strings
  *
  * @param[in] int  Integer representation of YANG keywords
- * @retval    str  String representation of YANG keywords 
+ * @retval    str  String representation of YANG keywords
  */
-char *
+const char *
 yang_key2str(int keyword)
 {
-    return (char*)clicon_int2str(ykmap, keyword);
+    return clicon_int2str(ykmap, keyword);
 }
 
 /*! Map from yang keyword strings to ints
@@ -2090,7 +2234,7 @@ yang_key2str(int keyword)
  * @retval    int  Integer representation of YANG keywords
  */
 int
-yang_str2key(char *str)
+yang_str2key(const char *str)
 {
     return clicon_str2int(ykmap, str);
 }
@@ -2139,7 +2283,8 @@ ys_module_by_xml(yang_stmt  *yspec,
  * Ultimate top is yang spec, dont return that
  * The routine recursively finds ancestors.
  * @param[in] ys    Any yang statement in a yang tree
- * @retval    ymod  The top module or sub-module 
+ * @retval    ymod  The top module or sub-module
+ * @retval    NULL  Error
  * @see ys_spec
  * @see ys_real_module find the submodule's belongs-to module
  * @note For an augmented node, the original module is returned
@@ -2149,8 +2294,10 @@ ys_module(yang_stmt *ys)
 {
     yang_stmt *yn;
 
-    if (ys==NULL || ys->ys_keyword==Y_SPEC)
+    if (ys==NULL || !yang_rfc(ys)){
+        clixon_err(OE_YANG, EINVAL, "yang node is NULL or type not applicable");
         return NULL;
+    }
     if (ys->ys_keyword == Y_MODULE || ys->ys_keyword == Y_SUBMODULE)
         return ys;
     while (ys != NULL &&
@@ -2175,7 +2322,7 @@ ys_module(yang_stmt *ys)
  * With "real" top module means that if sub-module is the top-node,
  * the module that the sub-module belongs-to is found recursively
  * @param[in]  ys    Any yang statement in a yang tree
- * @param[out] ymod  The top module or sub-module 
+ * @param[out] ymod  The top module or sub-module
  * @retval     0     OK, returned module in ymod
  * @retval    -1     YANG validation error: all yang statements should have a "real" module
  * @see ys_module
@@ -2196,24 +2343,24 @@ ys_real_module(yang_stmt  *ys,
         clixon_err(OE_YANG, EINVAL, "ymod is NULL");
         goto done;
     }
-    if ((ym = ys_module(ys)) != NULL){
-        yspec = ys_spec(ym);
-        while (ym && yang_keyword_get(ym) == Y_SUBMODULE){
-            if ((yb = yang_find(ym, Y_BELONGS_TO, NULL)) == NULL){
-                clixon_err(OE_YANG, ENOENT, "No belongs-to statement of submodule %s", yang_argument_get(ym)); /* shouldnt happen */
-                goto done;
-            }
-            if ((name = yang_argument_get(yb)) == NULL){
-                clixon_err(OE_YANG, ENOENT, "Belongs-to statement of submodule %s has no argument", yang_argument_get(ym)); /* shouldnt happen */
-                goto done;
-            }
-            if ((ysubm = yang_find_module_by_name(yspec, name)) == NULL){
-                clixon_err(OE_YANG, ENOENT, "submodule %s references non-existent module %s in its belongs-to statement",
-                           yang_argument_get(ym), name);
-                goto done;
-            }
-            ym = ysubm;
+    if ((ym = ys_module(ys)) == NULL)
+        goto done;
+    yspec = ys_spec(ym);
+    while (ym && yang_keyword_get(ym) == Y_SUBMODULE){
+        if ((yb = yang_find(ym, Y_BELONGS_TO, NULL)) == NULL){
+            clixon_err(OE_YANG, ENOENT, "No belongs-to statement of submodule %s", yang_argument_get(ym)); /* shouldnt happen */
+            goto done;
         }
+        if ((name = yang_argument_get(yb)) == NULL){
+            clixon_err(OE_YANG, ENOENT, "Belongs-to statement of submodule %s has no argument", yang_argument_get(ym)); /* shouldnt happen */
+            goto done;
+        }
+        if ((ysubm = yang_find_module_by_name(yspec, name)) == NULL){
+            clixon_err(OE_YANG, ENOENT, "submodule %s references non-existent module %s in its belongs-to statement",
+                       yang_argument_get(ym), name);
+            goto done;
+        }
+        ym = ysubm;
     }
     *ymod = ym;
     retval = 0;
@@ -2325,8 +2472,8 @@ yang_print_cb(FILE             *f,
 
 /*! Print yang specification to file
  *
- * @param[in]  f         File to print to.
- * @param[in]  yn        Yang node to print
+ * @param[in]  f    File to print to.
+ * @param[in]  yn   Yang node to print
  * @see yang_print_cbuf
  */
 int
@@ -2336,32 +2483,37 @@ yang_print(FILE      *f,
     return yang_print_cb(f, yn, fprintf);
 }
 
-/*! Print yang top-level modules only
+/*! Print one-level yang spec
  *
- * @param[in]  f         File to print to.
- * @param[in]  yspec     Yang spec to print
- * @see yang_print_cbuf
+ * Special pretty-print if yn is yang-spec
+ * @param[in]  f    File to print to.
+ * @param[in]  yn   Yang node to print
  */
 int
-yang_spec_print(FILE      *f,
-                yang_stmt *yspec)
+yang_print1(FILE      *f,
+            yang_stmt *yn)
 {
-    yang_stmt *ym;
+    yang_stmt *yc;
     yang_stmt *yrev;
+    const char *keyw;
+    int        spec;
     int        inext;
 
-    if (yspec == NULL || yang_keyword_get(yspec) != Y_SPEC){
-        clixon_err(OE_YANG, EINVAL, "yspec is not of type Y_SPEC");
+    if (yn == NULL){
+        clixon_err(OE_YANG, EINVAL, "yn is NULL");
         return -1;
     }
+    spec = yang_keyword_get(yn) == Y_SPEC;
     inext = 0;
-    while ((ym = yn_iter(yspec, &inext)) != NULL) {
-        fprintf(f, "%s", yang_key2str(ym->ys_keyword));
-        fprintf(f, " %s", yang_argument_get(ym));
-        if ((yrev = yang_find(ym, Y_REVISION, NULL)) != NULL){
-            fprintf(f, "@%s", yang_argument_get(yrev));
+    while ((yc = yn_iter(yn, &inext)) != NULL) {
+        keyw = yang_key2str(yc->ys_keyword);
+        fprintf(f, "%s", keyw?keyw:"unknown");
+        fprintf(f, " %s", yang_argument_get(yc));
+        if (spec){
+            if ((yrev = yang_find(yc, Y_REVISION, NULL)) != NULL)
+                fprintf(f, "@%s", yang_argument_get(yrev));
+            fprintf(f, ".yang");
         }
-        fprintf(f, ".yang");
         fprintf(f, "\n");
     }
     return 0;
@@ -2370,7 +2522,7 @@ yang_spec_print(FILE      *f,
 /*! Print yang top-level specs
  *
  * @param[in]  f         File to print to.
- * @param[in]  ymounts        Yang mounts to print
+ * @param[in]  ymounts   Yang mounts to print
  */
 int
 yang_mounts_print(FILE      *f,
@@ -2407,6 +2559,7 @@ yang_mounts_print(FILE      *f,
 }
 
 /* Log/debug info about top-level (sub)modules no recursion
+ *
  * @param[in]  yspec     Yang spec
  * @param[in]  dbglevel  Debug level
  */
@@ -2440,6 +2593,22 @@ yang_spec_dump(yang_stmt *yspec,
     if (cb)
         cbuf_free(cb);
     return retval;
+}
+
+/*! Dump pointers to children, debug function
+ */
+int
+yang_dump1(FILE      *f,
+           yang_stmt *yn)
+{
+    yang_stmt *ys;
+    int inext;
+
+    inext = 0;
+    while ((ys = yn_iter(yn, &inext)) != NULL) {
+        fprintf(stderr, "%2d %p %s %s\n", inext-1, ys, yang_key2str(yang_keyword_get(ys)), yang_argument_get(ys));
+    }
+    return 0;
 }
 
 /*! Print yang specification to cligen buf
@@ -2491,6 +2660,7 @@ yang_print_cbuf(cbuf      *cb,
         else
             cprintf(cb, " %s", arg);
     }
+    //    cprintf(cb, " %p ", yn);  For debugging object ptr
     if (yang_len_get(yn)){
         cprintf(cb, " {");
         if (pretty)
@@ -2515,7 +2685,7 @@ yang_print_cbuf(cbuf      *cb,
     return retval;
 }
 
-/*! Yang deviation/deviate 
+/*! Yang deviation/deviate
  *
  * Identify deviation target node, and go through all its deviate statements.
  * Features/if-feature must have run before
@@ -2528,7 +2698,6 @@ yang_print_cbuf(cbuf      *cb,
 int
 yang_deviation(yang_stmt *ys,
                void      *arg)
-
 {
     int           retval = -1;
     char         *nodeid;
@@ -2558,7 +2727,7 @@ yang_deviation(yang_stmt *ys,
     if (ytarget == NULL){
         clixon_log(h, LOG_WARNING, "deviation %s: target not found", nodeid);
         goto ok;
-        /* The RFC does not explicitly say the target node MUST exist 
+        /* The RFC does not explicitly say the target node MUST exist
            clixon_err(OE_YANG, 0, "schemanode sanity check of %s", nodeid);
            goto done;
         */
@@ -2571,11 +2740,7 @@ yang_deviation(yang_stmt *ys,
             continue;
         devop = yang_argument_get(yd);
         if (strcmp(devop, "not-supported") == 0){
-            if (ys_prune_self(ytarget) < 0)
-                goto done;
-            if (ys_free(ytarget) < 0)
-                goto done;
-            goto ok; /* Target node removed, no other deviates possible */
+            yang_flag_set(ytarget, YANG_FLAG_NOT_SUPPORT);
         }
         else if (strcmp(devop, "add") == 0){
             inext = 0;
@@ -2598,7 +2763,7 @@ yang_deviation(yang_stmt *ys,
                     }
                 }
                 /* Make a copy of deviate child and insert. */
-                if ((yc1 = ys_dup(yc)) == NULL)
+                if ((yc1 = ys_dup(yc, clicon_option_bool(h, "CLICON_YANG_USE_ORIGINAL"), 1)) == NULL)
                     goto done;
                 /* Special case: resolve types in temporary old deviation context */
                 if (yn_insert(yd, yc1) < 0)
@@ -2633,7 +2798,9 @@ yang_deviation(yang_stmt *ys,
                     }
                     break;
                 }
-                if (ytc){
+                if (_yang_use_orig && yang_orig_get(ytarget) != NULL && uses_orig_ptr(kw))
+                    ;
+                else {
                     /* Remove old */
                     if (ys_prune_self(ytc) < 0)
                         goto done;
@@ -2641,7 +2808,7 @@ yang_deviation(yang_stmt *ys,
                         goto done;
                 }
                 /* Make a copy of deviate child and insert. */
-                if ((yc1 = ys_dup(yc)) == NULL)
+                if ((yc1 = ys_dup(yc, clicon_option_bool(h, "CLICON_YANG_USE_ORIGINAL"), 1)) == NULL)
                     goto done;
                 /* Special case: resolve types in temporary old deviation context */
                 if (yn_insert(yd, yc1) < 0)
@@ -2661,7 +2828,7 @@ yang_deviation(yang_stmt *ys,
             inext = 0;
             while ((yc = yn_iter(yd, &inext)) != NULL) {
                 /* The substatement's keyword MUST match a corresponding keyword in the target node, and the
-                 * argument's string MUST be equal to the corresponding keyword's argument string in the 
+                 * argument's string MUST be equal to the corresponding keyword's argument string in the
                  * target node. */
                 kw = yang_keyword_get(yc);
                 if ((ytc = yang_find(ytarget, kw, NULL)) == NULL){
@@ -2688,13 +2855,70 @@ yang_deviation(yang_stmt *ys,
     return retval;
 }
 
+/*! Populate yang leafs after parsing before augment/uses
+ *
+ * Rewrite default identityref values that lack prefixes
+ * @param[in] h    Clixon handle
+ * @param[in] ys   The yang statement to populate.
+ * @retval    0    OK
+ * @retval   -1    Error with clixon_err called
+ * @see https://github.com/clicon/clixon/issues/628
+ */
+static int
+ys_populate_leaf1(clixon_handle h,
+                 yang_stmt    *ys)
+{
+    int        retval = -1;
+    yang_stmt *ydef;
+    yang_stmt *yrestype = NULL;  /* resolved type */
+    char      *restype;  /* resolved type */
+    char      *origtype=NULL;   /* original type */
+    char      *new = NULL;
+    size_t     sz;
+    char      *prefix = NULL;
+    char      *id = NULL;
+    char      *prefix1;
+    char      *defarg;
+
+    if (yang_type_get(ys, &origtype, &yrestype, NULL, NULL, NULL, NULL, NULL) < 0)
+        goto done;
+    restype = yrestype?yang_argument_get(yrestype):NULL;
+    if ((ydef = yang_find(ys, Y_DEFAULT, NULL)) != NULL){
+        defarg = yang_argument_get(ydef);
+        if (nodeid_split(defarg, &prefix, &id) < 0)
+            goto done;
+        if (id != NULL &&
+            prefix == NULL &&
+            strcmp(restype, "identityref") == 0 &&
+            (prefix1 = yang_find_myprefix(ys)) != NULL){
+            sz = strlen(prefix1) + strlen(id) + 2;
+            if ((new = malloc(sz)) == NULL){
+                clixon_err(OE_UNIX, errno, "malloc");
+                goto done;
+            }
+            snprintf(new, sz, "%s:%s", prefix1, id);
+            free(defarg);
+            yang_argument_set(ydef, new);
+        }
+    }
+    retval = 0;
+  done:
+    if (origtype)
+        free(origtype);
+    if (id)
+        free(id);
+    if (prefix)
+        free(prefix);
+    return retval;
+}
+
 /*! Populate yang leafs after parsing. Create cv and fill it in.
  *
  * Populate leaf in 2nd round of yang parsing, now that context is complete:
- * 1. Find type specification and set cv type accordingly 
- * 2. Create the CV using cvtype and name it 
+ * 1. Find type specification and set cv type accordingly
+ * 2. Create the CV using cvtype and name it
  * 3. Check if default value. Here we parse the string in the default-stmt and add it to leafs cv.
- * 4. Check if leaf is part of list, if key exists mark leaf as key/unique 
+ * 4. Check if leaf is part of list, if key exists mark leaf as key/unique
  * XXX: extend type search
  *
  * @param[in] h    Clixon handle
@@ -2703,16 +2927,18 @@ yang_deviation(yang_stmt *ys,
  * @retval   -1    Error with clixon_err called
  */
 static int
-ys_populate_leaf(clixon_handle h,
-                 yang_stmt    *ys)
+ys_populate_leaf2(clixon_handle h,
+                  yang_stmt    *ys)
 {
     int             retval = -1;
     cg_var         *cv = NULL;
+    cg_var         *cv2;
     yang_stmt      *yparent;
     yang_stmt      *ydef;
+    yang_stmt      *ydef2;
+    yang_stmt      *ymin;
     enum cv_type    cvtype = CGV_ERR;
     int             cvret;
-    int             ret;
     char           *reason = NULL;
     yang_stmt      *yrestype = NULL;  /* resolved type */
     char           *restype;  /* resolved type */
@@ -2720,6 +2946,9 @@ ys_populate_leaf(clixon_handle h,
     uint8_t         fraction_digits = 0;
     int             options = 0x0;
     yang_stmt      *ytypedef; /* where type is define */
+    uint32_t        minval;
+    int             inext2;
+    int             ret;
 
     yparent = ys->ys_parent;     /* Find parent: list/container */
     /* 1. Find type specification and set cv type accordingly */
@@ -2743,37 +2972,88 @@ ys_populate_leaf(clixon_handle h,
     /* get parent of where type is defined, can be original object */
     ytypedef = yrestype?yang_parent_get(yrestype):ys;
 
-    /* 3. Check if default value. Here we parse the string in the default-stmt
-     * and add it to the leafs cv.
-     * 3a) First check local default
+    /* 3. Check if default value.
+     * For leaf-list: iterate all Y_DEFAULT children and store in cvec (RFC 7950 Sec 7.7.2).
+     * For leaf: store single default in cv.
      */
-    if ((ydef = yang_find(ys, Y_DEFAULT, NULL)) != NULL){
-        if ((cvret = cv_parse1(yang_argument_get(ydef), cv, &reason)) < 0){ /* error */
-            clixon_err(OE_YANG, errno, "parsing cv");
-            goto done;
+    if (yang_keyword_get(ys) == Y_LEAF_LIST){
+        /* 3a. Iterate all local Y_DEFAULT children */
+        inext2 = 0;
+        while ((ydef2 = yn_iter(ys, &inext2)) != NULL){
+            if (yang_keyword_get(ydef2) != Y_DEFAULT)
+                continue;
+            if ((cv2 = yang_cvec_add(ys, cvtype, yang_argument_get(ys))) == NULL)
+                goto done;
+            if (options & YANG_OPTIONS_FRACTION_DIGITS && cvtype == CGV_DEC64)
+                cv_dec64_n_set(cv2, fraction_digits);
+            if ((cvret = cv_parse1(yang_argument_get(ydef2), cv2, &reason)) < 0){
+                clixon_err(OE_YANG, errno, "parsing cv");
+                goto done;
+            }
+            if (cvret == 0){
+                clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
+                free(reason);
+                goto done;
+            }
         }
-        if (cvret == 0){ /* parsing failed */
-            clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
-            free(reason);
-            goto done;
+        /* 3b. If no local defaults, check typedef default.
+         * One instance used unless min-elements >= 1 (RFC 7950 Sec 7.7.2). */
+        if (yang_cvec_get(ys) == NULL &&
+            ytypedef != ys &&
+            (ydef = yang_find(ytypedef, Y_DEFAULT, NULL)) != NULL){
+            minval = 0;
+            if ((ymin = yang_find(ys, Y_MIN_ELEMENTS, NULL)) != NULL)
+                minval = cv_uint32_get(yang_cv_get(ymin));
+            if (minval == 0){
+                if ((cv2 = yang_cvec_add(ys, cvtype, yang_argument_get(ys))) == NULL)
+                    goto done;
+                if (options & YANG_OPTIONS_FRACTION_DIGITS && cvtype == CGV_DEC64)
+                    cv_dec64_n_set(cv2, fraction_digits);
+                if ((cvret = cv_parse1(yang_argument_get(ydef), cv2, &reason)) < 0){
+                    clixon_err(OE_YANG, errno, "parsing cv");
+                    goto done;
+                }
+                if (cvret == 0){
+                    clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
+                    free(reason);
+                    goto done;
+                }
+            }
         }
-    }
-    /* 2. then check typedef default */
-    else if (ytypedef != ys &&
-             (ydef = yang_find(ytypedef, Y_DEFAULT, NULL)) != NULL) {
-        if ((cvret = cv_parse1(yang_argument_get(ydef), cv, &reason)) < 0){ /* error */
-            clixon_err(OE_YANG, errno, "parsing cv");
-            goto done;
-        }
-        if (cvret == 0){ /* parsing failed */
-            clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
-            free(reason);
-            goto done;
-        }
+        /* Mark template cv as unset; leaf-list defaults are in cvec */
+        cv_flag_set(cv, V_UNSET);
     }
     else{
-        /* 3b. If not default value, indicate empty cv. */
-        cv_flag_set(cv, V_UNSET); /* no value (no default) */
+        /* Y_LEAF: single default value in cv */
+        /* 3a. First check local default */
+        if ((ydef = yang_find(ys, Y_DEFAULT, NULL)) != NULL){
+            if ((cvret = cv_parse1(yang_argument_get(ydef), cv, &reason)) < 0){ /* error */
+                clixon_err(OE_YANG, errno, "parsing cv");
+                goto done;
+            }
+            if (cvret == 0){ /* parsing failed */
+                clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
+                free(reason);
+                goto done;
+            }
+        }
+        /* 3b. then check typedef default */
+        else if (ytypedef != ys &&
+                 (ydef = yang_find(ytypedef, Y_DEFAULT, NULL)) != NULL) {
+            if ((cvret = cv_parse1(yang_argument_get(ydef), cv, &reason)) < 0){ /* error */
+                clixon_err(OE_YANG, errno, "parsing cv");
+                goto done;
+            }
+            if (cvret == 0){ /* parsing failed */
+                clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
+                free(reason);
+                goto done;
+            }
+        }
+        else{
+            /* 3c. No default value */
+            cv_flag_set(cv, V_UNSET); /* no value (no default) */
+        }
     }
     /* 4. Check if leaf is part of list, if key exists mark leaf as key/unique */
     if (yparent && yparent->ys_keyword == Y_LIST){
@@ -2814,7 +3094,7 @@ ys_populate_list(clixon_handle h,
 
 /*! Set range or length boundary for built-in yang types
  *
- * Help functions to range and length statements 
+ * Help functions to range and length statements
  * @retval     0       OK
  * @retval    -1       Error
  */
@@ -2873,7 +3153,7 @@ range_parse(yang_stmt   *ys,
     char  *v;
     char  *v2;
 
-    if ((vec = clicon_strsep(yang_argument_get(ys), "|", &nvec)) == NULL)
+    if ((vec = clixon_strsep1(yang_argument_get(ys), "|", &nvec)) == NULL)
         goto done;
     for (i=0; i<nvec; i++){
         v = vec[i];
@@ -2903,8 +3183,8 @@ range_parse(yang_stmt   *ys,
  * @param[in] ys   The yang statement (range) to populate.
  * @retval    0    OK
  * @retval   -1    Error
- * Actually: bound[..bound] (| bound[..bound])*  
- *   where bound is integer, decimal or keywords 'min' or 'max. 
+ * Actually: bound[..bound] (| bound[..bound])*
+ *   where bound is integer, decimal or keywords 'min' or 'max.
  * RFC 7950 9.2.4:
  *  A range consists of an explicit value, or a lower-inclusive bound,
  *  two consecutive dots "..", and an upper-inclusive bound.  Multiple
@@ -2964,7 +3244,7 @@ ys_populate_range(clixon_handle h,
  * @retval    0    OK
  * @retval   -1    Error
  *
- * Actually: len[..len] (| len[..len])*  
+ * Actually: len[..len] (| len[..len])*
  *   len is unsigned integer or keywords 'min' or 'max'
  *
  * From RFC 7950 Sec 9.4.4:
@@ -3050,8 +3330,8 @@ ys_populate_type(clixon_handle h,
                  yang_stmt    *ys)
 
 {
-    int             retval = -1;
-    yang_stmt      *ybase;
+    int        retval = -1;
+    yang_stmt *ybase;
 
     if (strcmp(yang_argument_get(ys), "decimal64") == 0){
         if (yang_find(ys, Y_FRACTION_DIGITS, NULL) == NULL){
@@ -3126,7 +3406,7 @@ ys_populate_identity(clixon_handle h,
         cprintf(cb, "%s:%s", yang_argument_get(ymod), id);
         idref = cbuf_get(cb);
     }
-    /* Iterate through all base statements and check the base identity exists 
+    /* Iterate through all base statements and check the base identity exists
      * AND populate the base identity recursively
      */
     inext = 0;
@@ -3139,7 +3419,7 @@ ys_populate_identity(clixon_handle h,
             goto done;
         }
         //          continue; /* root identity */
-        /* Check if derived id is already in base identifier 
+        /* Check if derived id is already in base identifier
          * note that cvec is always created in ys_new()
          */
         idrefvec = yang_cvec_get(ybaseid);
@@ -3172,17 +3452,19 @@ ys_populate_identity(clixon_handle h,
  * @param[in] feature Name of feature
  * @retval    1       Found and set
  * @retval    0       Not found or not set
- * XXX: should the in-param be h, ymod, or yspec?
  */
 int
-if_feature(yang_stmt    *yspec,
-           char         *module,
-           char         *feature)
+if_feature(clixon_handle h,
+           const char   *module,
+           const char   *feature)
 {
+    yang_stmt *yspec;
     yang_stmt *ym; /* module */
     yang_stmt *yf; /* feature */
     cg_var    *cv;
 
+    if ((yspec = clicon_dbspec_yang(h)) == NULL)
+        return 0;
     if ((ym = yang_find_module_by_name(yspec, module)) == NULL)
         return 0;
     if ((yf = yang_find(ym, Y_FEATURE, feature)) == NULL)
@@ -3214,6 +3496,7 @@ ys_populate_feature(clixon_handle h,
     cxobj     *xc;
     char      *m;
     char      *f;
+    int        ix;
 
     /* Get clicon config file in xml form.
      * Bootstrapping: A feature is enabled if found in clixon-config
@@ -3226,8 +3509,8 @@ ys_populate_feature(clixon_handle h,
     }
     module = yang_argument_get(ymod);
     feature = yang_argument_get(ys);
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL && found == 0) {
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL && found == 0) {
         m = NULL;
         f = NULL;
         if (strcmp(xml_name(xc), "CLICON_FEATURE") != 0)
@@ -3298,7 +3581,7 @@ ys_populate_unique(clixon_handle h,
  * y0) The location of the extension definition. E.g. extension autocli-op
  * y1) The location of the unknown-statement (ys). This is for example: cl:autocli-op hide.
  *     Lookup of "cl" is lexically scoped in this context (to find (y0)).
- * y2) The unknown statement may be used by uses/grouping of (y1). But "cl" is declared 
+ * y2) The unknown statement may be used by uses/grouping of (y1). But "cl" is declared
  *     in y1 context. This is fixed by setting ys_mymodule to y1 which is then used in
  *     lookups such as in yang_extension_value().
  * @see yang_extension_value  Called on expanded YANG, eg in context of (y2)
@@ -3345,7 +3628,7 @@ ys_populate_unknown(clixon_handle h,
         return -1;
     }
 #endif
-    /* Make extension callbacks that may alter yang structure 
+    /* Make extension callbacks that may alter yang structure
      * Note: this may be a "layering" violation: assuming plugins are loaded
      * at yang parse time
      */
@@ -3366,7 +3649,7 @@ ys_populate_unknown(clixon_handle h,
 
 /*! Populate modules / submodules
  *
- * Check RFC 7950: 7.1.4: All prefixes, including the prefix for the module itself, 
+ * Check RFC 7950: 7.1.4: All prefixes, including the prefix for the module itself,
  * MUST be unique within the module or submodule.
  * @param[in] h    Clixon handle
  * @param[in] ys   The yang statement (module/submodule) to populate.
@@ -3429,7 +3712,6 @@ ys_populate_module_submodule(clixon_handle h,
  * Preferably run this command using yang_apply
  * Done in 2nd pass after complete parsing to be sure to have a complete
  * parse-tree
-
  * After this pass, cv:s are set for LEAFs and LEAF-LISTs
  * @see ys_parse_sub   for first pass and what can be assumed
  * @see ys_populate2   for after grouping expand and augment
@@ -3445,6 +3727,11 @@ ys_populate(yang_stmt    *ys,
     switch(ys->ys_keyword){
     case Y_IDENTITY:
         if (ys_populate_identity(h, ys, NULL) < 0)
+            goto done;
+        break;
+    case Y_LEAF:
+    case Y_LEAF_LIST:
+        if (ys_populate_leaf1(h, ys) < 0)
             goto done;
         break;
     case Y_LENGTH:
@@ -3506,23 +3793,26 @@ ys_populate2(yang_stmt    *ys,
     switch(ys->ys_keyword){
     case Y_AUGMENT:
     case Y_GROUPING:
-        retval = 2; /* Skip sub-tree */
-        goto done;
+        if (!_yang_use_orig){
+            retval = 2; /* Skip sub-tree */
+            goto done;
+        }
         break;
     case Y_LEAF:
     case Y_LEAF_LIST:
-        if (ys_populate_leaf(h, ys) < 0)
+        if (ys_populate_leaf2(h, ys) < 0)
             goto done;
         break;
-    case Y_MANDATORY: /* call yang_mandatory() to check if set */
     case Y_CONFIG:
+        if (ys_parse(ys, CGV_BOOL) == NULL)
+            goto done;
+        if ((cv = yang_cv_get(ys)) != NULL && !cv_bool_get(cv))
+            yang_flag_set(yang_parent_get(ys), YANG_FLAG_STATE_LOCAL);
+        break;
+    case Y_MANDATORY: /* call yang_mandatory() to check if set */
     case Y_REQUIRE_INSTANCE:
         if (ys_parse(ys, CGV_BOOL) == NULL)
             goto done;
-        if (ys->ys_keyword == Y_CONFIG){
-            if ((cv = yang_cv_get(ys)) != NULL && !cv_bool_get(cv))
-                yang_flag_set(yang_parent_get(ys), YANG_FLAG_STATE_LOCAL);
-        }
         break;
     default:
         break;
@@ -3545,7 +3835,7 @@ ys_populate2(yang_stmt    *ys,
  * @retval    0   Feature not enabled: remove yt
  * @retval   -1   Error
  * @note On return 0 the over-lying function need to remove yt from its parent
- * @note cannot use yang_apply here since child-list is modified (destructive) 
+ * @note cannot use yang_apply here since child-list is modified (destructive)
  * @note if-features is parsed in full context here, previous restricted pass in ys_parse_sub
  */
 int
@@ -3558,7 +3848,7 @@ yang_features(clixon_handle h,
     yang_stmt *ys = NULL;
     yang_stmt *ymod;
     const char *mainfile = NULL;
-    int        ret;
+    int        enabled;
 
     i = 0;
     while (i<yt->ys_len){
@@ -3567,16 +3857,16 @@ yang_features(clixon_handle h,
             /* Parse the if-feature-expr string using yang sub-parser */
             if ((ymod = ys_module(ys)) != NULL)
                 mainfile = yang_filename_get(ymod);
-            ret = 0;
-            if (yang_subparse(yang_argument_get(ys), ys, YA_IF_FEATURE, mainfile, 1, &ret, h) < 0)
+            enabled = 0;
+            if (yang_subparse(h, yang_argument_get(ys), ys, YA_IF_FEATURE, mainfile, 1, &enabled) < 0)
                 goto done;
-            clixon_debug(CLIXON_DBG_YANG | CLIXON_DBG_DETAIL, "%s %d", yang_argument_get(ys), ret);
-            if (ret == 0)
+            clixon_debug(CLIXON_DBG_YANG | CLIXON_DBG_DETAIL, "%s %d", yang_argument_get(ys), enabled);
+            if (enabled == 0)
                 goto disabled;
         }
         else if (ys->ys_keyword == Y_FEATURE){
-                if (ys_populate_feature(h, ys) < 0)
-                    goto done;
+            if (ys_populate_feature(h, ys) < 0)
+                goto done;
         }
         else
             switch (yang_features(h, ys)){
@@ -3585,6 +3875,7 @@ yang_features(clixon_handle h,
                     break;
                 case 0: /* disabled: remove ys */
                     /* Change datanodes YANG to ANYDATA, other nodes are removed
+                     * XXX: Why not remove it altogether? Hint: look at disabled flag
                      */
                     if (yang_datanode(ys) && yang_config_ancestor(ys)){
                         ys->ys_keyword = Y_ANYDATA;
@@ -3615,8 +3906,8 @@ yang_features(clixon_handle h,
 
 /*! Apply a function call recursively on all yang-stmt s recursively
  *
- * Recursively traverse all yang-nodes in a parse-tree and apply fn(arg) for 
- * each object found. The function is called with the yang-stmt and an 
+ * Recursively traverse all yang-nodes in a parse-tree and apply fn(arg) for
+ * each object found. The function is called with the yang-stmt and an
  * argument as args.
  * The tree is traversed depth-first, which at least guarantees that a parent is
  * traversed before a child.
@@ -3740,7 +4031,7 @@ schema_nodeid_iterate(yang_stmt    *yn,
     while ((cv = cvec_each(nodeid_cvv, cv)) != NULL){
         prefix = cv_name_get(cv);
         id = cv_string_get(cv);
-        /* Top level is repeated from abs case, but here this is done to match with 
+        /* Top level is repeated from abs case, but here this is done to match with
          * matching module below
          * Get namespace */
         if ((ns = xml_nsctx_get(nsc, prefix)) == NULL){
@@ -3755,7 +4046,7 @@ schema_nodeid_iterate(yang_stmt    *yn,
             goto done;
         }
         ys = yang_find_schemanode(yp, id);
-        /* Special case: if rpc/action, an empty input/output may need to be created, it is optional but may 
+        /* Special case: if rpc/action, an empty input/output may need to be created, it is optional but may
          * still be referenced.
          * XXX: maybe input/output should always be created when rpc/action is created?
          */
@@ -3786,7 +4077,7 @@ schema_nodeid_iterate(yang_stmt    *yn,
     return retval;
 }
 
-/*! Given an absolute schema-nodeid (eg /a/b/c) find matching yang spec  
+/*! Given an absolute schema-nodeid (eg /a/b/c) find matching yang spec
  *
  * @param[in]  yn            Original yang stmt (where call is made)
  * @param[in]  schema_nodeid Absolute schema-node-id, ie /a/b
@@ -3803,7 +4094,7 @@ schema_nodeid_iterate(yang_stmt    *yn,
  */
 int
 yang_abs_schema_nodeid(yang_stmt  *yn,
-                       char       *schema_nodeid,
+                       const char *schema_nodeid,
                        yang_stmt **yres)
 {
     int           retval = -1;
@@ -3836,9 +4127,9 @@ yang_abs_schema_nodeid(yang_stmt  *yn,
     cv = NULL;
     while ((cv = cvec_each(nodeid_cvv, cv)) != NULL){
         if (cv_type_get(cv) != CGV_STRING)
-        cv_type_set(cv, CGV_STRING);
+            cv_type_set(cv, CGV_STRING);
         if ((str = cv_string_get(cv)) == NULL || !strlen(str)){
-            if (cv_string_set(cv, cv_name_get(cv)) < 0){
+            if (NULL == cv_string_set(cv, cv_name_get(cv))){
                 clixon_err(OE_UNIX, errno, "cv_string_set");
                 goto done;
             }
@@ -3852,7 +4143,7 @@ yang_abs_schema_nodeid(yang_stmt  *yn,
     }
     else if (xml_nsctx_yang(yn, &nsc) < 0)
             goto done;
-    /* Since this is an _absolute_ schema nodeid start from top 
+    /* Since this is an _absolute_ schema nodeid start from top
      * Get namespace */
     cv = cvec_i(nodeid_cvv, 0);
     prefix = cv_name_get(cv);
@@ -3880,7 +4171,7 @@ yang_abs_schema_nodeid(yang_stmt  *yn,
     return retval;
 }
 
-/*! Given a descendant schema-nodeid (eg a/b/c) find matching yang spec  
+/*! Given a descendant schema-nodeid (eg a/b/c) find matching yang spec
  *
  * @param[in]  yn            Yang node (must be part of yspec tree, cannot be "dangling")
  * @param[in]  schema_nodeid Descendant schema-node-id, ie a/b
@@ -3893,9 +4184,9 @@ yang_abs_schema_nodeid(yang_stmt  *yn,
  * @see yang_abs_schema_nodeid
  */
 int
-yang_desc_schema_nodeid(yang_stmt    *yn,
-                        char         *schema_nodeid,
-                        yang_stmt   **yres)
+yang_desc_schema_nodeid(yang_stmt  *yn,
+                        const char *schema_nodeid,
+                        yang_stmt **yres)
 {
     int           retval = -1;
     cvec         *nodeid_cvv = NULL;
@@ -3930,14 +4221,14 @@ yang_desc_schema_nodeid(yang_stmt    *yn,
         if (cv_type_get(cv) != CGV_STRING)
             cv_type_set(cv, CGV_STRING);
         if ((str = cv_string_get(cv)) == NULL || !strlen(str)){
-            if (cv_string_set(cv, cv_name_get(cv)) < 0){
+            if (NULL == cv_string_set(cv, cv_name_get(cv))){
                 clixon_err(OE_UNIX, errno, "cv_string_set");
                 goto done;
             }
             cv_name_set(cv, NULL);
         }
     }
-    /* Make a namespace context from yang for the prefixes (names) of nodeid_cvv 
+    /* Make a namespace context from yang for the prefixes (names) of nodeid_cvv
      * Requires yn exist in hierarchy
      */
     if (xml_nsctx_yang(yn, &nsc) < 0)
@@ -3966,18 +4257,19 @@ int
 yang_config(yang_stmt *ys)
 {
     yang_stmt *ym;
+    cg_var    *cv;
 
     if ((ym = yang_find(ys, Y_CONFIG, NULL)) != NULL){
-        if (yang_cv_get(ym) == NULL) /* shouldnt happen */
+        if ((cv = yang_cv_get(ym)) == NULL) /* shouldnt happen */
             return 1;
-        return cv_bool_get(yang_cv_get(ym));
+        return cv_bool_get(cv);
     }
     return 1;
 }
 
 /*! Return config state of this node taking parents/ancestors into account
  *
- * config statement is default true. 
+ * config statement is default true.
  * @param[in] ys  Yang statement
  * @retval    1   Neither node nor any of its ancestors has config false
  * @retval    0   Node or one of its ancestor has config false or is RPC or notification
@@ -4004,7 +4296,7 @@ yang_config_ancestor(yang_stmt *ys)
 
 /*! Given a yang node, translate the argument string to a cv vector
  *
- * @param[in]  ys         Yang statement 
+ * @param[in]  ys         Yang statement
  * @param[in]  delimiter  Delimiter character (eg ' ' or ',')
  * @retval     cvec  Vector of strings. Free with cvec_free()
  * @retval     NULL  Error
@@ -4013,15 +4305,15 @@ yang_config_ancestor(yang_stmt *ys)
  *    cg_var *cv = NULL;
  *    if ((cvv = yang_arg2cvec(ys, " ")) == NULL)
  *       goto err;
- *    while ((cv = cvec_each(cvv, cv)) != NULL) 
+ *    while ((cv = cvec_each(cvv, cv)) != NULL)
  *         ...cv_string_get(cv);
  *    cvec_free(cvv);
  * @endcode
  * @note must free return value after use w cvec_free
  */
 cvec *
-yang_arg2cvec(yang_stmt *ys,
-              char      *delim)
+yang_arg2cvec(yang_stmt  *ys,
+              const char *delim)
 {
     char  **vec = NULL;
     int     i;
@@ -4029,7 +4321,7 @@ yang_arg2cvec(yang_stmt *ys,
     cvec   *cvv = NULL;
     cg_var *cv;
 
-    if ((vec = clicon_strsep(yang_argument_get(ys), " ", &nvec)) == NULL)
+    if ((vec = clixon_strsep3(yang_argument_get(ys), " ", &nvec)) == NULL)
         goto done;
     if ((cvv = cvec_new(nvec)) == NULL){
         clixon_err(OE_YANG, errno, "cvec_new");
@@ -4061,9 +4353,9 @@ yang_arg2cvec(yang_stmt *ys,
  * @retval    -1       Error
  */
 int
-yang_key_match(yang_stmt *yn,
-               char      *name,
-               int       *lastkey)
+yang_key_match(yang_stmt  *yn,
+               const char *name,
+               int        *lastkey)
 {
     int        retval = -1;
     yang_stmt *ys = NULL;
@@ -4153,7 +4445,7 @@ yang_type_cache_set2(yang_stmt *ys,
     return retval;
 }
 
-/*! Get individual fields (direct/destructively) from yang type cache. 
+/*! Get individual fields (direct/destructively) from yang type cache.
  *
  * @param[out] patterns Initialized cvec of regexp patterns strings
  * @param[out] rxmode   Which regexp engine to use, see enum regexp_mode
@@ -4244,7 +4536,7 @@ yang_type_cache_free(yang_type_cache *ycache)
     return 0;
 }
 
-/*! Add a simple anydata-node 
+/*! Add a simple anydata-node
  *
  * One usecase is CLICON_YANG_UNKNOWN_ANYDATA when unknown data is treated as anydata
  * @param[in]  yp    Yang parent statement
@@ -4254,8 +4546,8 @@ yang_type_cache_free(yang_type_cache *ycache)
  * @see ysp_add
  */
 yang_stmt *
-yang_anydata_add(yang_stmt *yp,
-                 char      *name)
+yang_anydata_add(yang_stmt  *yp,
+                 const char *name)
 {
     yang_stmt *ys = NULL;
 
@@ -4274,7 +4566,7 @@ yang_anydata_add(yang_stmt *yp,
 /*! Find extension argument and return if extension exists and its argument value
  *
  * @param[in]  ys     Yang statement where unknown statement may occur referencing to extension
- * @param[in]  name   Name of the extension 
+ * @param[in]  name   Name of the extension
  * @param[in]  ns     The namespace of the module where the extension is defined
  * @param[out] exist  The extension exists.
  * @param[out] value  Extension value if any
@@ -4293,11 +4585,11 @@ yang_anydata_add(yang_stmt *yp,
  * @see ys_populate_unknown  Called when parsing YANG
  */
 int
-yang_extension_value(yang_stmt *ys,
-                     char      *name,
-                     char      *ns,
-                     int       *exist,
-                     char     **value)
+yang_extension_value(yang_stmt  *ys,
+                     const char *name,
+                     const char *ns,
+                     int        *exist,
+                     char      **value)
 {
     int        retval = -1;
     yang_stmt *yext;
@@ -4305,8 +4597,8 @@ yang_extension_value(yang_stmt *ys,
     cg_var    *cv;
     char      *prefix = NULL;
     cbuf      *cb = NULL;
-    int        ret;
     int        inext;
+    int        ret;
 
     if (ys == NULL){
         clixon_err(OE_YANG, EINVAL, "ys is NULL");
@@ -4426,9 +4718,9 @@ yang_list_index_add(yang_stmt *ys)
 }
 
 /*! Callback for yang clixon search_index extension
- * 
+ *
  * @param[in] h    Clixon handle
- * @param[in] yext Yang node of extension 
+ * @param[in] yext Yang node of extension
  * @param[in] ys   Yang node of (unknown) statement belonging to extension
  * @retval    0    OK (warnings may appear)
  * @retval   -1    Error
@@ -4542,6 +4834,24 @@ yang_action_cb_add(yang_stmt *ys,
     return 0;
 }
 
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+void *
+yang_nopresence_cache_get(yang_stmt *ys)
+{
+    return ys->ys_nopres_cache;
+}
+
+int
+yang_nopresence_cache_set(yang_stmt *ys,
+                          void      *x)
+{
+    if (ys->ys_nopres_cache)
+        xml_free(ys->ys_nopres_cache);
+    ys->ys_nopres_cache = x;
+    return 0;
+}
+#endif
+
 /*! Init yang code. Called before any yang code, before options
  *
  * Add two external tables for YANGs
@@ -4553,19 +4863,8 @@ int
 yang_init(clixon_handle h)
 {
     int          retval = -1;
-    map_ptr2ptr *mp;
     yang_stmt   *ymounts;
 
-    if ((mp = calloc(1, sizeof(*mp))) == NULL){
-        clixon_err(OE_UNIX, errno, "calloc");
-        goto done;
-    }
-    _yang_when_map = mp;
-    if ((mp = calloc(1, sizeof(*mp))) == NULL){
-        clixon_err(OE_UNIX, errno, "calloc");
-        goto done;
-    }
-    _yang_mymodule_map = mp;
     if (yang_cardinality_init(h) < 0)
         goto done;
     if ((ymounts = ys_new(Y_MOUNTS)) == NULL)
@@ -4586,6 +4885,7 @@ yang_init(clixon_handle h)
  * Set local CLICON_YANG_USE_ORIGINAL variable
  * @param[in]  h  Clixon handle
  * @retval     0  OK
+ * @see clicon_options_main  there is a race condition where this may be called twice for getting control groupings right
  */
 int
 yang_start(clixon_handle h)

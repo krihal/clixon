@@ -85,6 +85,9 @@ static uint16_t _log_flags = 0x0;
 /* Set to open file to write debug messages directly to file */
 static FILE *_log_file = NULL;
 
+/* Set to 1 if syslog openlog() has been called */
+static int _log_openlog = 0;
+
 /* Truncate debug strings to this length. 0 means unlimited */
 static int _log_trunc = 0;
 
@@ -112,10 +115,10 @@ static const map_str2int logdstmap[] = {
  * @param[in] int  Bitfield, see CLIXON_LOG_SYSLOG and others
  * @retval    str  String representation of bitfield
  */
-char *
+const char *
 clixon_logdst_key2str(int keyword)
 {
-    return (char*)clicon_int2str(logdstmap, keyword);
+    return clicon_int2str(logdstmap, keyword);
 }
 
 /*! Map from clixon log destination symbolic string to bitfield
@@ -124,7 +127,7 @@ clixon_logdst_key2str(int keyword)
  * @retval    int  Bit representation of bitfield
  */
 int
-clixon_logdst_str2key(char *str)
+clixon_logdst_str2key(const char *str)
 {
     return clicon_str2int(logdstmap, str);
 }
@@ -146,8 +149,8 @@ clixon_logdst_str2key(char *str)
  */
 int
 clixon_log_init(clixon_handle h,
-                char         *ident,
-                int           upto, 
+                const char   *ident,
+                int           upto,
                 uint16_t      flags)
 {
     _log_clixon_h = h;
@@ -155,18 +158,28 @@ clixon_log_init(clixon_handle h,
     if (flags & CLIXON_LOG_SYSLOG){
         if (setlogmask(LOG_UPTO(upto)) < 0)
             /* Cant syslog here */
-            fprintf(stderr, "%s: setlogmask: %s\n", __FUNCTION__, strerror(errno));
-        openlog(ident, LOG_PID, LOG_USER); /* LOG_PUSER is achieved by direct stderr logs in clixon_log */
+            fprintf(stderr, "%s: setlogmask: %s\n", __func__, strerror(errno));
+        _log_openlog = 1;
+        /* LOG_PUSER is achieved by direct stderr logs in clixon_log.
+         * In musl libc, closelog() may cause "Invalid file descriptor" error
+         * which is seen by valgrind unless LOG_NDELAY option is provided.
+         */
+        openlog(ident, LOG_PID | LOG_NDELAY, LOG_USER);
     }
     return 0;
 }
 
+/*! Exit system logger
+ */
 int
 clixon_log_exit(void)
 {
     if (_log_file)
         fclose(_log_file);
-    closelog(); /* optional */
+    if (_log_openlog){
+        closelog();
+        _log_openlog = 0;
+    }
     return 0;
 }
 
@@ -211,7 +224,7 @@ clixon_log_opt(char c)
  * @see clixon_debug_init where a strean
  */
 int
-clixon_log_file(char *filename)
+clixon_log_file(const char *filename)
 {
     if (_log_file)
         fclose(_log_file);
@@ -239,7 +252,9 @@ clixon_logflags_set(uint16_t flags)
     return 0;
 }
 
-/*! Truncate log/debug string length
+/*! Truncate all log/debug string lengths
+ *
+ * @see  CLICON_LOG_STRING_LIMIT option
  */
 int
 clixon_log_string_limit_set(size_t sz)
@@ -248,7 +263,7 @@ clixon_log_string_limit_set(size_t sz)
     return 0;
 }
 
-/*! Get truncate log/debug string length
+/*! Get truncate all log/debug string length
  */
 size_t
 clixon_log_string_limit_get(void)
@@ -313,7 +328,7 @@ slogtime(void)
 
     /* Example: "Apr 14 11:30:52: " len=17+1 */
     if ((str = malloc(18)) == NULL){
-        fprintf(stderr, "%s: malloc: %s\n", __FUNCTION__, strerror(errno));
+        fprintf(stderr, "%s: malloc: %s\n", __func__, strerror(errno));
         return NULL;
     }
     gettimeofday(&tv, NULL);
@@ -328,20 +343,26 @@ slogtime(void)
 /*! Make a logging call to syslog (or stderr).
  *
  * @param[in]   level log level, eg LOG_DEBUG,LOG_INFO,...,LOG_EMERG. Thisis OR:d with facility == LOG_USER
- * @param[in]   msg   Message to print as argv.
+ * @param[in]   msg   Message to print as argv (may be modified)
  * This is the _only_ place the actual syslog (or stderr) logging is made in clicon,..
  * @note syslog makes its own filtering, but if log to stderr we do it here
  * @see  clixon_debug
  */
 int
-clixon_log_str(int   level,
+clixon_log_str(int  level,
                char *msg)
 {
     /* Remove trailing CR if any */
     if (strlen(msg) && msg[strlen(msg)-1] == '\n')
         msg[strlen(msg)-1] = '\0';
-    if (_log_flags & CLIXON_LOG_SYSLOG)
-        syslog(LOG_MAKEPRI(LOG_USER, level), "%s", msg); // XXX this may block
+    if (_log_flags & CLIXON_LOG_SYSLOG){
+        static int _recurse = 0;
+        /* avoid mutex if called recursively */
+        if (_recurse++ == 0){
+            syslog(LOG_MAKEPRI(LOG_USER, level), "%s", msg);
+            _recurse = 0;
+        }
+    }
    /* syslog makes own filtering, we do it here:
     * if normal (not debug) then filter loglevels >= debug
     */

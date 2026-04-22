@@ -47,7 +47,7 @@ set default {
 merge @datamodel, cli_auto_merge();
 create @datamodel, cli_auto_create();
 delete("Delete a configuration item") {
-      @datamodel, cli_auto_del(); 
+      @datamodel, @add:leafref-no-refer, @add:ac-strict-expand, cli_auto_del();
       all("Delete whole candidate configuration"), delete_all("candidate");
 }
 validate("Validate changes"), cli_validate();
@@ -63,11 +63,16 @@ commit("Commit the changes") {
 quit("Quit"), cli_quit();
 
 debug("Debugging parts of the system"){
-    cli("Set cli debug")	 <level:int32>("Set debug level (0..n)"), cli_debug_cli();
-    backend("Set backend debug") <level:int32>("Set debug level (0..n)"), cli_debug_backend();
-    restconf("Set restconf debug") <level:int32>("Set debug level (0..n)"), cli_debug_restconf();
+    cli("Set cli debug")	 (<level:uint32>("Set debug level")|
+                                  <level:string expand_yang_bits("/cc:clixon-config/cc:CLICON_DEBUG")>("Set debug level")), cli_debug_cli("/cc:clixon-config/cc:CLICON_DEBUG");
+    backend("Set backend debug") (<level:uint32>("Set debug level (0..n)")|
+                                  <level:string expand_yang_bits("/cc:clixon-config/cc:CLICON_DEBUG")>("Set debug level")), cli_debug_backend("/cc:clixon-config/cc:CLICON_DEBUG");
+    restconf("Set restconf debug") (<level:uint32>("Set debug level (0..n)")|
+                                    <level:string expand_yang_bits("/cc:clixon-config/cc:CLICON_DEBUG")>("Set debug level")), cli_debug_restconf("/cc:clixon-config/cc:CLICON_DEBUG");
 }
-
+clear("Clear system state") {
+    autocli("Autocli file cache"), cli_cache_clear("autocli", "default"); # clixon-cache branch
+}
 shell("System command"), cli_start_shell("bash");{
   <source:rest>("Single shell command"), cli_start_shell("bash");
 }
@@ -92,7 +97,9 @@ show("Show a particular state of the system"){
     xpath("Show configuration") <xpath:string>("XPATH expression")
        [<ns:string>("Namespace")], show_conf_xpath("candidate");
     version("Show version"), cli_show_version("candidate", "text", "/");
-    options("Show clixon options"), cli_show_options();
+    options("Show clixon options"), cli_show_options();{
+       @|example_pipe, cli_show_options();
+    }
     compare("Compare candidate and running databases"), compare_dbs("running", "candidate", "default");{
     		     xml("Show comparison in xml"), compare_dbs("running", "candidate", "xml");
 		     text("Show comparison in text"), compare_dbs("running", "candidate", "text");
@@ -124,12 +131,11 @@ show("Show a particular state of the system"){
         clixon-example("Show clixon-example yang spec"), show_yang("clixon-example");
     }		   
     memory("Show memory usage") {
-       cli("Show CLI memory usage"), cli_show_statistics("cli");{
-          detail("Show detailed CLI memory usage"), cli_show_statistics("cli", "detail");
-       }
-       backend("Show backend memory usage"), cli_show_statistics("backend");{
-          detail("Show detailed backend memory usage"), cli_show_statistics("backend", "detail");
-       }
+      [<detail:string keyword:detail>] [<cli:string keyword:cli>]  [<backend:string keyword:backend>], cli_show_statistics();
+         @|example_pipe, cli_show_statistics();
+    }
+    sessions("Show client sessions"), cli_show_sessions();{
+         detail("Show sessions detailed state"), cli_show_sessions("detail");
     }
 }
 
@@ -167,3 +173,12 @@ no("Negate") notify("Get notifications from backend"), cli_notify("EXAMPLE", "0"
 lock,cli_lock("candidate");
 unlock,cli_unlock("candidate");
 restart <plugin:string>, cli_restart_plugin();
+ping("Check packend liveness"), cli_ping();
+
+session("Client sessions") {
+   kill("Kill client session")
+      <session:uint32>("Client session number"), cli_kill_session("session");
+}
+
+update("Update private candidate from running configuration"), cli_update();
+

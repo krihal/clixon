@@ -33,7 +33,7 @@
 
   ***** END LICENSE BLOCK *****
 
- * 
+ *
  */
 
 #ifdef HAVE_CONFIG_H
@@ -49,15 +49,14 @@
 #include <time.h>
 #include <ctype.h>
 #include <unistd.h>
-#include <dirent.h>
 #include <syslog.h>
 #include <pwd.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <fcntl.h>
 #include <sys/wait.h>
 #include <sys/param.h>
 #include <sys/mount.h>
@@ -70,128 +69,121 @@
 
 /* Exported functions in this file are in clixon_cli_api.h */
 #include "clixon_cli_api.h"
-#include "cli_autocli.h"
 #include "cli_common.h" /* internal functions */
 
-/*! Given an xpath encoded in a cbuf, append a second xpath into the first (unless absolute path)
+/*! Insert (escaped) strings into expand commands
  *
- * The method reuses prefixes from xpath1 if they exist, otherwise the module prefix
- * from y is used. Unless the element is .., .
- * @param[in,out] cb0     Result XPath as cbuf
- * @param[in]     xpath1  Input XPath
- * @param[in]     y       Yang of xpath1
- * @param[in,out] nsc     Namespace
- * @retval        0       OK
- * @retval       -1       Error
- *
- * XXX: Predicates not handled
- * The algorithm is not fool-proof, there are many cases it may not work
- * To make it more complete, maybe parse the xpath to a tree and put it
- * back to an xpath after modifcations, something like:
-   if (xpath_parse(yang_argument_get(ypath), &xpt) < 0)
-     goto done;
-   if (xpath_tree2cbuf(xpt, xcb) < 0)
-     goto done;
+ * Help function to expand_dbvar
+ * Detect duplicates: for ordered-by system assume list is ordered, so you need
+ * just remember previous but for ordered-by system, check the whole list
+ * Also escape strings if necessary
+ * @param[in]  h        Clixon handle
+ * @param[in]  co       Matching cligen object
+ * @param[in]  xvec     XML vector
+ * @param[in]  xlen     Length of XML vector
+ * @param[out] commands Vector of function pointers to callback functions
+ * @retval     0        OK
+ * @retval    -1        Error
  */
 static int
-xpath_append(cbuf      *cb0,
-             char      *xpath1,
-             yang_stmt *y,
-             cvec      *nsc)
+expand_dbvar_insert(clixon_handle h,
+                    cg_obj       *co,
+                    cxobj       **xvec,
+                    size_t        xlen,
+                    cvec         *commands)
 {
-    int    retval = -1;
-    char **vec = NULL;
-    char  *v;
-    int    nvec;
-    int    i;
-    char  *myprefix;
-    char  *id = NULL;
-    char  *prefix = NULL;
-    int    initialups = 1; /* If starts with ../../.. */
-    char  *xpath0;
-    char  *ns;
-    int    ret;
-    int    j;
+    int        retval = -1;
+    cxobj     *x;
+    char      *body;
+    char      *bodyesc = NULL; /* escaped */
+    char      *bodyprev = NULL; /* previous */
+    cg_var    *cv;
+    yang_stmt *y;
+    yang_stmt *yp = NULL;
+    int        user_ordered_list = 0;
+    int        doesc;
+    int        i;
+    int        ret;
 
-    if (cb0 == NULL){
-        clixon_err(OE_XML, EINVAL, "cb0 is NULL");
-        goto done;
+    /* Dont escape if REST, peek on cligen-object */
+    if (co != NULL && ISREST(co)){
+        doesc = 0;
     }
-    if (xpath1 == NULL || strlen(xpath1)==0)
-        goto ok;
-    if ((myprefix = yang_find_myprefix(y)) == NULL)
-        goto done;
-    if ((vec = clicon_strsep(xpath1, "/", &nvec)) == NULL)
-        goto done;
-    if (xpath1[0] == '/')
-        cbuf_reset(cb0);
-    xpath0 = cbuf_get(cb0);
-    for (i=0; i<nvec; i++){
-        v = vec[i];
-        if (strlen(v) == 0)
-            continue;
-        if (nodeid_split(v, &prefix, &id) < 0)
-            goto done;
-        if (strcmp(id, ".") == 0)
-            initialups = 0;
-        else if (strcmp(id, "..") == 0){
-            if (initialups){
-                /* Subtract from xpath0 */
-                for (j=cbuf_len(cb0); j >= 0; j--){
-                    if (xpath0[j] != '/')
-                        continue;
-                    cbuf_trunc(cb0, j);
-                    break;
-                }
+    else
+        doesc = 1;
+    for (i = 0; i < xlen; i++) {
+        x = xvec[i];
+        /* First element, check if in ordered-by-user list */
+        if (i == 0){
+            if ((y = xml_spec(xvec[i])) != NULL &&
+                (yp = yang_parent_get(y)) != NULL &&
+                yang_keyword_get(yp) == Y_LIST &&
+                yang_find(yp, Y_ORDERED_BY, "user") != NULL){
+                user_ordered_list = 1;
             }
-            else{
-                initialups = 0;
-                cprintf(cb0, "/%s", id);
+        }
+        if (xml_type(x) == CX_BODY)
+            body = xml_value(x);
+        else
+            body = xml_body(x);
+        if (body == NULL)
+            continue;
+        bodyesc = NULL;
+        if (doesc) {
+            if ((ret = cligen_escape_need(body)) < 0)
+                goto done;
+            if (ret){
+                if ((bodyesc = cligen_escape_do(body)) == NULL)
+                    goto done;
+            }
+        }
+        if (user_ordered_list) {
+            /* Detect duplicates linearly in existing values */
+            cv = NULL;
+            while ((cv = cvec_each(commands, cv)) != NULL)
+                if (strcmp(cv_string_get(cv), bodyesc?bodyesc:body) == 0)
+                    break;
+            if (cv == NULL){
+                if (cvec_add_string(commands, NULL, bodyesc?bodyesc:body) < 0) {
+                    clixon_err(OE_UNIX, errno, "cvec_add_string");
+                    goto done;
+                }
             }
         }
         else{
-            initialups = 0;
-            /* If prefix is not in nsc, it needs to be added */
-            if (prefix && cvec_find(nsc, prefix) == NULL){
-                ns = NULL;
-                if ((ret = yang_find_namespace_by_prefix(y, prefix, &ns)) < 0)
-                    goto done;
-                if (ret == 0){
-                    clixon_err(OE_DB, 0, "Prefix %s does not have an associated namespace", prefix);
-                    goto done;
+            /* Remember previous */
+            if (bodyprev && strcmp(body, bodyprev) == 0){
+                if (bodyesc){
+                    free(bodyesc);
+                    bodyesc = NULL;
                 }
-                if (xml_nsctx_add(nsc, prefix, ns) < 0)
-                    goto done;
+                continue; /* duplicate, assume sorted */
             }
-            cprintf(cb0, "/%s:%s", prefix?prefix:myprefix, id);
+            bodyprev = body;
+            if (cvec_add_string(commands, NULL, bodyesc?bodyesc:body) < 0){
+                clixon_err(OE_UNIX, errno, "cvec_add_string");
+                goto done;
+            }
         }
-        if (prefix){
-            free(prefix);
-            prefix = NULL;
-        }
-        if (id){
-            free(id);
-            id = NULL;
+        if (bodyesc){
+            free(bodyesc);
+            bodyesc = NULL;
         }
     }
- ok:
     retval = 0;
  done:
-    if (prefix)
-        free(prefix);
-    if (id)
-        free(id);
-    free(vec);
+    if (bodyesc)
+        free(bodyesc);
     return retval;
 }
 
 /*! Completion callback of variable for configured data and automatically generated data model
  *
- * Returns an expand-type list of commands as used by cligen 'expand' 
+ * Returns an expand-type list of commands as used by cligen 'expand'
  * functionality.
  *
  * Assume callback given in a cligen spec: a <x:int expand_dbvar("db" "<xmlkeyfmt>")
- * @param[in]   h        clicon handle
+ * @param[in]   h        Clixon handle
  * @param[in]   name     Name of this function (eg "expand_dbvar")
  * @param[in]   cvv      The command so far. Eg: cvec [0]:"a 5 b"; [1]: x=5;
  * @param[in]   argv     Arguments given at the callback:
@@ -206,14 +198,16 @@ xpath_append(cbuf      *cb0,
  * The syntax of <api_path_fmt> is of RFC8040 api-path with the following extension:
  *   %s  Represents the values of cvv in order starting from element 1
  *   %k  Represents the (first) key of the (previous) list
+ * @note Label leafref-no-refer means do not expand leafrefs referred values, instead use the
+ * once in place
  */
 int
-expand_dbvar(void   *h,
-             char   *name,
-             cvec   *cvv,
-             cvec   *argv,
-             cvec   *commands,
-             cvec   *helptexts)
+expand_dbvar(clixon_handle h,
+             char         *name,
+             cvec         *cvv,
+             cvec         *argv,
+             cvec         *commands,
+             cvec         *helptexts)
 {
     int              retval = -1;
     cbuf            *api_path_fmt_cb = NULL;
@@ -227,27 +221,20 @@ expand_dbvar(void   *h,
     cxobj           *xe; /* direct ptr */
     cxobj           *xerr = NULL; /* free */
     size_t           xlen = 0;
-    cxobj           *x;
-    char            *bodystr;
-    int              i;
-    char            *bodystr0 = NULL; /* previous */
     cg_var          *cv;
-    cxobj           *xtop = NULL; /* xpath root */
-    cxobj           *xbot = NULL; /* xpath, NULL if datastore */
-    yang_stmt       *y = NULL; /* yang spec of xpath */
-    yang_stmt       *yp;
+    cg_obj          *co;
     cvec            *nsc = NULL;
-    int              ret;
     int              cvvi = 0;
     cbuf            *cbxpath = NULL;
-    yang_stmt       *ypath;
-    yang_stmt       *ytype;
-    char            *mtpoint = NULL;
+    char            *mtdomain = NULL;
+    char            *mtspec = NULL;
     yang_stmt       *yspec0 = NULL;
     cvec            *nsc0 = NULL;
-    char            *str;
     int              grouping_treeref;
     cvec            *callback_cvv;
+    int              argc = 0;
+    cvec            *cvv2 = NULL;
+    int              ret;
 
     if (argv == NULL || (cvec_len(argv) != 2 && cvec_len(argv) != 3)){
         clixon_err(OE_PLUGIN, EINVAL, "requires arguments: <db> <apipathfmt> [<mountpt>]");
@@ -257,7 +244,8 @@ expand_dbvar(void   *h,
         clixon_err(OE_FATAL, 0, "No DB_SPEC");
         goto done;
     }
-    if ((cv = cvec_i(argv, 0)) == NULL){
+    co = cligen_co_match(cli_cligen(h));
+    if ((cv = cvec_i(argv, argc++)) == NULL){
         clixon_err(OE_PLUGIN, 0, "Error when accessing argument <db>");
         goto done;
     }
@@ -268,16 +256,16 @@ expand_dbvar(void   *h,
         clixon_err(OE_PLUGIN, 0, "No such db name: %s", dbstr);
         goto done;
     }
-    if ((cv = cvec_i(argv, 1)) == NULL){
+    if ((cv = cvec_i(argv, argc++)) == NULL){
         clixon_err(OE_PLUGIN, 0, "Error when accessing argument <api_path>");
         goto done;
     }
-    if (autocli_grouping_treeref(h, &grouping_treeref) < 0)
-        goto done;
     if ((api_path_fmt_cb = cbuf_new()) == NULL){
         clixon_err(OE_PLUGIN, errno, "cbuf_new");
         goto done;
     }
+    if (autocli_grouping_treeref(h, &grouping_treeref) < 0)
+        goto done;
     if (grouping_treeref &&
         (callback_cvv = cligen_callback_arguments_get(cli_cligen(h))) != NULL){
         /* Concatenate callback arguments to a single prepend string */
@@ -286,57 +274,48 @@ expand_dbvar(void   *h,
     }
     cprintf(api_path_fmt_cb, "%s", cv_string_get(cv));
     api_path_fmt = cbuf_get(api_path_fmt_cb);
-    if (cvec_len(argv) > 2){ /* mountpoint */
-        /* api_path_fmt is without top-level */
-        cv = cvec_i(argv, 2);
-        str = cv_string_get(cv);
-        if (strncmp(str, "mtpoint:", strlen("mtpoint:")) != 0){
-            clixon_err(OE_PLUGIN, 0, "mtpoint does not begin with 'mtpoint:'");
-            goto done;
-        }
-        mtpoint = str + strlen("mtpoint:");
+    if ((cvv2 = cvec_append(clicon_data_cvec_get(h, "cli-edit-cvv"), cvv)) == NULL)
+        goto done;
+    cv = cvec_i(argv, argc++);
+    if (mtpoint_decode(cv_string_get(cv), ":", &mtdomain, &mtspec) < 0)
+        goto done;
+    if (mtdomain != NULL) {
         /* Get and combined api-path01 */
-        if (mtpoint_paths(yspec0, mtpoint, api_path_fmt, &api_path_fmt01) < 0)
+        if (mtpoint_paths(h, yspec0, mtdomain, mtspec, api_path_fmt, &api_path_fmt01) < 0)
             goto done;
-        if (api_path_fmt2api_path(api_path_fmt01, cvv, yspec0, &api_path, &cvvi) < 0)
+        if (api_path_fmt2api_path(api_path_fmt01, cvv2, yspec0, &api_path, &cvvi) < 0)
             goto done;
     }
-    else{
-        if (api_path_fmt2api_path(api_path_fmt, cvv, yspec0, &api_path, &cvvi) < 0)
+    else {
+        if (api_path_fmt2api_path(api_path_fmt, cvv2, yspec0, &api_path, &cvvi) < 0)
             goto done;
     }
     if (api_path == NULL)
         goto ok;
-    /* Create config top-of-tree */
-    if ((xtop = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
-        goto done;
-    xbot = xtop;
-    /* This is primarily to get "y", 
-     * xpath2xml would have worked!!
-     * XXX: but y is just the first in this list, there could be other y:s?
-     */
-    if ((ret = api_path2xml(api_path, yspec0, xtop, YC_DATANODE, 0, &xbot, &y, &xerr)) < 0)
-        goto done;
-    if (ret == 0){
-        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Expand datastore symbol");
-        goto done;
-    }
-    if (y == NULL){
-        clixon_err(OE_YANG, 0, "y is NULL");
-        goto done;
-    }
-    /* Transform api-path to xpath for netconf  */
-    if ((ret = api_path2xpath(api_path, yspec0, &xpath, &nsc, &xerr)) < 0)
-        goto done;
-    if (ret == 0){
-        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Expand datastore symbol");
-        goto done;
-    }
     if ((cbxpath = cbuf_new()) == NULL){
         clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
     }
-    if (mtpoint){
+    /* Get XPath and namespace context from api_path
+     * Issue: with NACM, the rpc can fail but dont want to return error / -1, instead return empty list
+     */
+    if (clixon_rpc_config_path_info(h, api_path, 0, NULL, NULL,
+                                    cvec_find(co->co_cvec, "leafref-no-refer") == NULL, NULL, NULL,
+                                    NULL, &xpath, &nsc,
+                                    NULL, NULL, NULL, NULL, NULL) < 0){
+        /* Try local call to find xpath and nsc, but this may not work over mountpoints */
+        if ((ret = api_path2xpath(api_path, yspec0, &xpath, &nsc, &xerr)) < 0)
+            goto done;
+        if (ret == 0){
+            clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Expand datastore symbol");
+            goto done;
+        }
+    }
+    if (xpath == NULL){
+        clixon_err(OE_YANG, 0, "xpath is NULL");
+        goto ok;
+    }
+    if (mtdomain){
         if (xml_nsctx_yangspec(yspec0, &nsc0) < 0)
             goto done;
         cv = NULL;      /* Append nsc0 to nsc */
@@ -344,91 +323,34 @@ expand_dbvar(void   *h,
             cvec_append_var(nsc, cv);
     }
     cprintf(cbxpath, "%s", xpath);
-    if (clicon_option_bool(h, "CLICON_CLI_EXPAND_LEAFREF") &&
-        (ytype = yang_find(y, Y_TYPE, NULL)) != NULL &&
-        strcmp(yang_argument_get(ytype), "leafref") == 0){
-        /* Special case for leafref. Detect leafref via Yang-type, 
-         * Get Yang path element, tentatively add the new syntax to the whole
-         * tree and apply the path to that.
-         * Last, the reference point for the xpath code below is changed to 
-         * the point of the tentative new xml.
-         * Here the whole syntax tree is loaded, and it would be better to offload
-         * such operations to the datastore by a generic xpath function.
-         */
-
-        /* 
-         * The syntax for a path argument is a subset of the XPath abbreviated
-         * syntax.  Predicates are used only for constraining the values for the
-         * key nodes for list entries.  Each predicate consists of exactly one
-         * equality test per key, and multiple adjacent predicates MAY be
-         * present if a list has multiple keys.  The syntax is formally defined
-         * by the rule "path-arg" in Section 14.
-         * The "path" XPath expression is conceptually evaluated in the
-         * following context, in addition to the definition in Section 6.4.1:
-         *
-         * - If the "path" statement is defined within a typedef, the context
-         * node is the leaf or leaf-list node in the data tree that
-         * references the typedef.
-         * - Otherwise, the context node is the node in the data tree for which
-         * the "path" statement is defined.
-         */
-        if ((ypath = yang_find(ytype, Y_PATH, NULL)) == NULL){
-            clixon_err(OE_DB, 0, "Leafref %s requires path statement", yang_argument_get(ytype));
-            goto done;
-        }
-        /* Extend xpath with leafref path: Append yang_argument_get(ypath) to xpath
-         */
-        if (xpath_append(cbxpath, yang_argument_get(ypath), y, nsc) < 0)
-            goto done;
-    }
     /* Get configuration based on cbxpath */
-    if (clicon_rpc_get_config(h, NULL, dbstr, cbuf_get(cbxpath), nsc, NULL, &xt) < 0)
+    if (clixon_rpc_get_config1(h, NULL, dbstr, cbuf_get(cbxpath), nsc, NULL, YB_NONE, &xt) < 0)
         goto done;
+    if ((ret = xml_bind_yang_mnt(h, xt, YB_MODULE, yspec0, 0, 1, &xerr)) < 0)
+        goto done;
+    if (ret == 0){
+        if ((xe = xpath_first(xerr, NULL, "/rpc-error")) != NULL)
+            clixon_err_netconf(h, OE_NETCONF, 0, xe, "Get configuration");
+        goto ok;
+    }
     if ((xe = xpath_first(xt, NULL, "/rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xe, "Get configuration");
         goto ok;
     }
     if (xpath_vec(xt, nsc, "%s", &xvec, &xlen, cbuf_get(cbxpath)) < 0)
         goto done;
-    /* Loop for inserting into commands cvec. 
-     * Detect duplicates: for ordered-by system assume list is ordered, so you need
-     * just remember previous
-     * but for ordered-by system, check the whole list
-     */
-    bodystr0 = NULL;
-    for (i = 0; i < xlen; i++) {
-        x = xvec[i];
-        if (xml_type(x) == CX_BODY)
-            bodystr = xml_value(x);
-        else
-            bodystr = xml_body(x);
-        if (bodystr == NULL)
-            continue; /* no body, cornercase */
-        if ((y = xml_spec(x)) != NULL &&
-            (yp = yang_parent_get(y)) != NULL &&
-            yang_keyword_get(yp) == Y_LIST &&
-            yang_find(yp, Y_ORDERED_BY, "user") != NULL){
-            /* Detect duplicates linearly in existing values */
-            {
-                cg_var *cv = NULL;
-                while ((cv = cvec_each(commands, cv)) != NULL)
-                    if (strcmp(cv_string_get(cv), bodystr) == 0)
-                        break;
-                if (cv == NULL)
-                    cvec_add_string(commands, NULL, bodystr);
-            }
-        }
-        else{
-            if (bodystr0 && strcmp(bodystr, bodystr0) == 0)
-                continue; /* duplicate, assume sorted */
-            bodystr0 = bodystr;
-            /* RFC3986 decode */
-            cvec_add_string(commands, NULL, bodystr);
-        }
-    }
+    /* Loop for inserting into commands cvec. */
+    if (expand_dbvar_insert(h, co, xvec, xlen, commands) < 0)
+        goto done;
  ok:
     retval = 0;
  done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
+    if (cvv2)
+        cvec_free(cvv2);
     if (nsc0)
         cvec_free(nsc0);
     if (api_path_fmt_cb)
@@ -445,8 +367,6 @@ expand_dbvar(void   *h,
         free(api_path);
     if (xvec)
         free(xvec);
-    if (xtop)
-        xml_free(xtop);
     if (xt)
         xml_free(xt);
     if (xpath)
@@ -456,7 +376,7 @@ expand_dbvar(void   *h,
 
 /*! Completion callback of variable for yang schema list nodes
  *
- * Typical yang: 
+ * Typical yang:
  *     container foo { list bar; }
  *   modA:
  *     augment foo bar;
@@ -464,7 +384,7 @@ expand_dbvar(void   *h,
  *     augment foo fie;
  * This function expands foo to: bar, fie...
  * Or (if <module> is true): modA:bar, modB:fie...
- * @param[in]   h        clicon handle
+ * @param[in]   h        Clixon handle
  * @param[in]   name     Name of this function
  * @param[in]   cvv      The command so far. Eg: cvec [0]:"a 5 b"; [1]: x=5;
  * @param[in]   argv     Arguments given at the callback:
@@ -476,7 +396,7 @@ expand_dbvar(void   *h,
  * @retval     -1        Error
  */
 int
-expand_yang_list(void   *h,
+expand_yang_list(clixon_handle h,
                  char   *name,
                  cvec   *cvv,
                  cvec   *argv,
@@ -537,17 +457,161 @@ expand_yang_list(void   *h,
             cvec_add_string(helptexts, NULL, "Service");
     }
     retval = 0;
- done:    
+ done:
     if (cb)
         cbuf_free(cb);
     return retval;
 }
 
-/*! CLI callback show yang spec. If arg given matches yang argument string 
+/*! Completion callback of variable for yang enum type of bits
+ *
+ * Typical yang:
+ *   type bits {
+ *      bit default {
+ *         position 0;
+ *      }
+ *      bit msg {
+ *         position 1;
+ *      }
+ *      ...
+ *   }
+ * This function expands x to default, msg,...
+ * @param[in]   h        Clixon handle
+ * @param[in]   name     Name of this function
+ * @param[in]   cvv      The command so far. Eg: cvec [0]:"a 5 b"; [1]: x=5;
+ * @param[in]   argv     Arguments given at the callback:
+ *   <schemanode>        Absolute YANG schema-node (eg: /ctrl:services)
+ *   <modname>           true|false: Show with api-path module-name, eg moda:foo, modb:fie
+ * @param[out]  commands vector of function pointers to callback functions
+ * @param[out]  helptxt  vector of pointers to helptexts
+ * @retval      0        OK
+ * @retval     -1        Error
+ * @see expand_yang_list
+ */
+int
+expand_yang_bits(clixon_handle h,
+                 char         *name,
+                 cvec         *cvv,
+                 cvec         *argv,
+                 cvec         *commands,
+                 cvec         *helptexts)
+{
+    int        retval = -1;
+    int        argc = 0;
+    cg_var    *cv;
+    char      *schema_nodeid;
+    yang_stmt *yspec0;
+    yang_stmt *ytype = NULL;
+    yang_stmt *yn;
+    yang_stmt *ys;
+    yang_stmt *yrestype = NULL;
+    yang_stmt *ydesc;
+    int        inext;
+
+    if (argv == NULL || cvec_len(argv) != 1) {
+        clixon_err(OE_PLUGIN, EINVAL, "requires arguments: <schemanode>");
+        goto done;
+    }
+    if ((cv = cvec_i(argv, argc++)) == NULL){
+        clixon_err(OE_PLUGIN, 0, "Error when accessing argument <schemanode>");
+        goto done;
+    }
+    schema_nodeid = cv_string_get(cv);
+    yspec0 = clicon_config_yang(h); // Alt: clicon_dbspec_yang(h)
+    if (yang_abs_schema_nodeid(yspec0, schema_nodeid, &yn) < 0)
+        goto done;
+    if (yang_type_get(yn, NULL, &ytype, NULL, NULL, NULL, NULL, NULL) < 0)
+        goto done;
+    if (yang_type_resolve_bits(yn, ytype, &yrestype) < 0)
+        goto done;
+    if (yrestype) {
+        inext = 0;
+        while ((ys = yn_iter(yrestype, &inext)) != NULL) {
+            if (yang_keyword_get(ys) != Y_BIT)
+                continue;
+            cvec_add_string(commands, NULL, yang_argument_get(ys));
+        if ((ydesc = yang_find(ys, Y_DESCRIPTION, NULL)) != NULL)
+            cvec_add_string(helptexts, NULL, yang_argument_get(ydesc));
+        else
+            cvec_add_string(helptexts, NULL, "Bit");
+        }
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Completion callback of variable for file directory
+ *
+ * Returns an expand-type list of commands as used by cligen 'expand'
+ * functionality.
+ *
+ * Assume callback given in a cligen spec: a <x:int expand_dbvar("db" "<xmlkeyfmt>")
+ * @param[in]   h        Clixon handle
+ * @param[in]   name     Name of this function (eg "expand_dbvar")
+ * @param[in]   cvv      The command so far. Eg: cvec [0]:"a 5 b"; [1]: x=5;
+ * @param[in]   argv     Arguments given at the callback:
+ *   <dir>    File directory
+ *   <regex>  Regexp of files to show
+ * @param[out]  commands vector of function pointers to callback functions
+ * @param[out]  helptxt  vector of pointers to helptexts
+ * @retval      0        OK
+ * @retval     -1        Error
+ * @code
+ *    <callback:string expand_dir("/usr/local/var/pipedir", "\.sh$")>("comment"), Command;
+ * @endcode
+ * @see expand_dbvar
+ */
+int
+expand_dir(clixon_handle h,
+           char   *name,
+           cvec   *cvv,
+           cvec   *argv,
+           cvec   *commands,
+           cvec   *helptexts)
+{
+    int            retval = -1;
+    int            argc = 0;
+    cg_var        *cv;
+    char          *dir;
+    char          *regexp = NULL;
+    struct dirent *dp = NULL;
+    int            ndp;
+    int            i;
+
+    if (argv == NULL || cvec_len(argv) < 1 || cvec_len(argv) > 2){
+        clixon_err(OE_PLUGIN, EINVAL, "requires arguments: <dir> [<regexp>]");
+        goto done;
+    }
+    if ((cv = cvec_i(argv, argc++)) == NULL){
+        clixon_err(OE_PLUGIN, 0, "Error when accessing argument <schemanode>");
+        goto done;
+    }
+    dir = cv_string_get(cv);
+    if (cvec_len(argv) > argc){
+        if ((cv = cvec_i(argv, argc++)) == NULL){
+            clixon_err(OE_PLUGIN, 0, "Error when accessing argument <schemanode>");
+            goto done;
+        }
+        regexp = cv_string_get(cv);
+    }
+    if ((ndp = clicon_file_dirent(dir, &dp, regexp, S_IFREG)) < 0)
+        goto done;
+    for (i = 0; i < ndp; i++) {
+        cvec_add_string(commands, NULL, dp[i].d_name);
+    }
+    retval = 0;
+ done:
+    if (dp)
+        free(dp);
+    return retval;
+}
+
+/*! CLI callback show yang spec. If arg given matches yang argument string
  *
  * @param[in]  h     Clixon handle
  * @param[in]  cvv   Vector of command variables
- * @param[in]  argv  
+ * @param[in]  argv
  * @retval     0     OK
  * @retval    -1     Error
  */
@@ -586,7 +650,7 @@ show_yang(clixon_handle h,
  * @param[in] h            Clixon handle
  * @param[in] db           Datastore
  * @param[in] format       Output format
- * @param[in] pretty        
+ * @param[in] pretty
  * @param[in] state
  * @param[in] withdefault  RFC 6243 with-default modes
  * @param[in] extdefault   with-defaults with propriatary extensions
@@ -610,31 +674,50 @@ cli_show_common(clixon_handle    h,
                 char            *xpath,
                 int              fromroot,
                 cvec            *nsc,
-                int              skiptop
-                )
+                int              skiptop)
 {
-    int              retval = -1;
-    cxobj           *xt = NULL;
-    cxobj           *xerr;
-    cxobj          **vec = NULL;
-    size_t           veclen;
-    cxobj           *xp;
-    int              i;
+    int     retval = -1;
+    cxobj  *xt = NULL;
+    cxobj **vec = NULL;
+    size_t  veclen;
+    cxobj  *xe;
+    cxobj  *xerr = NULL;
+    int     cli_aware = 1;
+    cbuf   *cb = NULL;
+    yang_stmt *yspec0 = NULL;
+    int        ret;
 
     if (state && strcmp(db, "running") != 0){
         clixon_err(OE_FATAL, 0, "Show state only for running database, not %s", db);
         goto done;
     }
     if (state == 0){     /* Get configuration-only from a database */
-        if (clicon_rpc_get_config(h, NULL, db, xpath, nsc, withdefault, &xt) < 0)
+        if ((ret = clixon_rpc_get_config1(h, NULL, db, xpath, nsc, withdefault, YB_NONE, &xt)) < 0){
             goto done;
+        }
     }
-    else {               /* Get configuration and state from running */
-        if (clicon_rpc_get(h, xpath, nsc, CONTENT_ALL, -1, withdefault, &xt) < 0)
-            goto done;
+    /* Get configuration and state from running */
+    else  if ((ret = clixon_rpc_get1(h, xpath, nsc, CONTENT_ALL, -1, withdefault, YB_NONE, &xt)) < 0){
+        goto done;
     }
-    if ((xerr = xpath_first(xt, NULL, "/rpc-error")) != NULL){
-        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Get configuration");
+    if ((xe = xpath_first(xt, NULL, "/rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xe, "Get configuration");
+        goto ok;
+    }
+    if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
+        clixon_err(OE_FATAL, 0, "No DB_SPEC");
+        goto done;
+    }
+    if ((ret = xml_bind_yang_mnt(h, xt, YB_MODULE, yspec0, 0, 1, &xerr)) < 0)
+        goto done;
+    if (ret == 0){
+        cxobj *xe;
+        if ((xe = xpath_first(xerr, NULL, "/rpc-error")) != NULL)
+            clixon_err_netconf(h, OE_NETCONF, 0, xe, "Get configuration");
+        goto ok;
+    }
+    if ((xe = xpath_first(xt, NULL, "/rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xe, "Get configuration");
         goto done;
     }
     /* Special tagged modes: strip wd:default=true attribute and (optionally) nodes associated with it */
@@ -654,62 +737,43 @@ cli_show_common(clixon_handle    h,
     if (xpath_vec(xt, nsc, "%s", &vec, &veclen, xpath) < 0)
         goto done;
     if (veclen){
-        /* Special case LIST */
-        if (format == FORMAT_JSON){
-            switch (format){
-            case FORMAT_JSON:
-                if (xml2json_vec(stdout, vec, veclen, pretty, cligen_output, skiptop) < 0)
-                    goto done;
-                break;
-            default:
-                break;
-            }
+        // XXX vec not needed?
+        if ((cb = cbuf_new()) == NULL){
+            clixon_err(OE_UNIX, errno, "cbuf_new");
+            goto done;
         }
-        else    /* Default */
-            for (i=0; i<veclen; i++){
-                xp = vec[i];
-                /* Print configuration according to format */
-                switch (format){
-                case FORMAT_XML:
-                    if (clixon_xml2file(stdout, xp, 0, pretty, NULL, cligen_output, skiptop, 1) < 0)
-                        goto done;
-                    if (!pretty && i == veclen-1)
-                        cligen_output(stdout, "\n");
-                    break;
-                case FORMAT_TEXT: /* XXX does not handle multiple leaf-list */
-                    if (clixon_text2file(stdout, xp, 0, cligen_output, skiptop, 1) < 0)
-                        goto done;
-                    break;
-                case FORMAT_CLI:
-                    /* If xp is not bound, cli prints are skipped */
-                    if (clixon_cli2file(h, stdout, xp, prepend, cligen_output, skiptop) < 0) /* cli syntax */
-                        goto done;
-                    break;
-                case FORMAT_NETCONF:
-                    if (i==0){
-                        cligen_output(stdout, "<rpc xmlns=\"%s\" %s><edit-config><target><candidate/></target><config>",
-                                      NETCONF_BASE_NAMESPACE, NETCONF_MESSAGE_ID_ATTR);
-                        if (pretty)
-                            cligen_output(stdout, "\n");
-                    }
-                    if (clixon_xml2file(stdout, xp, 2, pretty, NULL, cligen_output, skiptop, 1) < 0)
-                        goto done;
-                    if (i == veclen-1)
-                        cligen_output(stdout, "</config></edit-config></rpc>]]>]]>\n");
-                    break;
-                default:
-                    break;
-                }
-            }
+        if (format == FORMAT_NETCONF){
+            if (clixon_rpc_translate_format(h, FORMAT_XML, xpath, nsc, xt, pretty, skiptop, cli_aware, prepend, cb) < 0)
+                goto done;
+            cligen_output(stdout, "<rpc xmlns=\"%s\" %s",
+                          NETCONF_BASE_NAMESPACE, NETCONF_MESSAGE_ID_ATTR);
+            cligen_output(stdout, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+            cligen_output(stdout, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, clicon_username_get(h));
+            cligen_output(stdout, "><edit-config><target><candidate/></target><config>");
+            if (pretty)
+                cligen_output(stdout, "\n");
+            cligen_output(stdout, "%s", cbuf_get(cb));
+            cligen_output(stdout, "</config></edit-config></rpc>]]>]]>\n");
+        }
+        else {
+            if (clixon_rpc_translate_format(h, format, xpath, nsc, xt, pretty, skiptop, cli_aware, prepend, cb) < 0)
+                goto done;
+            cligen_output(stdout, "%s", cbuf_get(cb));
+        }
     }
     else if (format == FORMAT_JSON)
         cligen_output(stdout, "{}\n");
+ ok:
     retval = 0;
 done:
+    if (cb)
+        cbuf_free(cb);
     if (vec)
         free(vec);
     if (xt)
         xml_free(xt);
+    if (xerr)
+        xml_free(xerr);
     return retval;
 }
 
@@ -737,11 +801,22 @@ cli_show_option_format(clixon_handle     h,
         clixon_err(OE_PLUGIN, 0, "Not valid format: %s", formatstr);
         goto done;
     }
+    /* Special pipe xml default handling */
+    if (format == FORMAT_PIPE_XML_DEFAULT){
+        if (cligen_spipe_get(cli_cligen(h)) != -1)
+            format = FORMAT_XML;
+        else
+            format = FORMAT_DEFAULT;
+    }
     /* Special default format handling */
     if (format == FORMAT_DEFAULT){
         formatstr = clicon_option_str(h, "CLICON_CLI_OUTPUT_FORMAT");
         if ((int)(format = format_str2int(formatstr)) < 0){
             clixon_err(OE_PLUGIN, 0, "Not valid format: %s", formatstr);
+            goto done;
+        }
+        if (format > FORMAT_NETCONF){
+            clixon_err(OE_PLUGIN, 0, "Not concrete format: %d", format);
             goto done;
         }
     }
@@ -846,7 +921,7 @@ cli_show_option_withdefault(cvec  *argv,
  *   <namespace>     xpath default namespace (or NULL) not needed for xpath=NULL
  *   <pretty>        true|false: pretty-print or not
  *   <state>         true|false: also print state
- *   <default>       Retrieval mode: report-all, trim, explicit, report-all-tagged, 
+ *   <default>       Retrieval mode: report-all, trim, explicit, report-all-tagged,
  *                   NULL, report-all-tagged-default, report-all-tagged-strip (extended)
  *   <prepend>       CLI prefix: prepend before cli syntax output
  * @retval      0    OK
@@ -947,8 +1022,10 @@ show_conf_xpath(clixon_handle h,
 {
     int              retval = -1;
     char            *dbname;
-    char            *xpath;
+    char            *xpath0;
+    char            *xpath = NULL;
     cg_var          *cv;
+    cvec            *nsc0 = NULL;
     cvec            *nsc = NULL;
     yang_stmt       *yspec;
     int              fromroot = 0;
@@ -967,21 +1044,32 @@ show_conf_xpath(clixon_handle h,
         clixon_err(OE_PLUGIN, EINVAL, "Requires one variable to be <xpath>");
         goto done;
     }
-    xpath = cv_string_get(cv);
-    /* Create canonical namespace */
-    if (xml_nsctx_yangspec(yspec, &nsc) < 0)
-        goto done;
-    /* Look for and add default namespace variable in command */
+    xpath0 = cv_string_get(cv);
+    /* Look for default namespace variable in command (Should probably be obsoleted with new path-info rpc) */
     if ((cv = cvec_find(cvv, "ns")) != NULL){
-        if (xml_nsctx_add(nsc, NULL, cv_string_get(cv)) < 0)
+        if ((nsc0 = cvec_new(0)) == NULL){
+            clixon_err(OE_UNIX, errno, "cvec_new");
+            goto done;
+        }
+        if (xml_nsctx_add(nsc0, NULL, cv_string_get(cv)) < 0)
             goto done;
     }
+    /* Get XPath and namespace context from api_path */
+    if (clixon_rpc_config_path_info(h, NULL, 0, xpath0, nsc0,
+                                    0, NULL, NULL,
+                                    NULL, &xpath, &nsc,
+                                    NULL, NULL, NULL, NULL, NULL) < 0)
+        goto done;
     if (cli_show_common(h, dbname, FORMAT_XML, 1, 0,
                         NULL, NULL,
                         NULL, xpath, fromroot, nsc, 0) < 0)
         goto done;
     retval = 0;
 done:
+    if (xpath)
+        free(xpath);
+    if (nsc0)
+        xml_nsctx_free(nsc0);
     if (nsc)
         xml_nsctx_free(nsc);
     return retval;
@@ -1012,17 +1100,17 @@ cli_show_version(clixon_handle h,
  *  [<mt-point>]     Optional YANG path-arg/xpath from mount-point
  *   <dbname>        Name of datastore, such as "running"
  * -- from here optional:
- *   <format>        "text"|"xml"|"json"|"cli"|"netconf" (see format_enum), default: xml
+ *   <format>        text|xml|json|cli|netconf|default (see format_enum), default: xml
  *   <pretty>        true|false: pretty-print or not
  *   <state>         true|false: also print state
- *   <default>       Retrieval mode: report-all, trim, explicit, report-all-tagged, 
+ *   <default>       Retrieval mode: report-all, trim, explicit, report-all-tagged,
  *                   NULL, report-all-tagged-default, report-all-tagged-strip (extended)
  *   <prepend>       CLI prefix: prepend before cli syntax output
  *   <fromroot>      true|false: Show from root
  * @retval     0     OK
  * @retval    -1     Error
  * @code
- *   clispec: 
+ *   clispec:
  *      show config @datamodelshow, cli_show_auto("candidate", "xml");
  *   cli run:
  *      > set table parameter a value x
@@ -1057,24 +1145,43 @@ cli_show_auto(clixon_handle h,
     yang_stmt       *yspec0;
     char            *api_path = NULL;
     int              cvvi = 0;
+    cvec            *cvv2 = NULL; /* cvv2 = cvv0 + cvv1 */
+    cg_var          *cv;
     char            *api_path_fmt;  /* xml key format */
     char            *api_path_fmt01 = NULL;
-    char            *str;
-    char            *mtpoint = NULL;
+    char            *mtdomain = NULL;
+    char            *mtspec = NULL;
     int              fromroot = 0;
+    cbuf            *api_path_fmt_cb = NULL;
 
     if (cvec_len(argv) < 2 || cvec_len(argv) > 9){
         clixon_err(OE_PLUGIN, EINVAL, "Received %d arguments. Expected:: <api-path-fmt>* <database> [<format> <pretty> <state> <default> <prepend> <fromroot>]", cvec_len(argv));
         goto done;
     }
-    api_path_fmt = cv_string_get(cvec_i(argv, argc++));
-    str = cv_string_get(cvec_i(argv, argc++));
-    if (str && strncmp(str, "mtpoint:", strlen("mtpoint:")) == 0){
-        mtpoint = str + strlen("mtpoint:");
-        dbname = cv_string_get(cvec_i(argv, argc++));
+    if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
+        clixon_err(OE_FATAL, 0, "No DB_SPEC");
+        goto done;
     }
-    else
-        dbname = str;
+    if ((cv = cvec_i(argv, argc++)) == NULL){
+        clixon_err(OE_PLUGIN, 0, "Error when accessing argument <api-path>");
+        goto done;
+    }
+    if ((api_path_fmt_cb = cbuf_new()) == NULL){
+        clixon_err(OE_PLUGIN, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(api_path_fmt_cb, "%s", cv_string_get(cv));
+    api_path_fmt = cbuf_get(api_path_fmt_cb);
+    cv = cvec_i(argv, argc++);
+    if (mtpoint_decode(cv_string_get(cv), ":", &mtdomain, &mtspec) < 0)
+        goto done;
+    if (mtdomain){
+        cv = cvec_i(argv, argc++);
+        dbname = cv_string_get(cv);
+    }
+    else{
+        dbname = cv_string_get(cv);
+    }
     if (cvec_len(argv) > argc)
         if (cli_show_option_format(h, argv, argc++, &format) < 0)
             goto done;
@@ -1099,19 +1206,17 @@ cli_show_auto(clixon_handle h,
         if (cli_show_option_bool(argv, argc++, &fromroot) < 0)
             goto done;
     }
-    if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
-        clixon_err(OE_FATAL, 0, "No DB_SPEC");
+    if ((cvv2 = cvec_append(clicon_data_cvec_get(h, "cli-edit-cvv"), cvv)) == NULL)
         goto done;
-    }
-    if (mtpoint){
+    if (mtdomain){
         /* Get and combined api-path01 */
-        if (mtpoint_paths(yspec0, mtpoint, api_path_fmt, &api_path_fmt01) < 0)
+        if (mtpoint_paths(h, yspec0, mtdomain, mtspec, api_path_fmt, &api_path_fmt01) < 0)
             goto done;
-        if (api_path_fmt2api_path(api_path_fmt01, cvv, yspec0, &api_path, &cvvi) < 0)
+        if (api_path_fmt2api_path(api_path_fmt01, cvv2, yspec0, &api_path, &cvvi) < 0)
             goto done;
     }
     else{
-        if (api_path_fmt2api_path(api_path_fmt, cvv, yspec0, &api_path, &cvvi) < 0)
+        if (api_path_fmt2api_path(api_path_fmt, cvv2, yspec0, &api_path, &cvvi) < 0)
             goto done;
     }
     if (api_path2xpath(api_path, yspec0, &xpath, &nsc, NULL) < 0)
@@ -1126,6 +1231,14 @@ cli_show_auto(clixon_handle h,
         goto done;
     retval = 0;
  done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
+    if (api_path_fmt_cb)
+        cbuf_free(api_path_fmt_cb);
+    if (cvv2)
+        cvec_free(cvv2);
     if (api_path_fmt01)
         free(api_path_fmt01);
     if (nsc)
@@ -1140,7 +1253,7 @@ cli_show_auto(clixon_handle h,
 /*! Show configuration callback for autocli edit modes using tree working point
  *
  * Can be used together with "edit modes". The xpath is derived from
- * the current "cli-edit-mode" as described here: 
+ * the current "cli-edit-mode" as described here:
  *     https://clixon-docs.readthedocs.io/en/latest/cli.html#edit-modes
  * @param[in]  h     Clixon handle
  * @param[in]  cvv   Vector of variables from CLIgen command-line
@@ -1150,7 +1263,7 @@ cli_show_auto(clixon_handle h,
  *   <format>        "text"|"xml"|"json"|"cli"|"netconf" (see format_enum), default: xml
  *   <pretty>        true|false: pretty-print or not
  *   <state>         true|false: also print state
- *   <default>       Retrieval mode: report-all, trim, explicit, report-all-tagged, 
+ *   <default>       Retrieval mode: report-all, trim, explicit, report-all-tagged,
  *                   NULL, report-all-tagged-default, report-all-tagged-strip (extended)
  *   <prepend>       CLI prefix: prepend before cli syntax output
  * @retval     0     OK
@@ -1168,7 +1281,7 @@ code
  *           <value>x</value>
  *        </parameter>
  * @endcode
- * @see cli_show_auto    autocli with expansion 
+ * @see cli_show_auto    autocli with expansion
  * @see cli_show_config  with no autocli coupling
  */
 int
@@ -1188,9 +1301,12 @@ cli_show_auto_mode(clixon_handle h,
     int              argc = 0;
     int              skiptop = 0;
     char            *xpath = NULL;
+    char            *mtxpath = NULL;
     yang_stmt       *yspec0;
     yang_stmt       *yspec;
     char            *api_path = NULL;
+    char            *mtdomain = NULL;
+    char            *mtspec = NULL;
     char            *mtpoint = NULL;
     yang_stmt       *yu;
     cbuf            *cbxpath = NULL;
@@ -1233,13 +1349,16 @@ cli_show_auto_mode(clixon_handle h,
     else
         api_path = "/";
     if (clicon_data_get(h, "cli-edit-mtpoint", &mtpoint) == 0 && strlen(mtpoint)){
-        if (yang_path_arg(yspec0, mtpoint, &yu) < 0)
+        if (mtpoint_decode(mtpoint, ":", &mtdomain, &mtspec) < 0)
             goto done;
-        if (yang_mount_get(yu, mtpoint, &yspec) < 0)
+        if (yang_mount_get_xpath(h, mtdomain, mtspec, NULL, &mtxpath) < 0)
+            goto done;
+        if (yang_path_arg(yspec0, mtxpath, &yu) < 0)
+            goto done;
+        if (yang_mount_get(yu, mtxpath, &yspec) < 0)
             goto done;
     }
-    yspec = yspec0;
-    if (api_path2xpath(api_path, yspec, &xpath, &nsc, NULL) < 0)
+    if (clixon_rpc_api_path2xml(h, api_path, NULL, NULL, &xpath, &nsc) < 0)
         goto done;
     if (xpath == NULL){
         clixon_err(OE_FATAL, 0, "Invalid api-path: %s", api_path);
@@ -1249,7 +1368,7 @@ cli_show_auto_mode(clixon_handle h,
         clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
     }
-    if (mtpoint){
+    if (mtxpath){
         /*
          * XXX disabled the line below, because otherwise the path up to the
          * mount point would be added twice to cbxpath. This is because the
@@ -1271,6 +1390,10 @@ cli_show_auto_mode(clixon_handle h,
         goto done;
     retval = 0;
  done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
     if (nsc0)
         cvec_free(nsc0);
     if (cbxpath)
@@ -1286,7 +1409,7 @@ cli_show_auto_mode(clixon_handle h,
  *
  * @param[in]  h    Clixon handle
  * @param[in]  cvv  Vector of command variables
- * @param[in]  argv  
+ * @param[in]  argv
  * @retval     0    OK
  * @retval    -1    Error
 '* @see clicon_option_dump clicon_option_dump1
@@ -1296,60 +1419,19 @@ cli_show_options(clixon_handle h,
                  cvec         *cvv,
                  cvec         *argv)
 {
-    int            retval = -1;
-    clicon_hash_t *hash = clicon_options(h);
-    int            i;
-    char         **keys = NULL;
-    void          *val;
-    size_t         klen;
-    size_t         vlen;
-    cxobj         *x = NULL;
+    int retval = -1;
 
-    if (clicon_hash_keys(hash, &keys, &klen) < 0)
+    if (clicon_option_dump1(h, stdout, FORMAT_XML, 1) < 0)
         goto done;
-    for(i = 0; i < klen; i++) {
-        val = clicon_hash_value(hash, keys[i], &vlen);
-        if (vlen){
-            if (((char*)val)[vlen-1]=='\0') /* assume string */
-                fprintf(stdout, "%s: \"%s\"\n", keys[i], (char*)val);
-            else
-                fprintf(stdout, "%s: 0x%p , length %zu\n", keys[i], val, vlen);
-        }
-        else
-            fprintf(stdout, "%s: NULL\n", keys[i]);
-    }
-    /* Next print CLICON_FEATURE, CLICON_YANG_DIR and CLICON_SNMP_MIB from config tree
-     * Since they are lists they are placed in the config tree.
-     */
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
-        if (strcmp(xml_name(x), "CLICON_YANG_DIR") != 0)
-            continue;
-        fprintf(stdout, "%s: \"%s\"\n", xml_name(x), xml_body(x));
-    }
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
-        if (strcmp(xml_name(x), "CLICON_FEATURE") != 0)
-            continue;
-        fprintf(stdout, "%s: \"%s\"\n", xml_name(x), xml_body(x));
-    }
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
-        if (strcmp(xml_name(x), "CLICON_SNMP_MIB") != 0)
-            continue;
-        fprintf(stdout, "%s: \"%s\"\n", xml_name(x), xml_body(x));
-    }
-   retval = 0;
+    retval = 0;
  done:
-    if (keys)
-        free(keys);
     return retval;
 }
 
 /*! Show pagination
  *
  * @param[in]  h    Clixon handle
- * @param[in]  cvv  Vector of cli string and instantiated variables 
+ * @param[in]  cvv  Vector of cli string and instantiated variables
  * @param[in]  argv Vector. Format: <xpath> <prefix> <namespace> <format> <limit>
  * @retval     0    OK
  * @retval    -1    Error
@@ -1434,7 +1516,7 @@ cli_pagination(clixon_handle h,
                     goto done;
                 break;
             case FORMAT_JSON:
-                if (clixon_json2file(stdout, xc, 1, cligen_output, 0, 1) < 0)
+                if (clixon_json2file(stdout, xc, 1, cligen_output, 0, 1, 0) < 0)
                     goto done;
                 break;
             case FORMAT_TEXT:
@@ -1480,344 +1562,6 @@ cli_pagination(clixon_handle h,
     return retval;
 }
 
-/*! Translate to CLI commands in cbuf
- *
- * Howto: join strings and pass them down. 
- * Identify unique/index keywords for correct set syntax.
- * @param[in]     h       Clixon handle
- * @param[in,out] cb      Cligen buffer to write to
- * @param[in]     xn      XML Parse-tree (to translate)
- * @param[in]     prepend Print this text in front of all commands.
- * @retval        0       OK
- * @retval       -1       Error
- * @see clixon_cli2file
- */
-static int
-cli2cbuf(clixon_handle     h,
-         cbuf             *cb,
-         cxobj            *xn,
-         char             *prepend)
-{
-    int              retval = -1;
-    cxobj           *xe = NULL;
-    cbuf            *cbpre = NULL;
-    yang_stmt       *ys;
-    int              match;
-    char            *body;
-    int              compress = 0;
-    autocli_listkw_t listkw;
-    int              exist = 0;
-    char            *name;
-
-    if (autocli_list_keyword(h, &listkw) < 0)
-        goto done;
-    if (xml_type(xn)==CX_ATTR)
-        goto ok;
-    if ((ys = xml_spec(xn)) == NULL)
-        goto ok;
-    if (yang_extension_value(ys, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
-        goto done;
-    if (exist)
-        goto ok;
-    exist = 0;
-    if (yang_extension_value(ys, "alias", CLIXON_AUTOCLI_NS, &exist, &name) < 0)
-        goto done;
-    if (!exist)
-        name = xml_name(xn);
-    /* If leaf/leaf-list or presence container, then print line */
-    if (yang_keyword_get(ys) == Y_LEAF ||
-        yang_keyword_get(ys) == Y_LEAF_LIST){
-        if (prepend)
-            cprintf(cb, "%s", prepend);
-        if (listkw != AUTOCLI_LISTKW_NONE)
-            cprintf(cb, "%s ", name);
-        if ((body = xml_body(xn)) != NULL){
-            if (index(body, ' '))
-                cprintf(cb, "\"%s\"", body);
-            else
-                cprintf(cb, "%s", body);
-        }
-        cprintf(cb, "\n");
-        goto ok;
-    }
-    /* Create prepend variable string */
-    if ((cbpre = cbuf_new()) == NULL){
-        clixon_err(OE_PLUGIN, errno, "cbuf_new");
-        goto done;
-    }
-    if (prepend)
-        cprintf(cbpre, "%s", prepend);
-
-    /* If non-presence container && HIDE mode && only child is 
-     * a list, then skip container keyword
-     * See also yang2cli_container */
-    if (autocli_compress(h, ys, &compress) < 0)
-        goto done;
-    if (!compress)
-        cprintf(cbpre, "%s ", xml_name(xn));
-
-    /* If list then first loop through keys */
-    if (yang_keyword_get(ys) == Y_LIST){
-        xe = NULL;
-        while ((xe = xml_child_each(xn, xe, -1)) != NULL){
-            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
-                goto done;
-            if (!match)
-                continue;
-            if (listkw == AUTOCLI_LISTKW_ALL)
-                cprintf(cbpre, "%s ", xml_name(xe));
-            cprintf(cbpre, "%s ", xml_body(xe));
-        }
-    }
-    else if ((yang_keyword_get(ys) == Y_CONTAINER) &&
-             yang_find(ys, Y_PRESENCE, NULL) != NULL){
-        /* If presence container, then print as leaf (but continue to children) */
-        if (prepend)
-            cprintf(cb, "%s", prepend);
-        if (listkw != AUTOCLI_LISTKW_NONE)
-            cprintf(cb, "%s ", xml_name(xn));
-        if ((body = xml_body(xn)) != NULL){
-            if (index(body, ' '))
-                cprintf(cb, "\"%s\"", body);
-            else
-                cprintf(cb, "%s", body);
-        }
-        cprintf(cb, "\n");
-    }
-
-    /* For lists, print cbpre before its elements */
-    if (yang_keyword_get(ys) == Y_LIST)
-        cprintf(cb, "%s\n", cbuf_get(cbpre));
-    /* Then loop through all other (non-keys) */
-    xe = NULL;
-    while ((xe = xml_child_each(xn, xe, -1)) != NULL){
-        if (yang_keyword_get(ys) == Y_LIST){
-            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
-                goto done;
-            if (match)
-                continue; /* Not key itself */
-        }
-        if (cli2cbuf(h, cb, xe, cbuf_get(cbpre)) < 0)
-            goto done;
-    }
- ok:
-    retval = 0;
- done:
-    if (cbpre)
-        cbuf_free(cbpre);
-    return retval;
-}
-
-/*! Translate from XML to CLI commands, internal
- *
- * Howto: join strings and pass them down. 
- * Identify unique/index keywords for correct set syntax.
- * @param[in] h        Clixon handle
- * @param[in] f        Output FILE (eg stdout)
- * @param[in] xn       XML Parse-tree (to translate)
- * @param[in] prepend  Print this text in front of all commands.
- * @param[in] fn       Callback to make print function
- * @retval    0        OK
- * @retval   -1        Error
- */
-static int
-cli2file(clixon_handle     h,
-         FILE             *f,
-         cxobj            *xn,
-         char             *prepend,
-         clicon_output_cb *fn)
-{
-    int              retval = -1;
-    cxobj           *xe = NULL;
-    cbuf            *cbpre = NULL;
-    yang_stmt       *ys;
-    int              match;
-    char            *body;
-    int              compress = 0;
-    autocli_listkw_t listkw;
-    int              exist = 0;
-    char            *name;
-
-    if (autocli_list_keyword(h, &listkw) < 0)
-        goto done;
-    if (xml_type(xn)==CX_ATTR)
-        goto ok;
-    if ((ys = xml_spec(xn)) == NULL)
-        goto ok;
-    if (yang_extension_value(ys, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
-        goto done;
-    if (exist)
-        goto ok;
-    exist = 0;
-    if (yang_extension_value(ys, "alias", CLIXON_AUTOCLI_NS, &exist, &name) < 0)
-        goto done;
-    if (!exist)
-        name = xml_name(xn);
-    /* If leaf/leaf-list or presence container, then print line */
-    if (yang_keyword_get(ys) == Y_LEAF ||
-        yang_keyword_get(ys) == Y_LEAF_LIST){
-        if (prepend)
-            (*fn)(f, "%s", prepend);
-        if (listkw != AUTOCLI_LISTKW_NONE)
-            (*fn)(f, "%s ", name);
-        if ((body = xml_body(xn)) != NULL){
-            if (index(body, ' '))
-                (*fn)(f, "\"%s\"", body);
-            else
-                (*fn)(f, "%s", body);
-        }
-        (*fn)(f, "\n");
-        goto ok;
-    }
-    /* Create prepend variable string */
-    if ((cbpre = cbuf_new()) == NULL){
-        clixon_err(OE_PLUGIN, errno, "cbuf_new");
-        goto done;
-    }
-    if (prepend)
-        cprintf(cbpre, "%s", prepend);
-
-    /* If non-presence container && HIDE mode && only child is 
-     * a list, then skip container keyword
-     * See also yang2cli_container */
-    if (autocli_compress(h, ys, &compress) < 0)
-        goto done;
-    if (!compress)
-        cprintf(cbpre, "%s ", xml_name(xn));
-
-    /* If list then first loop through keys */
-    if (yang_keyword_get(ys) == Y_LIST){
-        xe = NULL;
-        while ((xe = xml_child_each(xn, xe, -1)) != NULL){
-            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
-                goto done;
-            if (!match)
-                continue;
-            if (listkw == AUTOCLI_LISTKW_ALL)
-                cprintf(cbpre, "%s ", xml_name(xe));
-            cprintf(cbpre, "%s ", xml_body(xe));
-        }
-    }
-    else if ((yang_keyword_get(ys) == Y_CONTAINER) &&
-             yang_find(ys, Y_PRESENCE, NULL) != NULL){
-        /* If presence container, then print as leaf (but continue to children) */
-        if (prepend)
-            (*fn)(f, "%s", prepend);
-        if (listkw != AUTOCLI_LISTKW_NONE)
-            (*fn)(f, "%s ", xml_name(xn));
-        if ((body = xml_body(xn)) != NULL){
-            if (index(body, ' '))
-                (*fn)(f, "\"%s\"", body);
-            else
-                (*fn)(f, "%s", body);
-        }
-        (*fn)(f, "\n");
-    }
-
-    /* For lists, print cbpre before its elements */
-    if (yang_keyword_get(ys) == Y_LIST)
-        (*fn)(f, "%s\n", cbuf_get(cbpre));
-    /* Then loop through all other (non-keys) */
-    xe = NULL;
-    while ((xe = xml_child_each(xn, xe, -1)) != NULL){
-        if (yang_keyword_get(ys) == Y_LIST){
-            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
-                goto done;
-            if (match)
-                continue; /* Not key itself */
-        }
-        if (cli2file(h, f, xe, cbuf_get(cbpre), fn) < 0)
-            goto done;
-    }
- ok:
-    retval = 0;
- done:
-    if (cbpre)
-        cbuf_free(cbpre);
-    return retval;
-}
-
-/*! Translate from XML to CLI commands
- *
- * Howto: join strings and pass them down. 
- * Identify unique/index keywords for correct set syntax.
- * @param[in] h        Clixon handle
- * @param[in] f        Output FILE (eg stdout)
- * @param[in] xn       XML Parse-tree (to translate)
- * @param[in] prepend  Print this text in front of all commands.
- * @param[in] fn       File print function (if NULL, use fprintf)
- * @param[in] skiptop  0: Include top object 1: Skip top-object, only children, 
- * @retval    0        OK
- * @retval   -1        Error
- * @see clixon_cli2cbuf
- */
-int
-clixon_cli2file(clixon_handle     h,
-                FILE             *f,
-                cxobj            *xn,
-                char             *prepend,
-                clicon_output_cb *fn,
-                int               skiptop)
-{
-    int   retval = 1;
-    cxobj *xc;
-
-    if (fn == NULL)
-        fn = fprintf;
-    if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL)
-            if (cli2file(h, f, xc, prepend, fn) < 0)
-                goto done;
-    }
-    else {
-        if (cli2file(h, f, xn, prepend, fn) < 0)
-            goto done;
-    }
-    retval = 0;
- done:
-    return retval;
-}
-
-/*! Translate from XML to CLI commands
- *
- * Howto: join strings and pass them down. 
- * Identify unique/index keywords for correct set syntax.
- * @param[in] h        Clixon handle
- * @param[in] f        Output FILE (eg stdout)
- * @param[in] xn       XML Parse-tree (to translate)
- * @param[in] prepend  Print this text in front of all commands.
- * @param[in] fn       File print function (if NULL, use fprintf)
- * @param[in] skiptop  0: Include top object 1: Skip top-object, only children, 
- * @retval    0        OK
- * @retval   -1        Error
- * @see clixon_cli2file
- */
-int
-clixon_cli2cbuf(clixon_handle     h,
-                cbuf             *cb,
-                cxobj            *xn,
-                char             *prepend,
-                int               skiptop)
-{
-    int   retval = 1;
-    cxobj *xc;
-
-    if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL)
-            if (cli2cbuf(h, cb, xc, prepend) < 0)
-                goto done;
-    }
-    else {
-        if (cli2cbuf(h, cb, xn, prepend) < 0)
-            goto done;
-    }
-    retval = 0;
- done:
-    return retval;
-}
-
 /* Transform uin64 to KiB / MiB / GiB / TiB and postfix
  *
  * @param[in]  inr  Input number
@@ -1857,12 +1601,76 @@ translatenumber(uint64_t   inr,
     return 0;
 }
 
+/*! Print a two-line column header for the statistics tables
+ *
+ * Column width is 12. Names longer than 12 are split: first line shows chars
+ * 0..11, second line shows chars 12..23 (right-aligned in a 12-wide field).
+ * A blank second line is only printed if any name exceeds 12 characters.
+ * @param[in]  label    Left-hand label column (16-wide)
+ * @param[in]  col1hdr  First numeric column header (e.g. "Total")
+ * @param[in]  xp       <datastores> XML node to iterate for datastore names
+ */
+static void
+stats_print_header(const char *label,
+                   const char *col1hdr,
+                   cxobj      *xp)
+{
+    cxobj *x;
+    char  *name;
+    int    ix;
+    int    need2 = 0;
+
+    /* Check if any name exceeds 12 chars */
+    if (xp != NULL){
+        ix = 0;
+        while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
+            if (strcmp(xml_name(x), "datastore") != 0)
+                continue;
+            name = xml_find_body(x, "name");
+            if (name && strlen(name) > 12){
+                need2 = 1;
+                break;
+            }
+        }
+    }
+    /* Line 1: first 12 chars of each name */
+    cligen_output(stdout, "%-16s %12s", label, col1hdr);
+    if (xp != NULL){
+        ix = 0;
+        while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
+            if (strcmp(xml_name(x), "datastore") != 0)
+                continue;
+            name = xml_find_body(x, "name");
+            if (name)
+                cligen_output(stdout, " %12.12s", name);
+        }
+    }
+    cligen_output(stdout, "\n");
+    if (!need2)
+        return;
+    /* Line 2: chars 12..23 of each name (blank for short names) */
+    cligen_output(stdout, "%-16s %12s", "", "");
+    if (xp != NULL){
+        ix = 0;
+        while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
+            if (strcmp(xml_name(x), "datastore") != 0)
+                continue;
+            name = xml_find_body(x, "name");
+            if (name && strlen(name) > 12)
+                cligen_output(stdout, " %12.12s", name + 12);
+            else
+                cligen_output(stdout, " %12s", "");
+        }
+    }
+    cligen_output(stdout, "\n");
+}
+
 /*! CLI callback show memory statistics (and numbers)
  *
  * mempry in KiB
  * @param[in]  h     Clixon handle
- * @param[in]  cvv   Vector of cli string and instantiated variables
- * @param[in]  argv  Arguments given at the callback: [(cli|backend|all) [detail]]
+ * @param[in]  cvv   Vector of cli string and instantiated variables could be "detail", "cli", "backend"
+ * @param[in]  argv  Arguments given at the callback
  * @retval     0     OK
  * @retval    -1     Error
  */
@@ -1873,24 +1681,26 @@ cli_show_statistics(clixon_handle h,
 {
     int         retval = -1;
     cbuf       *cb = NULL;
+    cbuf       *cb2 = NULL;
     cxobj      *xret = NULL;
+    cxobj      *xret_all = NULL;
     cxobj      *xerr;
-    char       *what = NULL;
     int         cli = 0;
     int         backend = 0;
     int         detail = 0;
+    int         ix;
     pt_head    *ph;
     parse_tree *pt;
     uint64_t    nr;
     uint64_t    tnr0;
     uint64_t    tnr = 0;
-    size_t      sz;
+    uint64_t    sz;
+    size_t      esz;
     size_t      tsz0;
     size_t      tsz = 0;
     yang_stmt  *ymounts;
     yang_stmt  *ydomain;
     yang_stmt  *yspec;
-    cg_var     *cv;
     cxobj      *xp;
     char       *domain;
     char       *name;
@@ -1899,33 +1709,15 @@ cli_show_statistics(clixon_handle h,
     char       *unit;
     int         inext;
     int         inext2;
+    int         ti;
+    char        valbuf[32];
 
-    if (argv == NULL || (cvec_len(argv) < 1 || cvec_len(argv) > 2)){
-        clixon_err(OE_PLUGIN, EINVAL, "Expected arguments: [(cli|backend|all) [detail]]");
-        goto done;
-    }
-    cv = cvec_i(argv, 0);
-    what = cv_string_get(cv);
-    if (strcmp(what, "cli") == 0)
-        cli++;
-    else if (strcmp(what, "backend") == 0)
-        backend++;
-    else if (strcmp(what, "all") == 0){
+    detail = cvec_find(cvv, "detail") != NULL;
+    cli = cvec_find(cvv, "cli") != NULL;
+    backend = cvec_find(cvv, "backend") != NULL;
+    if (cli == 0 && backend == 0){
         cli++;
         backend++;
-    }
-    else {
-        clixon_err(OE_PLUGIN, EINVAL, "Unexpected argument: %s, expected: cli|backend|all", what);
-        goto done;
-    }
-    if (cvec_len(argv) > 1 &&
-        (cv = cvec_i(argv, 1)) != NULL){
-        if (strcmp(cv_string_get(cv), "detail") != 0){
-            clixon_err(OE_PLUGIN, EINVAL, "Unexpected argument: %s, expected: detail",
-                       cv_string_get(cv));
-            goto done;
-        }
-        detail = 1;
     }
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_PLUGIN, errno, "cbuf_new");
@@ -1936,6 +1728,8 @@ cli_show_statistics(clixon_handle h,
         goto done;
     }
     if (cli) {
+        if (backend)
+            cligen_output(stdout, "CLI:\n====\n");
         if (!detail) {
             cligen_output(stdout, "%-25s %-10s\n", "YANG", "Mem");
         }
@@ -1945,17 +1739,17 @@ cli_show_statistics(clixon_handle h,
             inext2 = 0;
             while ((yspec = yn_iter(ydomain, &inext2)) != NULL) {
                 name = yang_argument_get(yspec);
-                nr = 0; sz = 0;
-                if (yang_stats(yspec, 0, &nr, &sz) < 0)
+                nr = 0; esz = 0;
+                if (yang_stats(yspec, 0, &nr, &esz) < 0)
                     goto done;
                 tnr += nr;
-                tsz += sz;
+                tsz += esz;
                 if (detail) {
-                    cligen_output(stdout, "YANG-%s-%s-size: %" PRIu64 "\n", domain, name, sz);
+                    cligen_output(stdout, "YANG-%s-%s-size: %zu\n", domain, name, esz);
                     cligen_output(stdout, "YANG-%s-%s-nr: %" PRIu64 "\n", domain, name, nr);
                 }
                 else{
-                    translatenumber(sz, &u64, &unit);
+                    translatenumber(esz, &u64, &unit);
                     cprintf(cb, "%s/%s", domain, name);
                     cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", cbuf_get(cb), u64, unit);
                     cbuf_reset(cb);
@@ -1963,7 +1757,7 @@ cli_show_statistics(clixon_handle h,
             }
         }
         if (detail){
-            cligen_output(stdout, "YANG-total-size: %" PRIu64 "\n", tsz);
+            cligen_output(stdout, "YANG-total-size: %zu\n", tsz);
             cligen_output(stdout, "YANG-total-nr: %" PRIu64 "\n", tnr);
         }
         else {
@@ -1981,19 +1775,19 @@ cli_show_statistics(clixon_handle h,
         while ((ph = cligen_ph_each(cli_cligen(h), ph)) != NULL) {
             if ((pt = cligen_ph_parsetree_get(ph)) == NULL)
                 continue;
-            nr = 0; sz = 0;
-            pt_stats(pt, &nr, &sz);
+            nr = 0; esz = 0;
+            pt_stats(pt, &nr, &esz);
             tnr += nr;
-            tsz += sz;
+            tsz += esz;
             if (detail){
-                cligen_output(stdout, "CLIspec-%s-size: %" PRIu64 "\n", cligen_ph_name_get(ph), sz);
+                cligen_output(stdout, "CLIspec-%s-size: %zu\n", cligen_ph_name_get(ph), esz);
                 cligen_output(stdout, "CLIspec-%s-nr: %" PRIu64 "\n", cligen_ph_name_get(ph), nr);
             }
         }
         if (detail){
-            cligen_output(stdout, "CLIspec-total-size: %" PRIu64 "\n", tsz);
+            cligen_output(stdout, "CLIspec-total-size: %zu\n", tsz);
             cligen_output(stdout, "CLIspec-total-nr: %" PRIu64 "\n", tnr);
-            cligen_output(stdout, "Mem-Total-size: %" PRIu64 "\n", tsz0+tsz);
+            cligen_output(stdout, "Mem-Total-size: %zu\n", tsz0+tsz);
             cligen_output(stdout, "Mem-Total-nr: %" PRIu64 "\n", tnr0+tnr);
         }
         else {
@@ -2004,11 +1798,22 @@ cli_show_statistics(clixon_handle h,
         }
     }
     if (backend) {
+        static const char *xtypenames[] = {
+            "element", "body", "attr", "name", "prefix",
+            "childvec", "ns-cache", "cv", "value", NULL
+        };
+
+        if (cli)
+            cligen_output(stdout, "\nBackend:\n========\n");
+        /* First RPC: xml-type not set (default "all") to get totals and YANG stats */
+        cbuf_reset(cb);
         cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
-        cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR); /* XXX: use incrementing sequence */
+        cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+        cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, clicon_username_get(h));
+        cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR);
         cprintf(cb, ">");
         cprintf(cb, "<stats xmlns=\"%s\">", CLIXON_LIB_NS);
-        if (detail)
+        if (0 && detail)
             cprintf(cb, "<modules>true</modules>");
         cprintf(cb, "</stats>");
         cprintf(cb, "</rpc>");
@@ -2026,34 +1831,152 @@ cli_show_statistics(clixon_handle h,
                 goto done;
         }
         else {
-            cligen_output(stdout, "%-25s %-10s\n", "Datastore", "Mem");
+            /* Save "all" response for YANG section and totals */
+            xret_all = xret;
+            xret = NULL;
+            /* --- XML per-type table --- */
+            /* Print two-line header: Total first, then per-datastore */
+            stats_print_header("XML memory", "Total",
+                               xml_find_type(xret_all, NULL, "datastores", CX_ELMNT));
+            /* Per-type rows */
+            for (ti = 0; xtypenames[ti]; ti++){
+                cbuf_reset(cb);
+                cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+                cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+                cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, clicon_username_get(h));
+                cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR);
+                cprintf(cb, ">");
+                cprintf(cb, "<stats xmlns=\"%s\">", CLIXON_LIB_NS);
+                cprintf(cb, "<xml-type>%s</xml-type>", xtypenames[ti]);
+                cprintf(cb, "</stats>");
+                cprintf(cb, "</rpc>");
+                if (clicon_rpc_netconf(h, cbuf_get(cb), &xret, NULL) < 0)
+                    goto done;
+                if (xml_rootchild(xret, 0, &xret) < 0)
+                    goto done;
+                if ((cb2 = cbuf_new()) == NULL){
+                    clixon_err(OE_PLUGIN, errno, "cbuf_new");
+                    goto done;
+                }
+                tsz = 0;
+                if ((xp = xml_find_type(xret, NULL, "datastores", CX_ELMNT)) != NULL){
+                    ix = 0;
+                    while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
+                        if (strcmp(xml_name(x), "datastore") != 0)
+                            continue;
+                        parse_uint64(xml_find_body(x, "size"), &sz, NULL);
+                        tsz += sz;
+                        translatenumber(sz, &u64, &unit);
+                        snprintf(valbuf, sizeof(valbuf), "%" PRIu64 "%s", u64, unit);
+                        cprintf(cb2, " %12s", valbuf);
+                    }
+                }
+                translatenumber(tsz, &u64, &unit);
+                snprintf(valbuf, sizeof(valbuf), "%" PRIu64 "%s", u64, unit);
+                cligen_output(stdout, "%-16s %12s%s\n",
+                              xtypenames[ti], valbuf, cbuf_get(cb2));
+                cbuf_free(cb2);
+                cb2 = NULL;
+                xml_free(xret);
+                xret = NULL;
+            }
+            /* Total row from "all" response */
+            if ((cb2 = cbuf_new()) == NULL){
+                clixon_err(OE_PLUGIN, errno, "cbuf_new");
+                goto done;
+            }
             tsz = 0;
-            if ((xp = xml_find_type(xret, NULL, "datastores", CX_ELMNT)) != NULL){
-                x = NULL;
-                while ((x = xml_child_each(xp, x, CX_ELMNT)) != NULL) {
+            if ((xp = xml_find_type(xret_all, NULL, "datastores", CX_ELMNT)) != NULL){
+                ix = 0;
+                while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
                     if (strcmp(xml_name(x), "datastore") != 0)
                         continue;
                     parse_uint64(xml_find_body(x, "size"), &sz, NULL);
                     tsz += sz;
-                    name = xml_find_body(x, "name");
                     translatenumber(sz, &u64, &unit);
-                    if (strlen(name) > 25){
-                        cligen_output(stdout, "%s \\\n", name);
-                        cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", "", u64, unit);
-                    }
-                    else{
-                        cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", name, u64, unit);
-                    }
+                    snprintf(valbuf, sizeof(valbuf), "%" PRIu64 "%s", u64, unit);
+                    cprintf(cb2, " %12s", valbuf);
                 }
             }
             translatenumber(tsz, &u64, &unit);
-            cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", "XML Total", u64, unit);
+            snprintf(valbuf, sizeof(valbuf), "%" PRIu64 "%s", u64, unit);
+            cligen_output(stdout, "%-16s %12s%s\n",
+                          "Total", valbuf, cbuf_get(cb2));
+            cbuf_free(cb2);
+            cb2 = NULL;
             tsz0 = tsz;
             tsz = 0;
-            cligen_output(stdout, "%s\n", "YANG");
-            if ((xp = xml_find_type(xret, NULL, "module-sets", CX_ELMNT)) != NULL){
-                x = NULL;
-                while ((x = xml_child_each(xp, x, CX_ELMNT)) != NULL) {
+            /* --- XML nr (count) table --- */
+            stats_print_header("XML objects", "Total",
+                               xml_find_type(xret_all, NULL, "datastores", CX_ELMNT));
+            for (ti = 0; xtypenames[ti]; ti++){
+                cbuf_reset(cb);
+                cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+                cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+                cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, clicon_username_get(h));
+                cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR);
+                cprintf(cb, ">");
+                cprintf(cb, "<stats xmlns=\"%s\">", CLIXON_LIB_NS);
+                cprintf(cb, "<xml-type>%s</xml-type>", xtypenames[ti]);
+                cprintf(cb, "</stats>");
+                cprintf(cb, "</rpc>");
+                if (clicon_rpc_netconf(h, cbuf_get(cb), &xret, NULL) < 0)
+                    goto done;
+                if (xml_rootchild(xret, 0, &xret) < 0)
+                    goto done;
+                if ((cb2 = cbuf_new()) == NULL){
+                    clixon_err(OE_PLUGIN, errno, "cbuf_new");
+                    goto done;
+                }
+                tnr = 0;
+                if ((xp = xml_find_type(xret, NULL, "datastores", CX_ELMNT)) != NULL){
+                    ix = 0;
+                    while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
+                        if (strcmp(xml_name(x), "datastore") != 0)
+                            continue;
+                        parse_uint64(xml_find_body(x, "nr"), &nr, NULL);
+                        tnr += nr;
+                        snprintf(valbuf, sizeof(valbuf), "%" PRIu64, nr);
+                        cprintf(cb2, " %12s", valbuf);
+                    }
+                }
+                snprintf(valbuf, sizeof(valbuf), "%" PRIu64, tnr);
+                cligen_output(stdout, "%-16s %12s%s\n",
+                              xtypenames[ti], valbuf, cbuf_get(cb2));
+                cbuf_free(cb2);
+                cb2 = NULL;
+                xml_free(xret);
+                xret = NULL;
+            }
+            /* Total nr row from "all" response */
+            if ((cb2 = cbuf_new()) == NULL){
+                clixon_err(OE_PLUGIN, errno, "cbuf_new");
+                goto done;
+            }
+            tnr = 0;
+            if ((xp = xml_find_type(xret_all, NULL, "datastores", CX_ELMNT)) != NULL){
+                ix = 0;
+                while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
+                    if (strcmp(xml_name(x), "datastore") != 0)
+                        continue;
+                    parse_uint64(xml_find_body(x, "nr"), &nr, NULL);
+                    tnr += nr;
+                    snprintf(valbuf, sizeof(valbuf), "%" PRIu64, nr);
+                    cprintf(cb2, " %12s", valbuf);
+                }
+            }
+            snprintf(valbuf, sizeof(valbuf), "%" PRIu64, tnr);
+            cligen_output(stdout, "%-16s %12s%s\n",
+                          "Total", valbuf, cbuf_get(cb2));
+            cbuf_free(cb2);
+            cb2 = NULL;
+            tsz0 = tsz;
+            tsz = 0;
+            /* --- YANG section --- */
+            cligen_output(stdout, "%-16s\n", "YANG");
+            if ((xp = xml_find_type(xret_all, NULL, "module-sets", CX_ELMNT)) != NULL){
+                ix = 0;
+                while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
                     if (strcmp(xml_name(x), "module-set") != 0)
                         continue;
                     if ((name = xml_find_body(x, "name")) == NULL)
@@ -2061,27 +1984,35 @@ cli_show_statistics(clixon_handle h,
                     parse_uint64(xml_find_body(x, "size"), &sz, NULL);
                     tsz += sz;
                     translatenumber(sz, &u64, &unit);
-                    if (strlen(name) > 25){
+                    if (strlen(name) > 24){
                         cligen_output(stdout, "%s\n", name);
                         if (sz != 0){
-                            cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", "", u64, unit);
+                            cligen_output(stdout, "%-24s %" PRIu64 "%-10s\n", "", u64, unit);
                         }
                     }
                     else{
-                        cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", name, u64, unit);
+                        cligen_output(stdout, "%-24s %" PRIu64 "%-10s\n", name, u64, unit);
                     }
                 }
             }
             translatenumber(tsz, &u64, &unit);
-            cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", "YANG Total", u64, unit);
+            cligen_output(stdout, "%-24s %" PRIu64 "%-10s\n", "YANG Total", u64, unit);
             translatenumber(tsz0+tsz, &u64, &unit);
-            cligen_output(stdout, "%-25s %" PRIu64 "%-10s\n", "Mem Total", u64, unit);
+            cligen_output(stdout, "%-24s %" PRIu64 "%-10s\n", "Mem Total", u64, unit);
+            if (xret_all){
+                xml_free(xret_all);
+                xret_all = NULL;
+            }
         }
     }
     retval = 0;
  done:
     if (xret)
         xml_free(xret);
+    if (xret_all)
+        xml_free(xret_all);
+    if (cb2)
+        cbuf_free(cb2);
     if (cb)
         cbuf_free(cb);
     return retval;
@@ -2142,4 +2073,269 @@ cli_format_show(clixon_handle h,
     str = clicon_option_str(h, "CLICON_CLI_OUTPUT_FORMAT");
     cligen_output(stderr, "%s\n", str);
     return 0;
+}
+
+/*! Show client sessions
+ *
+ * @param[in] h
+ * @param[in] cvv
+ * @param[in] argv : "detail"?
+ * @retval    0    OK
+ * @retval   -1    Error
+ */
+int
+cli_show_sessions(clixon_handle h,
+                  cvec         *cvv,
+                  cvec         *argv)
+{
+    int      retval = -1;
+    cvec    *nsc = NULL;
+    cxobj   *xret = NULL;
+    cxobj   *xdbs = NULL;
+    cxobj   *xerr;
+    cxobj   *x;
+    cbuf    *cb = NULL;
+    cxobj   *xsess;
+    cxobj  **vec = NULL;
+    size_t   veclen;
+    char    *b;
+    char    *sid;
+    int      i;
+    cg_var  *cv;
+    int      detail = 0;
+    uint32_t session_id;
+    char    *locked_by = NULL;
+
+    if (argv != NULL && cvec_len(argv) != 1){
+        clixon_err(OE_PLUGIN, EINVAL, "optional argument: <detail>");
+        goto done;
+    }
+    if (cvec_len(argv) == 1){
+        if ((cv = cvec_i(argv, 0)) == NULL){
+            clixon_err(OE_PLUGIN, 0, "Error when accessing argument <detail>");
+            goto done;
+        }
+        detail = strcmp(cv_string_get(cv), "detail")==0;
+    }
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_PLUGIN, errno, "cbuf_new");
+        goto done;
+    }
+    /* Get config */
+    if ((nsc = xml_nsctx_init("ncm", "urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring")) == NULL)
+        goto done;
+    if (clicon_rpc_get(h, "ncm:netconf-state/ncm:sessions", nsc, CONTENT_NONCONFIG, -1, "report-all", &xret) < 0)
+        goto done;
+    if ((xerr = xpath_first(xret, NULL, "/rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_XML, 0, xerr, "Get sessions");
+        goto done;
+    }
+    if (xpath_vec(xret, NULL, "netconf-state/sessions/session", &vec, &veclen) < 0)
+        goto done;
+    if (clicon_rpc_get(h, "ncm:netconf-state/ncm:datastores/ncm:datastore[ncm:name='candidate']/ncm:locks", nsc, CONTENT_NONCONFIG, -1, "report-all", &xdbs) < 0)
+        goto done;
+    if ((xerr = xpath_first(xdbs, NULL, "/rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_XML, 0, xerr, "Get locks");
+        goto done;
+    }
+    if ((x = xpath_first(xdbs, NULL, "netconf-state/datastores/datastore[name='candidate']/locks/global-lock/locked-by-session")) != NULL){
+        locked_by = xml_body(x);
+    }
+    if (!detail && veclen){
+        cligen_output(stdout, "%-8s %-10s %-15s %-10s %-15s\n", "Id", "User", "Type", "Locks", "Time");
+        cligen_output(stdout, "===============================================================\n");
+    }
+    clicon_session_id_get(h, &session_id);
+    for (i=0; i<veclen; i++){
+        xsess = vec[i];
+        if (detail){
+            if (clixon_xml2file(stdout, xsess, 0, 1, NULL, cligen_output, 0, 1) < 0)
+                goto done;
+        }
+        else{
+            sid = xml_find_body(xsess, "session-id");
+            if (sid) {
+                if (session_id == atoi(sid))
+                    cligen_output(stdout, "*");
+                else
+                    cligen_output(stdout, " ");
+            }
+            cligen_output(stdout, "%-8s",  sid?sid:"");
+            b = xml_find_body(xsess, "username");
+            cligen_output(stdout, "%-11s",  b?b:"");
+            b = xml_find_body(xsess, "transport");
+            cligen_output(stdout, "%-16s",  b?b:"");
+            if (locked_by && strcmp(sid, locked_by) == 0)
+                cligen_output(stdout, "%-11s", "candidate");
+            else
+                cligen_output(stdout, "%-11s", "");
+            b = xml_find_body(xsess, "login-time");
+            cligen_output(stdout, "%-16s",  b?b:"");
+
+            cligen_output(stdout, "\n");
+        }
+    }
+    retval = 0;
+ done:
+    if (nsc)
+        cvec_free(nsc);
+    if (vec)
+        free(vec);
+    if (xret)
+        xml_free(xret);
+    if (xdbs)
+        xml_free(xdbs);
+    if (cb)
+        cbuf_free(cb);
+    return retval;
+}
+
+/*! Given mount-point and api_path_fmt, find api_path
+ *
+ * @param[in]  h            Clixon handle
+ * @param[in]  cvv          Vector of cli string and instantiated variable
+ * @param[in]  mtpoint      Moint-point on the form: <domain>:<spec>
+ * @param[in]  api_path_fmt API-path meta-format
+ * @param[in]  cvv_i        Index into cvv of last cvv entry used.
+ * @param[out] api_path     Deallocate with free
+ * @retval     0            OK
+ * @retval    -1            Error
+ */
+int
+cli_apipath(clixon_handle h,
+            cvec         *cvv,
+            const char   *domain,
+            const char   *spec,
+            const char   *api_path_fmt,
+            int          *cvvi,
+            char        **api_path)
+{
+    int        retval = -1;
+    char      *api_path_fmt01 = NULL;
+    yang_stmt *yspec0;
+
+    if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
+        clixon_err(OE_FATAL, 0, "No DB_SPEC");
+        goto done;
+    }
+    if (domain){
+        /* Get and combined api-path01 */
+        if (mtpoint_paths(h, yspec0, domain, spec, api_path_fmt, &api_path_fmt01) < 0)
+            goto done;
+        if (api_path_fmt2api_path(api_path_fmt01, cvv, yspec0, api_path, cvvi) < 0)
+            goto done;
+    }
+    else{
+        if (api_path_fmt2api_path(api_path_fmt, cvv, yspec0, api_path, cvvi) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    if (api_path_fmt01)
+        free(api_path_fmt01);
+    return retval;
+}
+
+/*! Show details about a configured node: yang, namespaces, etc"
+ *
+ * @param[in]   h        Clixon handle
+ * @param[in]   cvv      The command so far. Eg: cvec [0]:"a 5 b"; [1]: x=5;
+ * @param[in]   argv     Arguments given at the callback
+ * @retval      0        OK
+ * @retval     -1        Error
+ */
+int
+cli_show_config_info(clixon_handle h,
+                     cvec         *cvv,
+                     cvec         *argv)
+{
+    int        retval = -1;
+    cbuf      *api_path_fmt_cb = NULL;    /* xml key format */
+    char      *api_path_fmt = NULL;
+    char      *api_path = NULL;
+    cvec      *nsc = NULL;
+    char      *xpath = NULL;
+    cg_var    *cv;
+    char      *str;
+    char      *mtdomain = NULL;
+    char      *mtspec = NULL;
+    char      *symbol = NULL;
+    char      *prefix = NULL;
+    char      *ns = NULL;
+    char      *module = NULL;
+    char      *filename = NULL;
+    int        i;
+
+    if ((api_path_fmt_cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    /* Concatenate all argv strings to a single string
+     * Variant of cvec_concat_cb() where api-path-fmt may be interleaved with mtpoint,
+     * eg /api-path-fmt2 mtpoint /api-path-fmt1 /api-path-fmt0
+     * Note loop is reverse and concat is done only for xpaths starting with "/"
+     */
+    for (i=cvec_len(argv)-1; i>=0; i--){
+        cv = cvec_i(argv, i);
+        if ((str = cv_string_get(cv)) == NULL)
+            continue;
+        if (strncmp(str, MTPOINT_PREFIX, strlen(MTPOINT_PREFIX)) == 0){
+            if (mtpoint_decode(str, ":", &mtdomain, &mtspec) < 0)
+                goto done;
+            continue;
+        }
+        if (str[0] != '/')
+            continue;
+        cprintf(api_path_fmt_cb, "%s", str);
+    }
+    api_path_fmt = cbuf_get(api_path_fmt_cb);
+    if (cli_apipath(h, cvv, mtdomain, mtspec, api_path_fmt, NULL, &api_path) < 0)
+        goto done;
+    if (clixon_rpc_config_path_info(h, api_path, 1, NULL, NULL,
+                                    0, NULL, NULL, NULL, &xpath, &nsc,
+                                    &symbol, &prefix, &ns, &module, &filename) < 0)
+        goto done;
+    cligen_output(stdout, "Symbol:     %s\n", symbol);
+    cligen_output(stdout, "Module:     %s\n", module);
+    cligen_output(stdout, "File:       %s\n", filename);
+    cligen_output(stdout, "Namespace:  %s\n", ns);
+    cligen_output(stdout, "Prefix:     %s\n", prefix);
+    cligen_output(stdout, "XPath:      %s\n", xpath);
+    if (cvec_len(nsc) > 0) {
+        cligen_output(stdout, "XPath-ns:  ");
+        for (i=0; i<cvec_len(nsc); i++){
+            cv = cvec_i(nsc, i);
+            if (cv_name_get(cv))
+                cligen_output(stdout, " xmlns:%s=\"%s\"",
+                              cv_name_get(cv),
+                              cv_string_get(cv));
+        }
+        cligen_output(stdout, "\n");
+    }
+    cligen_output(stdout, "APIpath:    %s\n", api_path);
+    retval = 0;
+ done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
+    if (api_path_fmt_cb)
+        cbuf_free(api_path_fmt_cb);
+    if (api_path)
+        free(api_path);
+    if (xpath)
+        free(xpath);
+    if (nsc)
+        cvec_free(nsc);
+    if (symbol)
+        free(symbol);
+    if (prefix)
+        free(prefix);
+    if (ns)
+        free(ns);
+    if (module)
+        free(module);
+    if (filename)
+        free(filename);
+    return retval;
 }

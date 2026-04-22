@@ -109,17 +109,23 @@ per_datastore(clixon_handle h,
  */
 static int
 netconf_monitoring_datastores(clixon_handle h,
-                              yang_stmt  *yspec,
-                              cbuf       *cb)
+                              yang_stmt    *yspec,
+                              cbuf         *cb)
 {
-    int      retval = -1;
+    int retval = -1;
 
     cprintf(cb, "<datastores>");
     if (per_datastore(h, cb, "running") < 0)
         goto done;
+#if 0 // XXX For private candidate, but ce is not available here
+    xmldb_candidate_find(h, "candidate", ce->ce_id, NULL, &db);
+    if (per_datastore(h, cb, db) < 0) // XXX private candidates?
+        goto done;
+#else
     if (per_datastore(h, cb, "candidate") < 0)
         goto done;
-    if (if_feature(yspec, "ietf-netconf", "startup")){
+#endif
+    if (if_feature(h, "ietf-netconf", "startup")){
         if (per_datastore(h, cb, "startup") < 0)
             goto done;
     }
@@ -201,13 +207,13 @@ netconf_monitoring_statistics(clixon_handle h,
     cvec *cvv = NULL;
     cg_var *cv;
 
+    if ((cvv = clicon_data_cvec_get(h, "netconf-statistics")) == NULL)
+        goto ok;
     cprintf(cb, "<statistics>");
     if (clicon_data_get(h, "netconf-start-time", &str) == 0 &&
         str != NULL){
         cprintf(cb, "<netconf-start-time>%s</netconf-start-time>", str);
     }
-    if ((cvv = clicon_data_cvec_get(h, "netconf-statistics")) == NULL)
-        goto ok;
     if ((cv = cvec_find(cvv, "in-bad-hellos")) != NULL)
         cprintf(cb, "<in-bad-hellos>%u</in-bad-hellos>", cv_uint32_get(cv));
     if ((cv = cvec_find(cvv, "in-sessions")) != NULL)
@@ -248,7 +254,7 @@ netconf_monitoring_statistics(clixon_handle h,
 int
 netconf_monitoring_state_get(clixon_handle h,
                              yang_stmt    *yspec,
-                             char         *xpath,
+                             const char   *xpath,
                              cvec         *nsc,
                              cxobj       **xret,
                              cxobj       **xerr)
@@ -364,7 +370,7 @@ netconf_monitoring_statistics_init(clixon_handle h)
  */
 int
 netconf_monitoring_counter_inc(clixon_handle h,
-                               char         *name)
+                               const char   *name)
 {
     cvec    *cvv = NULL;
     cg_var  *cv;

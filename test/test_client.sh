@@ -100,7 +100,7 @@ main(int    argc,
     if ((ch = clixon_client_connect(h, CLIXON_CLIENT_NETCONF, NULL)) == NULL)
        return -1;
     s = clixon_client_socket_get(ch);
-    if (clixon_client_hello(s, NULL, 0) < 0)
+    if (clixon_client_hello(s, NULL, 1, 0, 0) < 0)
       return -1;
     /* Here are read functions depending on an example YANG 
      * (Need an example YANG and XML input to confd)
@@ -166,7 +166,7 @@ new "Check entries"
 expectpart "$(curl $CURLOPTS -X GET $RCPROTO://localhost/restconf/data/clixon-client:table -H 'Accept: application/yang-data+xml')" 0 "HTTP/$HVER 200" "$XML"
 
 new "Run $app"
-expectpart "$(sudo -g ${CLICON_GROUP} $app)" 0 '^42$'
+expectpart "$(sudo $app)" 0 '^42$'
 
 if [ $RC -ne 0 ]; then
     new "Kill restconf daemon"

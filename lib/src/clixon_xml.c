@@ -126,6 +126,20 @@ struct search_index{
     char        *si_name; /* Name of index variable (must be (potential) child of xml node at hand */
     clixon_xvec *si_xvec; /* Sorted vector of xml object pointers (should be of YANG type LIST) */
 };
+
+/* External map from cxobj* -> search_index* (replaces per-node x_search_index field) */
+static map_ptr2ptr *_search_index_map = NULL;
+static size_t       _search_index_map_len = 0;
+
+/*! Get search_index head pointer for an XML node from the external map
+ */
+static struct search_index *
+xml_search_index_head(cxobj *x)
+{
+    return (struct search_index *)clixon_ptr2ptr(_search_index_map,
+                                                  _search_index_map_len, x);
+}
+
 #endif
 
 /*! xml tree node, with name, type, parent, children, etc 
@@ -162,59 +176,72 @@ struct search_index{
  * It is this combination of the universally managed URI namespace with the 
  * vocabulary's local names that is effective in avoiding name clashes.
  * @see struct xmlbody    For XML body and attributes
+ * Compact layout: pointers first, then ints, then small fields.
+ * x_type stored as int8_t.
+ * Common fields (shared with xmlbody) must be at same offsets.
  */
-struct xml{
-    enum cxobj_type   x_type;       /* type of node: element, attribute, body */
-    char             *x_name;       /* name of node */
-    char             *x_prefix;     /* namespace localname N, called prefix */
-    uint16_t          x_flags;      /* Flags according to XML_FLAG_* */
-    struct xml       *x_up;         /* parent node in hierarchy if any */
-#ifdef XML_PARENT_CANDIDATE
-    struct xml       *x_up_candidate; /* Candidate parent node for special cases (when+xpath) */
-#endif
-    int              _x_vector_i;   /* internal use: xml_child_each */
-    int              _x_i;          /* internal use for stable sorting:
-                                       see xml_enumerate and xml_cmp */
-    /*----- next is body/attribute only */
-    cbuf             *x_value_cb;  /* attribute and body nodes have values (XXX: this consumes 
-                                       memory) cv? */
-    /*----- up to here is common to all next is element only */
-    struct xml      **x_childvec;   /* vector of children nodes (XXX: use clixon_vec ) */
-    int               x_childvec_len;/* Number of children */
-    int               x_childvec_max;/* Length of allocated vector */
+/* Childvec sub-struct: header + flexible array of child pointers in one allocation */
+struct xmlvec {
+    uint32_t       xv_len;    /* number of children */
+    uint32_t       xv_max;    /* allocated capacity */
+    struct xml    *xv_vec[];  /* flexible array member */
+};
 
+struct xml{
+    struct xml       *x_up;         /* parent node in hierarchy if any */
+    union {                         /* depends on x_type: */
+        struct xmlvec *xu_childvec;  /* ELMNT: childvec sub-struct (len/max/vec), NULL if no children */
+        char         *xu_value;     /* BODY/ATTR: have values (strdup'd) */
+    } x_u;
+#ifndef XML_CHILD_EACH_WRAPPER
+    uint32_t         _x_vector_i;   /* internal use: xml_child_each can be removed if no xml_child_each is used */
+#endif
+    uint32_t         _x_i;          /* Internal use for stable sorting:
+                                     * see xml_enumerate_children and xml_cmp
+                                     * Difficult to remove for optimization */
+    uint16_t          x_flags;      /* Flags according to XML_FLAG_* */
+    int8_t            x_type;       /* type of node: element, attribute, body */
+    uint8_t           x_prefix_len; /* length of prefix, 0 if no prefix */
+
+    /*----- up to here is common to all next is element only */
+    char             *x_name;       /* name of node, prefix\0name\0 if prefix set */
     cvec             *x_ns_cache;   /* Cached vector of namespaces (set by bind-yang) */
-    yang_stmt        *x_spec;       /* Pointer to specification, eg yang, 
+    yang_stmt        *x_spec;       /* Pointer to specification, eg yang,
                                        by reference, dont free */
     cg_var           *x_cv;         /* Cached value as cligen variable (set by xml_cmp) */
-#ifdef XML_EXPLICIT_INDEX
-    struct search_index *x_search_index; /* explicit search index vectors */
-#endif
 };
+
+/* Access functions for x_u union fields */
+#define x_childvec         x_u.xu_childvec
+#define x_value            x_u.xu_value
+
+/* Access childvec sub-struct fields. x->x_childvec must be non-NULL */
+#define xv_len(x)  ((x)->x_childvec->xv_len)
+#define xv_max(x)  ((x)->x_childvec->xv_max)
+#define xv_vec(x)  ((x)->x_childvec->xv_vec)
 
 /* Variant of struct xml for use by non-elements to save space
  * @see struct xml  For XML elements
+ * XXX Possibly future optimization: body value is folded into parent element
  */
 struct xmlbody{
-    enum cxobj_type   xb_type;       /* type of node: element, attribute, body */
-    char             *xb_name;       /* name of node */
-    char             *xb_prefix;     /* namespace localname N, called prefix */
-    uint16_t          xb_flags;      /* Flags according to XML_FLAG_* */
     struct xml       *xb_up;         /* parent node in hierarchy if any */
-#ifdef XML_PARENT_CANDIDATE
-    struct xml       *xb_up_candidate; /* Candidate parent node for special cases (when+xpath) */
+    char             *xb_value;      /* attribute and body nodes have values (strdup'd) */
+#ifndef XML_CHILD_EACH_WRAPPER
+    uint32_t         _xb_vector_i;   /* internal use: xml_child_each */
 #endif
-    int              _xb_vector_i;   /* internal use: xml_child_each */
-    int              _xb_i;          /* internal use for sorting: 
-                                       see xml_enumerate and xml_cmp */
-    cbuf             *xb_value_cb;  /* attribute and body nodes have values */
+    uint32_t         _xb_i;          /* Internal use for sorting */
+    uint16_t          xb_flags;      /* Flags according to XML_FLAG_* */
+    int8_t            xb_type;       /* type of node: element, attribute, body */
+    uint8_t           xb_prefix_len; /* length of prefix, 0 if no prefix  (NB used for body bit dont rm due to alignment) */
 };
 
 /*
  * Variables
  */
 
-/* Mapping between xml type <--> string */
+/*! Mapping between xml type string and integer
+ */
 static const map_str2int xsmap[] = {
     {"error",         CX_ERROR},
     {"element",       CX_ELMNT},
@@ -228,14 +255,58 @@ static const map_str2int xsmap[] = {
  * @param[in] type  Xml type
  * @retval    str   String keyword
  */
-char *
+const char *
 xml_type2str(enum cxobj_type type)
 {
-    return (char*)clicon_int2str(xsmap, type);
+    return clicon_int2str(xsmap, type);
 }
+
+/*! Translate from xml type string keyword to enum form
+ */
+static const map_str2int xstatmap[] = {
+    {"all",         XML_STATS_ALL},
+    {"element",     XML_STATS_ELMNT},
+    {"body",        XML_STATS_BODY},
+    {"attr",        XML_STATS_ATTR},
+    {"name",        XML_STATS_NAME},
+    {"prefix",      XML_STATS_PREFIX},
+    {"childvec",    XML_STATS_CHILDVEC},
+    {"ns-cache",    XML_STATS_NS_CACHE},
+    {"cv",          XML_STATS_CV},
+    {"value",       XML_STATS_VALUE},
+    {NULL,         -1}
+};
+
 
 /* Stats (too low-level to hang it on handle) */
 static uint64_t _stats_xml_nr = 0;
+
+/*! Sorted map from xml node pointer to candidate parent pointer
+ *
+ * Only a handful of entries exist at any time (bounded by text_modify recursion depth).
+ * Set a temporary parent for use in special case "when" xpath calls
+ * Problem is when changing an existing (candidate) in-memory datastore that yang "when" conditionals
+ * should be changed in clixon_datastore_write.c:text_modify().
+ * Problem is that the tree is in an intermediate state so that a when condition may not see the
+ * full context.
+ * More specifically, new nodes (x0) are created without hooking them into the existing parent (x0p)
+ * and thus an xpath on the form "../PARENT" may not be evaluated as they should. x0 is eventually
+ * added to its parent but then it is more difficult to check the when condition.
+ * This fix add the parent x0p as a "candidate" so that the xpath-eval function can use it as
+ * an alternative if it exists.
+ * Note although this solves many usecases involving parents and absolute paths, it still does not
+ * solve all usecases, such as absolute usecases where the added node is looked for
+ */
+static map_ptr2ptr *_candidate_parent_map = NULL;
+static size_t       _candidate_parent_len = 0;
+
+/*! Translate from xml stats type string keyword to enum form
+ */
+enum xml_stats_enum
+xml_stats_str2type(const char *str)
+{
+    return clicon_str2int(xstatmap, str);
+}
 
 /*! Get global statistics about XML objects
  *
@@ -252,48 +323,109 @@ xml_stats_global(uint64_t *nr)
 /*! Return the alloced memory of a single XML obj 
  *
  * @param[in]   x    XML object
+ * @param[in]   type stats enum, 0 is all
  * @param[out]  szp  Size of this XML obj
  * @retval      0    OK
  * (baseline: 96 bytes per object on x86-64)
  */
 static int
-xml_stats_one(cxobj    *x,
-              size_t   *szp)
+xml_stats_one(cxobj         *x,
+              xml_stats_enum type,
+              uint64_t      *nrp,
+              size_t        *szp)
 {
-    size_t sz = 0;
+    size_t   sz = 0;
+    uint64_t nr = 0;
 
-    if (x->x_name)
-        sz += strlen(x->x_name) + 1;
-    if (x->x_prefix)
-        sz += strlen(x->x_prefix) + 1;
-    switch (xml_type(x)){
-    case CX_ELMNT:
-        sz += sizeof(struct xml);
-        sz += x->x_childvec_max*sizeof(struct xml*);
-        if (x->x_ns_cache)
-            sz += cvec_size(x->x_ns_cache);
-        if (x->x_cv)
-            sz += cv_size(x->x_cv);
-#ifdef XML_EXPLICIT_INDEX
-        if (x->x_search_index){
-            /* XXX: only one */
-            sz += sizeof(struct search_index);
-            if (x->x_search_index->si_name)
-                sz += strlen(x->x_search_index->si_name)+1;
-            if (x->x_search_index->si_xvec)
-                sz += clixon_xvec_len(x->x_search_index->si_xvec)*sizeof(struct cxobj*);
+    switch (type){
+    case XML_STATS_ALL:
+        nr++;
+        switch (xml_type(x)){
+        case CX_ELMNT:
+            sz += sizeof(struct xml);
+            sz += x->x_childvec ? sizeof(struct xmlvec) + xv_max(x)*sizeof(struct xml*) : 0;
+            if (x->x_name)
+                sz += (x->x_prefix_len ? x->x_prefix_len + 1 : 0) + strlen(x->x_name) + 1;
+            if (x->x_ns_cache)
+                sz += cvec_size(x->x_ns_cache);
+            if (x->x_cv)
+                sz += cv_size(x->x_cv);
+            break;
+        case CX_ATTR:
+            sz += sizeof(struct xml);
+            if (x->x_value)
+                sz += strlen(x->x_value) + 1;
+            if (x->x_name)
+                sz += (x->x_prefix_len ? x->x_prefix_len + 1 : 0) + strlen(x->x_name) + 1;
+            break;
+        case CX_BODY:
+            sz += sizeof(struct xmlbody);
+            if (x->x_value)
+                sz += strlen(x->x_value) + 1;
+            break;
+        default:
+            break;
         }
-#endif
         break;
-    case CX_BODY:
-    case CX_ATTR:
-        sz += sizeof(struct xmlbody);
-        if (x->x_value_cb)
-            sz += cbuf_buflen(x->x_value_cb);
+    case XML_STATS_ELMNT:
+        if (xml_type(x) == CX_ELMNT){
+            sz += sizeof(struct xml);
+            nr++;
+        }
         break;
-    default:
+    case XML_STATS_BODY:
+        if (xml_type(x) == CX_BODY){
+            nr++;
+            sz += sizeof(struct xmlbody);
+        }
+        break;
+    case XML_STATS_ATTR:
+        if (xml_type(x) == CX_ATTR){
+            nr++;
+            sz += sizeof(struct xml);
+        }
+        break;
+    case XML_STATS_NAME:
+        if (xml_type(x) != CX_BODY && x->x_name){
+            nr++;
+            sz += strlen(x->x_name) + 1;
+        }
+        break;
+    case XML_STATS_PREFIX:
+        if (x->x_prefix_len){
+            nr++;
+            sz += x->x_prefix_len + 1;
+        }
+        break;
+    case XML_STATS_CHILDVEC:
+        if (xml_type(x) == CX_ELMNT){
+            if (x->x_childvec && xv_len(x))
+                nr++;
+            sz += x->x_childvec ? sizeof(struct xmlvec) + xv_max(x)*sizeof(struct xml*) : 0;
+        }
+        break;
+    case XML_STATS_NS_CACHE:
+        if (xml_type(x) == CX_ELMNT && x->x_ns_cache){
+            nr++;
+            sz += cvec_size(x->x_ns_cache);
+        }
+        break;
+    case XML_STATS_CV:
+        if (xml_type(x) == CX_ELMNT && x->x_cv){
+            nr++;
+            sz += cv_size(x->x_cv);
+        }
+        break;
+    case XML_STATS_VALUE:
+        if ((xml_type(x) == CX_BODY || xml_type(x) == CX_ATTR) &&
+            x->x_value){
+            nr++;
+            sz += strlen(x->x_value) + 1;
+        }
         break;
     }
+    if (nrp)
+        *nrp = nr;
     if (szp)
         *szp = sz;
     return 0;
@@ -302,32 +434,40 @@ xml_stats_one(cxobj    *x,
 /*! Return statistics of an XML tree recursively
  *
  * @param[in]   xt   XML object
+ * @param[in]   type stats enum, 0 is all
  * @param[out]  nrp  Number of XML obj recursively
  * @param[out]  szp  Size of this XML obj recursively
  * @retval      0    OK
  * @retval     -1    Error
  */
 int
-xml_stats(cxobj    *xt,
-          uint64_t *nrp,
-          size_t   *szp)
+xml_stats(cxobj          *xt,
+          xml_stats_enum type,
+          uint64_t      *nrp,
+          size_t        *szp)
 {
-    int    retval = -1;
-    size_t sz = 0;
-    cxobj *xc;
+    int      retval = -1;
+    uint64_t nr = 0;
+    size_t   sz = 0;
+    cxobj   *xc;
+    int      ixc;
 
     if (xt == NULL){
         clixon_err(OE_XML, EINVAL, "xml node is NULL");
         goto done;
     }
-    *nrp += 1;
-    xml_stats_one(xt, &sz);
+    xml_stats_one(xt, type, &nr, &sz);
+    if (nrp)
+        *nrp += nr;
     if (szp)
         *szp += sz;
-    xc = NULL;
-    while ((xc = xml_child_each(xt, xc, -1)) != NULL) {
+    ixc = 0;
+    while ((xc = xml_child_iter(xt, &ixc, -1)) != NULL) {
+        nr=0;
         sz=0;
-        xml_stats(xc, nrp, &sz);
+        xml_stats(xc, type, &nr, &sz);
+        if (nrp)
+            *nrp += nr;
         if (szp)
             *szp += sz;
     }
@@ -343,13 +483,16 @@ xml_stats(cxobj    *xt,
  *
  * @param[in]  xn    xml node
  * @retval     name of xml node
+ * XXX One could use the xml_spec argument instead of name as an optimization, but there are
+ * some caveats (eg input/output) which makes the code complex
  */
 char*
 xml_name(cxobj *xn)
 {
-    if (xn == NULL) {
+    if (xn == NULL)
         return NULL;
-    }
+    if (xml_type(xn) == CX_BODY)
+        return "body";
     return xn->x_name;
 }
 
@@ -361,19 +504,50 @@ xml_name(cxobj *xn)
  * @retval    -1     On error with clicon-err set
  */
 int
-xml_name_set(cxobj *xn,
-             char  *name)
+xml_name_set(cxobj      *xn,
+             const char *name)
 {
-    if (xn->x_name){
-        free(xn->x_name);
-        xn->x_name = NULL;
-    }
-    if (name){
-        if ((xn->x_name = strdup(name)) == NULL){
-            clixon_err(OE_XML, errno, "strdup");
+    char  *alloc;
+    char  *prefix_copy = NULL;
+    size_t prefixlen;
+    size_t namelen;
+
+    /* Save prefix before freeing combined allocation */
+    if (xn->x_prefix_len){
+        if ((prefix_copy = strndup(xn->x_name - xn->x_prefix_len - 1,
+                                   xn->x_prefix_len)) == NULL){
+            clixon_err(OE_XML, errno, "strndup");
             return -1;
         }
     }
+    /* Free combined allocation */
+    if (xn->x_name)
+        free(xn->x_name - (xn->x_prefix_len ? xn->x_prefix_len + 1 : 0));
+    xn->x_name = NULL;
+    xn->x_prefix_len = 0;
+    if (name){
+        namelen = strlen(name);
+        if (prefix_copy){
+            prefixlen = strlen(prefix_copy);
+            if ((alloc = malloc(prefixlen + 1 + namelen + 1)) == NULL){
+                clixon_err(OE_XML, errno, "malloc");
+                free(prefix_copy);
+                return -1;
+            }
+            memcpy(alloc, prefix_copy, prefixlen + 1);
+            memcpy(alloc + prefixlen + 1, name, namelen + 1);
+            xn->x_name = alloc + prefixlen + 1;
+            xn->x_prefix_len = (uint8_t)prefixlen;
+        }
+        else{
+            if ((xn->x_name = strdup(name)) == NULL){
+                clixon_err(OE_XML, errno, "strdup");
+                return -1;
+            }
+        }
+    }
+    if (prefix_copy)
+        free(prefix_copy);
     return 0;
 }
 
@@ -385,7 +559,7 @@ xml_name_set(cxobj *xn,
 char*
 xml_prefix(cxobj *xn)
 {
-    return xn->x_prefix;
+    return xn->x_prefix_len ? xn->x_name - xn->x_prefix_len - 1 : NULL;
 }
 
 /*! Set prefix of xnode, prefix is copied
@@ -396,18 +570,46 @@ xml_prefix(cxobj *xn)
  * @retval    -1       Error with clicon-err set
  */
 int
-xml_prefix_set(cxobj *xn,
-               char  *prefix)
+xml_prefix_set(cxobj      *xn,
+               const char *prefix)
 {
-    if (xn->x_prefix){
-        free(xn->x_prefix);
-        xn->x_prefix = NULL;
+    char  *alloc;
+    char  *name_copy = NULL;
+    size_t prefixlen;
+    size_t namelen;
+
+    /* Save current name before freeing combined allocation */
+    if (xn->x_name && (name_copy = strdup(xn->x_name)) == NULL){
+        clixon_err(OE_XML, errno, "strdup");
+        return -1;
     }
-    if (prefix){
-        if ((xn->x_prefix = strdup(prefix)) == NULL){
-            clixon_err(OE_XML, errno, "strdup");
-            return -1;
+    /* Free combined allocation */
+    if (xn->x_name)
+        free(xn->x_name - (xn->x_prefix_len ? xn->x_prefix_len + 1 : 0));
+    xn->x_name = NULL;
+    xn->x_prefix_len = 0;
+    if (name_copy){
+        namelen = strlen(name_copy);
+        if (prefix){
+            prefixlen = strlen(prefix);
+            if ((alloc = malloc(prefixlen + 1 + namelen + 1)) == NULL){
+                clixon_err(OE_XML, errno, "malloc");
+                free(name_copy);
+                return -1;
+            }
+            memcpy(alloc, prefix, prefixlen + 1);
+            memcpy(alloc + prefixlen + 1, name_copy, namelen + 1);
+            xn->x_name = alloc + prefixlen + 1;
+            xn->x_prefix_len = (uint8_t)prefixlen;
         }
+        else{
+            if ((xn->x_name = strdup(name_copy)) == NULL){
+                clixon_err(OE_XML, errno, "strdup");
+                free(name_copy);
+                return -1;
+            }
+        }
+        free(name_copy);
     }
     return 0;
 }
@@ -421,8 +623,8 @@ xml_prefix_set(cxobj *xn,
  * @note may want to distinguish between not set cache and no namespace?
  */
 char*
-nscache_get(cxobj *x,
-            char  *prefix)
+nscache_get(cxobj      *x,
+            const char *prefix)
 {
     if (!is_element(x))
         return NULL;
@@ -440,9 +642,9 @@ nscache_get(cxobj *x,
  * @retval     0      No prefix found
  */
 int
-nscache_get_prefix(cxobj *x,
-                   char  *namespace,
-                   char **prefix)
+nscache_get_prefix(cxobj      *x,
+                   const char *namespace,
+                   char      **prefix)
 {
     if (!is_element(x))
         return 0;
@@ -451,7 +653,7 @@ nscache_get_prefix(cxobj *x,
     return 0;
 }
 
-/*! Dump whole namespace context cache of one xml node 
+/*! Dump whole namespace context cache of one xml node
  *
  * @param[in]  x    XML node
  * @retval     nsc  Whole namespace context of x
@@ -476,9 +678,9 @@ nscache_get_all(cxobj *x)
  * @see nscache_replace  to replace the whole context
  */
 int
-nscache_set(cxobj *x,
-            char  *prefix,
-            char  *namespace)
+nscache_set(cxobj      *x,
+            const char *prefix,
+            const char *namespace)
 {
     int     retval = -1;
 
@@ -571,35 +773,43 @@ xml_parent_set(cxobj *xn,
     return 0;
 }
 
-#ifdef XML_PARENT_CANDIDATE
 /*! Get candidate parent of xnode
  *
+ * Uses a global sorted map instead of a per-node field to save 8 bytes per node.
  * @param[in]  xn    xml node
- * @retval     parent xml node
+ * @retval     parent xml node, or NULL
  */
 cxobj*
 xml_parent_candidate(cxobj *xn)
 {
-    if (xn == NULL) {
+    if (xn == NULL)
         return NULL;
-    }
-    return xn->x_up_candidate;
+    return (cxobj*)clixon_ptr2ptr(_candidate_parent_map, _candidate_parent_len, xn);
 }
 
 /*! Set candidate parent of xml node
  *
+ * If parent is non-NULL, adds a mapping xn->parent in the global map.
+ * If parent is NULL, removes the mapping for xn.
  * @param[in]  xn      xml node
- * @param[in]  parent  pointer to candidate parent xml node
+ * @param[in]  parent  pointer to candidate parent xml node, or NULL to clear
  * @retval     0       OK
+ * @retval    -1       Error
  */
 int
 xml_parent_candidate_set(cxobj *xn,
                          cxobj *parent)
 {
-    xn->x_up_candidate = parent;
+    if (parent == NULL){
+        if (clixon_ptr2ptr_del(&_candidate_parent_map, &_candidate_parent_len, xn) < 0)
+            return -1;
+    }
+    else{
+        if (clixon_ptr2ptr_add(&_candidate_parent_map, &_candidate_parent_len, xn, parent) < 0)
+            return -1;
+    }
     return 0;
 }
-#endif /* XML_PARENT_CANDIDATE */
 
 /*! Get xml node flags, used for internal algorithms
  *
@@ -649,7 +859,7 @@ xml_value(cxobj *xn)
 {
     if (!is_bodyattr(xn))
         return NULL;
-    return xn->x_value_cb?cbuf_get(xn->x_value_cb):NULL;
+    return xn->x_value;
 }
 
 /*! Set value of xml node, value is copied
@@ -660,11 +870,10 @@ xml_value(cxobj *xn)
  * @retval    -1     On error with clicon-err set
  */
 int
-xml_value_set(cxobj *xn,
-              char  *val)
+xml_value_set(cxobj      *xn,
+              const char *val)
 {
     int    retval = -1;
-    size_t sz;
 
     if (!is_bodyattr(xn))
         return 0;
@@ -672,16 +881,12 @@ xml_value_set(cxobj *xn,
         clixon_err(OE_XML, EINVAL, "value is NULL");
         goto done;
     }
-    sz = strlen(val)+1;
-    if (xn->x_value_cb == NULL){
-        if ((xn->x_value_cb = cbuf_new_alloc(sz)) == NULL){
-            clixon_err(OE_XML, errno, "cbuf_new");
-            goto done;
-        }
+    if (xn->x_value)
+        free(xn->x_value);
+    if ((xn->x_value = strdup(val)) == NULL){
+        clixon_err(OE_XML, errno, "strdup");
+        goto done;
     }
-    else
-        cbuf_reset(xn->x_value_cb);
-    cbuf_append_str(xn->x_value_cb, val);
     retval = 0;
  done:
     return retval;
@@ -695,11 +900,13 @@ xml_value_set(cxobj *xn,
  * @retval     NULL  on error with clicon-err set, or if value is set to NULL
  */
 int
-xml_value_append(cxobj *xn,
-                 char  *val)
+xml_value_append(cxobj      *xn,
+                 const char *val)
 {
     int    retval = -1;
     size_t sz;
+    size_t oldlen;
+    char  *newval;
 
     if (!is_bodyattr(xn))
         return 0;
@@ -708,15 +915,20 @@ xml_value_append(cxobj *xn,
         goto done;
     }
     sz = strlen(val)+1;
-    if (xn->x_value_cb == NULL){
-        if ((xn->x_value_cb = cbuf_new_alloc(sz)) == NULL){
-            clixon_err(OE_XML, errno, "cbuf_new");
+    if (xn->x_value == NULL){
+        if ((xn->x_value = strdup(val)) == NULL){
+            clixon_err(OE_XML, errno, "strdup");
             goto done;
         }
     }
-    if (cbuf_append_str(xn->x_value_cb, val) < 0){
-        clixon_err(OE_XML, errno, "cprintf");
-        goto done;
+    else{
+        oldlen = strlen(xn->x_value);
+        if ((newval = realloc(xn->x_value, oldlen + sz)) == NULL){
+            clixon_err(OE_XML, errno, "realloc");
+            goto done;
+        }
+        memcpy(newval + oldlen, val, sz);
+        xn->x_value = newval;
     }
     retval = 0;
  done:
@@ -743,7 +955,7 @@ xml_type(cxobj *xn)
  * @param[in]  type  new type
  * @retval     type  old type
  */
-static enum cxobj_type
+enum cxobj_type
 xml_type_set(cxobj          *xn,
              enum cxobj_type type)
 {
@@ -768,7 +980,28 @@ xml_child_nr(cxobj *xn)
     }
     if (!is_element(xn))
         return 0;
-    return xn->x_childvec_len;
+    if (xn->x_childvec == NULL)
+        return 0;
+    return xn->x_childvec->xv_len;
+}
+
+/*! Set number of children
+ *
+ * Special usage, eg xml_childvec_set, use with care
+ * @param[in]  xn   xml node
+ * @param[in]  nr   Explicitly set number of children
+ */
+int
+xml_child_nr_set(cxobj *xn,
+                 size_t nr)
+{
+    if (xn == NULL || !is_element(xn)) {
+        clixon_err(OE_XML, EINVAL, "xn is NULL or not element");
+        return -1;
+    }
+    if (xn->x_childvec && nr <= xn->x_childvec->xv_max)
+        xn->x_childvec->xv_len = nr;
+    return 0;
 }
 
 /*! Get number of children of EXCEPT specific type
@@ -783,12 +1016,13 @@ int
 xml_child_nr_notype(cxobj          *xn,
                     enum cxobj_type type)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     int    nr = 0;
+    int    ix = 0;
 
     if (!is_element(xn))
         return 0;
-    while ((x = xml_child_each(xn, x, -1)) != NULL) {
+    while ((x = xml_child_iter(xn, &ix, -1)) != NULL) {
         if (xml_type(x) != type)
             nr++;
     }
@@ -807,12 +1041,13 @@ int
 xml_child_nr_type(cxobj          *xn,
                   enum cxobj_type type)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     int    len = 0;
+    int    ix = 0;
 
     if (!is_element(xn))
         return 0;
-    while ((x = xml_child_each(xn, x, type)) != NULL)
+    while ((x = xml_child_iter(xn, &ix, type)) != NULL)
         len++;
     return len;
 }
@@ -835,8 +1070,10 @@ xml_child_i(cxobj *xn,
     }
     if (!is_element(xn))
         return NULL;
-    if (i < xn->x_childvec_len)
-        return xn->x_childvec[i];
+    if (xn->x_childvec == NULL)
+        return NULL;
+    if ((size_t)i < xv_len(xn))
+        return xv_vec(xn)[i];
     return NULL;
 }
 
@@ -853,12 +1090,13 @@ xml_child_i_type(cxobj          *xn,
                  int             i,
                  enum cxobj_type type)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     int    it = 0;
+    int    ix = 0;
 
     if (!is_element(xn))
         return NULL;
-    while ((x = xml_child_each(xn, x, type)) != NULL) {
+    while ((x = xml_child_iter(xn, &ix, type)) != NULL) {
         if (x->x_type == type && (i == it++))
             return x;
     }
@@ -879,8 +1117,8 @@ xml_child_i_set(cxobj *xt,
 {
     if (!is_element(xt))
         return NULL;
-    if (i < xt->x_childvec_len)
-        xt->x_childvec[i] = xc;
+    if (xt->x_childvec && (size_t)i < xv_len(xt))
+        xv_vec(xt)[i] = xc;
     return 0;
 }
 
@@ -896,12 +1134,13 @@ int
 xml_child_order(cxobj *xp,
                 cxobj *xc)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     int    i = 0;
+    int    ix = 0;
 
     if (!is_element(xp))
         return -1;
-    while ((x = xml_child_each(xp, x, -1)) != NULL) {
+    while ((x = xml_child_iter(xp, &ix, -1)) != NULL) {
         if (x == xc)
             return i;
         i++;
@@ -941,13 +1180,27 @@ xml_child_order(cxobj *xp,
  *   }
  * @endcode
  * @see xml_child_index_each
- * @see xml_child_each_attr  hardcoded for sorted list and attributes
+ * @see xml_child_iter
+ * @note  Wrapper over xml_child_iter, all calls should be replaced by that function.
  */
 cxobj *
-xml_child_each(cxobj           *xparent,
-               cxobj           *xprev,
-               enum cxobj_type  type)
+xml_child_each(cxobj          *xparent,
+               cxobj          *xprev,
+               enum cxobj_type type)
 {
+#ifdef XML_CHILD_EACH_WRAPPER
+    int i = 0;
+
+    if (xprev != NULL){
+        for (i = 0; i < (int)(xparent->x_childvec ? xv_len(xparent) : 0); i++){
+            if (xv_vec(xparent)[i] == xprev){
+                i++;
+                break;
+            }
+        }
+    }
+    return xml_child_iter(xparent, &i, type);
+#else
     int    i;
     cxobj *xn = NULL;
 
@@ -955,57 +1208,99 @@ xml_child_each(cxobj           *xparent,
         return NULL;
     if (!is_element(xparent))
         return NULL;
-    for (i=xprev?xprev->_x_vector_i+1:0; i<xparent->x_childvec_len; i++){
-        xn = xparent->x_childvec[i];
+    for (i=xprev?xprev->_x_vector_i+1:0; i<(int)(xparent->x_childvec ? xv_len(xparent) : 0); i++){
+        xn = xv_vec(xparent)[i];
         if (xn == NULL)
             continue;
         if (type != CX_ERROR && xml_type(xn) != type)
             continue;
         break; /* this is next object after previous */
     }
-    if (i < xparent->x_childvec_len) /* found */
+    if (i < (int)(xparent->x_childvec ? xv_len(xparent) : 0)) /* found */
         xn->_x_vector_i = i;
     else
         xn = NULL;
     return xn;
+#endif
 }
 
-/*! Same as xml_child_each but hard-coded for attributes
+/*! Same as xml_child_iter but hard-coded for attributes assumed childvec is sorted
  *
  * Assumes attributes are first in list, which they are if they are sorted, but there are
  * situations where the children have not (yet) been sorted, in which case you need to use the 
- * original function.
- * @param[in] xparent xml tree node whose children should be iterated
- * @param[in] xprev   previous child, or NULL on init
- * @retval    xn      Next XML node
- * @retval    NULL    End of list
- * @see xml_child_each
+ * original function: xml_child_iter(,,CX_ATTR)
+ * @param[in]     xparent xml tree node whose children should be iterated
+ * @param[in,out] inext   Iteration index, initialize to 0 before first call
+ * @retval        xn      Next XML attr node
+ * @retval        NULL    End of list
+ * @see xml_child_iter
  */
 cxobj *
-xml_child_each_attr(cxobj  *xparent,
-                    cxobj  *xprev)
+xml_child_iter_attr(cxobj *xparent,
+                    int   *inext)
 {
-    int             i;
-    cxobj          *xn = NULL;
+    cxobj *xn;
 
-    if (xparent == NULL)
+    if (xparent == NULL || inext == NULL || *inext < 0)
         return NULL;
     if (!is_element(xparent))
         return NULL;
-    for (i=xprev?xprev->_x_vector_i+1:0; i<xparent->x_childvec_len; i++){
-        xn = xparent->x_childvec[i];
+    for (; *inext < (int)(xparent->x_childvec ? xv_len(xparent) : 0); (*inext)++){
+        xn = xv_vec(xparent)[*inext];
         if (xn == NULL)
             continue;
-        if (xml_type(xn) != CX_ATTR){
+        if (xml_type(xn) != CX_ATTR)
             return NULL;
-        }
-        break; /* this is next object after previous */
+        (*inext)++;
+        return xn;
     }
-    if (i < xparent->x_childvec_len) /* found */
-        xn->_x_vector_i = i;
-    else
-        xn = NULL;
-    return xn;
+    return NULL;
+}
+
+/*! Iterator over xml children using caller-side index (no struct state)
+ *
+ * Similar to yn_iter() for yang nodes. Uses an int index on the caller's stack
+ * instead of storing state in the child node. This allows:
+ * - Concurrent iteration over the same parent
+ * - No per-node storage overhead for iteration
+ * @param[in]     xparent xml tree node whose children should be iterated
+ * @param[in,out] inext   Iteration index, initialize to 0 before first call
+ * @param[in]     type    matching type or -1 (CX_ERROR) for any
+ * @retval        xn      Next XML child node
+ * @retval        NULL    End of list
+ * @code
+ *   cxobj *x;
+ *   int    i = 0;
+ *   while ((x = xml_child_iter(x_top, &i, CX_ELMNT)) != NULL) {
+ *     ...
+ *   }
+ * @endcode
+ * @note  NULL children are skipped, which means *inext may increment by more than 1
+ * @see xml_child_each      original iterator using per-node state
+ * @see xml_child_each_attr  hardcoded for attributes
+ * @see yn_iter              same pattern for yang nodes
+ */
+cxobj *
+xml_child_iter(cxobj          *xparent,
+               int            *inext,
+               enum cxobj_type type)
+{
+    cxobj *xn = NULL;
+
+    if (xparent == NULL || inext == NULL || *inext < 0)
+        return NULL;
+    if (!is_element(xparent))
+        return NULL;
+    for (; *inext < (int)(xparent->x_childvec ? xv_len(xparent) : 0); (*inext)++){
+        xn = xv_vec(xparent)[*inext];
+        if (xn == NULL)
+            continue;
+        if (type != CX_ERROR && xml_type(xn) != type)
+            continue;
+        (*inext)++;
+        return xn;
+    }
+    return NULL;
 }
 
 /*! Extend child vector with one and insert xml node there
@@ -1018,7 +1313,9 @@ static int
 xml_child_append(cxobj *xp,
                  cxobj *xc)
 {
-    size_t start;
+    struct xmlvec *xv;
+    size_t         start;
+    size_t         newmax;
 
     if (!is_element(xp))
         return 0;
@@ -1028,19 +1325,29 @@ xml_child_append(cxobj *xp,
      */
     if (xml_type(xc) == CX_ELMNT)
         start = XML_CHILDVEC_SIZE_START_ELMNT;
-    xp->x_childvec_len++;
-    if (xp->x_childvec_len > xp->x_childvec_max){
-        if (xp->x_childvec_len < XML_CHILDVEC_SIZE_THRESHOLD)
-            xp->x_childvec_max = xp->x_childvec_max?2*xp->x_childvec_max:start;
+    xv = xp->x_childvec;
+    if (xv == NULL){
+        if ((xv = calloc(1, sizeof(struct xmlvec) + start * sizeof(cxobj*))) == NULL){
+            clixon_err(OE_XML, errno, "calloc");
+            return -1;
+        }
+        xv->xv_max = start;
+        xp->x_childvec = xv;
+    }
+    xv->xv_len++;
+    if (xv->xv_len > xv->xv_max){
+        if (xv->xv_len < XML_CHILDVEC_SIZE_THRESHOLD)
+            newmax = xv->xv_max ? 2*xv->xv_max : start;
         else
-            xp->x_childvec_max += XML_CHILDVEC_SIZE_THRESHOLD;
-        xp->x_childvec = realloc(xp->x_childvec, xp->x_childvec_max*sizeof(cxobj*));
-        if (xp->x_childvec == NULL){
+            newmax = xv->xv_max + XML_CHILDVEC_SIZE_THRESHOLD;
+        if ((xv = realloc(xv, sizeof(struct xmlvec) + newmax * sizeof(cxobj*))) == NULL){
             clixon_err(OE_XML, errno, "realloc");
             return -1;
         }
+        xv->xv_max = newmax;
+        xp->x_childvec = xv;
     }
-    xp->x_childvec[xp->x_childvec_len-1] = xc;
+    xv->xv_vec[xv->xv_len-1] = xc;
     return 0;
 }
 
@@ -1059,61 +1366,78 @@ xml_child_insert_pos(cxobj *xp,
                      cxobj *xc,
                      int    pos)
 {
-    size_t size;
+    struct xmlvec *xv;
+    size_t         size;
+    size_t         newmax;
 
     if (!is_element(xp))
         return 0;
-    xp->x_childvec_len++;
-    if (xp->x_childvec_len > xp->x_childvec_max){
-        if (xp->x_childvec_len < XML_CHILDVEC_SIZE_THRESHOLD)
-            xp->x_childvec_max = xp->x_childvec_max?2*xp->x_childvec_max:XML_CHILDVEC_SIZE_START;
+    xv = xp->x_childvec;
+    if (xv == NULL){
+        if ((xv = calloc(1, sizeof(struct xmlvec) + XML_CHILDVEC_SIZE_START * sizeof(cxobj*))) == NULL){
+            clixon_err(OE_XML, errno, "calloc");
+            return -1;
+        }
+        xv->xv_max = XML_CHILDVEC_SIZE_START;
+        xp->x_childvec = xv;
+    }
+    xv->xv_len++;
+    if (xv->xv_len > xv->xv_max){
+        if (xv->xv_len < XML_CHILDVEC_SIZE_THRESHOLD)
+            newmax = xv->xv_max ? 2*xv->xv_max : XML_CHILDVEC_SIZE_START;
         else
-            xp->x_childvec_max += XML_CHILDVEC_SIZE_THRESHOLD;
-        xp->x_childvec = realloc(xp->x_childvec, xp->x_childvec_max*sizeof(cxobj*));
-        if (xp->x_childvec == NULL){
+            newmax = xv->xv_max + XML_CHILDVEC_SIZE_THRESHOLD;
+        if ((xv = realloc(xv, sizeof(struct xmlvec) + newmax * sizeof(cxobj*))) == NULL){
             clixon_err(OE_XML, errno, "realloc");
             return -1;
         }
+        xv->xv_max = newmax;
+        xp->x_childvec = xv;
     }
-    size = (xml_child_nr(xp) - pos - 1)*sizeof(cxobj *);
-    memmove(&xp->x_childvec[pos+1], &xp->x_childvec[pos], size);
-    xp->x_childvec[pos] = xc;
+    size = (xv->xv_len - pos - 1)*sizeof(cxobj *);
+    memmove(&xv->xv_vec[pos+1], &xv->xv_vec[pos], size);
+    xv->xv_vec[pos] = xc;
     return 0;
 }
 
-/*! Set a childvec to a specific size, fill with children after
+/*! Allocate a childvec to a specific size, fill with children after
  *
  * @code
  *   xml_childvec_set(x, 2);
  *   xml_child_i_set(x, 0, xc0)
  *   xml_child_i_set(x, 1, xc1);
+ *   xml_child_nr_set(x, 2);
  * @endcode
  */
 int
 xml_childvec_set(cxobj *x,
                  int    len)
 {
+    struct xmlvec *xv;
+
     if (!is_element(x))
         return 0;
-    x->x_childvec_len = len;
-    x->x_childvec_max = len;
     if (x->x_childvec)
         free(x->x_childvec);
-    if ((x->x_childvec = calloc(len, sizeof(cxobj*))) == NULL){
+    if ((xv = calloc(1, sizeof(struct xmlvec) + len * sizeof(cxobj*))) == NULL){
         clixon_err(OE_XML, errno, "calloc");
         return -1;
     }
+    xv->xv_max = len;
+    x->x_childvec = xv;
     return 0;
 }
 
 /*! Get the children of an XML node as an XML vector
+ *
+ * @param[in]  x   XML node
  */
 cxobj **
 xml_childvec_get(cxobj *x)
 {
-    if (!is_element(x))
+    if (!is_element(x) || x->x_childvec == NULL)
         return NULL;
-    return x->x_childvec;
+    return x->x_childvec->xv_vec;
 }
 
 /*! Given an XML object and a vector of children xvec, append the children to the object
@@ -1142,7 +1466,7 @@ clixon_child_xvec_append(cxobj       *xn,
     return retval;
 }
 
-/*! Create new xml node given a name and parent. Free with xml_free().
+/*! Create new xml node given a name and append it to parent if given. Free with xml_free().
  *
  * @param[in]  name      Name of XML node
  * @param[in]  xp        The parent where the new xml node will be appended
@@ -1160,7 +1484,7 @@ clixon_child_xvec_append(cxobj       *xn,
  * @see xml_insert
  */
 cxobj *
-xml_new(char           *name,
+xml_new(const char     *name,
         cxobj          *xp,
         enum cxobj_type type)
 {
@@ -1168,10 +1492,10 @@ xml_new(char           *name,
     size_t      sz;
 
     switch (type){
+    case CX_ATTR:
     case CX_ELMNT:
         sz = sizeof(struct xml);
         break;
-    case CX_ATTR:
     case CX_BODY:
         sz = sizeof(struct xmlbody);
         break;
@@ -1186,7 +1510,7 @@ xml_new(char           *name,
     }
     memset(x, 0, sz);
     xml_type_set(x, type);
-    if (name && (xml_name_set(x, name)) < 0)
+    if (type != CX_BODY && name && (xml_name_set(x, name)) < 0)
         return NULL;
     if (xp){
         xml_parent_set(x, xp);
@@ -1210,14 +1534,15 @@ xml_new(char           *name,
  * Thanks mgsmith@netgate.com
  */
 cxobj *
-xml_new_body(char  *name,
-             cxobj *parent,
-             char  *val)
+xml_new_body(const char *name,
+             cxobj      *parent,
+             const char *val)
 {
     cxobj *new_node = NULL;
     cxobj *body_node;
 
-    if (!name || !parent || !val) {
+    if (name == NULL || val == NULL) {
+        clixon_err(OE_XML, EINVAL, "name or val is NULL");
         return NULL;
     }
     if ((new_node = xml_new(name, parent, CX_ELMNT)) == NULL) {
@@ -1312,17 +1637,18 @@ xml_cv_set(cxobj  *x,
  * @see xml_find_type  A more generic function fixes (1) and (2) above
  */
 cxobj *
-xml_find(cxobj *xp,
-         char  *name)
+xml_find(cxobj      *xp,
+         const char *name)
 {
-    cxobj *x = NULL;
+    cxobj *x;
+    int    ix = 0;
 
     if (xp == NULL || name == NULL) {
         return NULL;
     }
     if (!is_element(xp))
         return NULL;
-    while ((x = xml_child_each(xp, x, -1)) != NULL)
+    while ((x = xml_child_iter(xp, &ix, -1)) != NULL)
         if (strcmp(name, xml_name(x)) == 0)
             break; /* x is set */
     return x;
@@ -1402,8 +1728,8 @@ xml_addsub(cxobj *xp,
  * @see xml_wrap  (wrap s single node)
  */
 cxobj *
-xml_wrap_all(cxobj *xp,
-             char  *tag)
+xml_wrap_all(cxobj      *xp,
+             const char *tag)
 {
     cxobj *xw; /* new wrap node */
 
@@ -1411,7 +1737,7 @@ xml_wrap_all(cxobj *xp,
         return NULL;
     if ((xw = xml_new(tag, NULL, CX_ELMNT)) == NULL)
         goto done;
-    while (xp->x_childvec_len)
+    while (xml_child_nr(xp))
         if (xml_addsub(xw, xml_child_i(xp, 0)) < 0)
             goto done;
     if (xml_addsub(xp, xw) < 0)
@@ -1432,8 +1758,8 @@ xml_wrap_all(cxobj *xp,
  * @see xml_wrap_all  (wrap all children of a node, not just one)
  */
 cxobj *
-xml_wrap(cxobj *xc,
-         char  *tag)
+xml_wrap(cxobj      *xc,
+         const char *tag)
 {
     cxobj *xw; /* new wrap node */
     cxobj *xp; /* parent */
@@ -1505,15 +1831,19 @@ xml_child_rm(cxobj *xp,
         goto done;
     }
     xml_parent_set(xc, NULL);
-    xp->x_childvec[i] = NULL;
-    xp->x_childvec_len--;
-    if (i<xp->x_childvec_len)
-        memmove(&xp->x_childvec[i], &xp->x_childvec[i+1], (xp->x_childvec_len-i)*sizeof(cxobj*));
+    xv_vec(xp)[i] = NULL;
+    xp->x_childvec->xv_len--;
+    if (i < (int)xv_len(xp))
+        memmove(&xv_vec(xp)[i], &xv_vec(xp)[i+1], (xv_len(xp)-i)*sizeof(cxobj*));
+    /* Free childvec when last child is removed to reclaim memory */
+    if (xv_len(xp) == 0){
+        free(xp->x_childvec);
+        xp->x_childvec = NULL;
+    }
 #ifdef XML_EXPLICIT_INDEX
     if (xml_type(xc) == CX_ELMNT){
         if (xml_search_index_p(xc))
             xml_search_child_rm(xp, xc);
-
     }
 #endif
     retval = 0;
@@ -1536,12 +1866,13 @@ xml_rm(cxobj *xc)
     cxobj *xp;
     cxobj *x;
     int    i;
+    int    ix;
 
     if ((xp = xml_parent(xc)) == NULL)
         goto ok;
     /* Find child in parent XXX: search? */
-    x = NULL; i = 0;
-    while ((x = xml_child_each(xp, x, -1)) != NULL) {
+    i = 0; ix = 0;
+    while ((x = xml_child_iter(xp, &ix, -1)) != NULL) {
         if (x == xc)
             break;
         i++;
@@ -1590,7 +1921,7 @@ xml_rm_children(cxobj          *xp,
 /*! Remove top XML object and all children except a single child
  *
  * Given a root xml node, and the i:th child, remove the child from its parent
- * and return it, remove the parent and all other children. (unwrap)
+ * and return it, free the parent and all other children. (unwrap)
  * Before: xp-->[..xc..]
  * After: xc
  * @param[in]  xp   xml parent node. Will be deleted
@@ -1657,6 +1988,7 @@ xml_rootchild_node(cxobj  *xp,
     int    retval = -1;
     cxobj *x;
     int    i;
+    int    ix;
 
     if (!is_element(xp))
         return 0;
@@ -1664,8 +1996,8 @@ xml_rootchild_node(cxobj  *xp,
         clixon_err(OE_XML, 0, "Parent is not root");
         goto done;
     }
-    x = NULL; i = 0;
-    while ((x = xml_child_each(xp, x, -1)) != NULL) {
+    i = 0; ix = 0;
+    while ((x = xml_child_iter(xp, &ix, -1)) != NULL) {
         if (x == xc)
             break;
         i++;
@@ -1694,12 +2026,13 @@ xml_rootchild_node(cxobj  *xp,
 int
 xml_enumerate_children(cxobj *xp)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     int    i = 0;
+    int    ix = 0;
 
     if (!is_element(xp))
         return 0;
-    while ((x = xml_child_each(xp, x, -1)) != NULL)
+    while ((x = xml_child_iter(xp, &ix, -1)) != NULL)
         x->_x_i = i++;
     return 0;
 }
@@ -1709,11 +2042,12 @@ xml_enumerate_children(cxobj *xp)
 int
 xml_enumerate_reset(cxobj *xp)
 {
-    cxobj *x = NULL;
+    cxobj *x;
+    int    ix = 0;
 
     if (!is_element(xp))
         return 0;
-    while ((x = xml_child_each(xp, x, -1)) != NULL)
+    while ((x = xml_child_iter(xp, &ix, -1)) != NULL)
         x->_x_i = 0;
     return 0;
 }
@@ -1747,11 +2081,12 @@ xml_enumerate_get(cxobj *x)
 char *
 xml_body(cxobj *xn)
 {
-    cxobj *xb = NULL;
+    cxobj *xb;
+    int    ixb = 0;
 
     if (!is_element(xn))
         return NULL;
-    while ((xb = xml_child_each(xn, xb, CX_BODY)) != NULL)
+    while ((xb = xml_child_iter(xn, &ixb, CX_BODY)) != NULL)
         return xml_value(xb);
     return NULL;
 }
@@ -1766,11 +2101,12 @@ xml_body(cxobj *xn)
 cxobj *
 xml_body_get(cxobj *xt)
 {
-    cxobj *xb = NULL;
+    cxobj *xb;
+    int    ixb = 0;
 
     if (!is_element(xt))
         return NULL;
-    while ((xb = xml_child_each(xt, xb, CX_BODY)) != NULL)
+    while ((xb = xml_child_iter(xt, &ixb, CX_BODY)) != NULL)
         return xb;
     return NULL;
 }
@@ -1826,13 +2162,14 @@ xml_find_type(cxobj          *xt,
               const char     *name,
               enum cxobj_type type)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     int    pmatch;  /* prefix match */
     char  *xprefix; /* xprefix */
+    int    ix = 0;
 
     if (!is_element(xt))
         return NULL;
-    while ((x = xml_child_each(xt, x, type)) != NULL) {
+    while ((x = xml_child_iter(xt, &ix, type)) != NULL) {
         if (prefix){
             xprefix = xml_prefix(x);
             pmatch = xprefix ? strcmp(prefix,xprefix)==0 : 0;
@@ -1864,11 +2201,12 @@ char *
 xml_find_value(cxobj      *xt,
                const char *name)
 {
-    cxobj *x = NULL;
+    cxobj *x;
+    int    ix = 0;
 
     if (!is_element(xt))
         return NULL;
-    while ((x = xml_child_each(xt, x, -1)) != NULL)
+    while ((x = xml_child_iter(xt, &ix, -1)) != NULL)
         if (strcmp(name, xml_name(x)) == 0)
             return xml_value(x);
     return NULL;
@@ -1890,11 +2228,12 @@ char *
 xml_find_body(cxobj      *xt,
               const char *name)
 {
-    cxobj *x=NULL;
+    cxobj *x;
+    int    ix = 0;
 
     if (!is_element(xt))
         return NULL;
-    while ((x = xml_child_each(xt, x, -1)) != NULL)
+    while ((x = xml_child_iter(xt, &ix, -1)) != NULL)
         if (strcmp(name, xml_name(x)) == 0)
             return xml_body(x);
     return NULL;
@@ -1917,14 +2256,15 @@ xml_find_body(cxobj      *xt,
 cxobj *
 xml_find_body_obj(cxobj      *xt,
                   const char *name,
-                  char       *val)
+                  const char *val)
 {
-    cxobj *x = NULL;
+    cxobj *x;
     char  *bstr;
+    int    ix = 0;
 
     if (!is_element(xt))
         return NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(name, xml_name(x)))
             continue;
         if ((bstr = xml_body(x)) == NULL)
@@ -1935,34 +2275,36 @@ xml_find_body_obj(cxobj      *xt,
     return x;
 }
 
-/*! Free an xl sub-tree recursively, but do not remove it from parent
+/*! Free an xml sub-tree recursively, reset it, but not object itself, do not remove it from parent
  *
- * @param[in]  x  the xml tree to be freed.
+ * @param[in]  x  the xml tree to be reset
  * @see xml_purge where x is also removed from parent
+ * @see xml_free also free object
  */
 int
-xml_free(cxobj *x)
+xml_free0(cxobj *x)
 {
     int    i;
     cxobj *xc;
+    size_t sz = 0;
 
-    if (x == NULL){
+    if (x == NULL)
         return 0;
-    }
-    if (x->x_name)
-        free(x->x_name);
-    if (x->x_prefix)
-        free(x->x_prefix);
     switch (xml_type(x)){
     case CX_ELMNT:
-        for (i=0; i<x->x_childvec_len; i++){
-            if ((xc = x->x_childvec[i]) != NULL){
-                xml_free(xc);
-                x->x_childvec[i] = NULL;
+        if (x->x_childvec){
+            for (i=0; i<(int)xv_len(x); i++){
+                if ((xc = xv_vec(x)[i]) != NULL){
+                    xml_free(xc);
+                    xv_vec(x)[i] = NULL;
+                }
             }
-        }
-        if (x->x_childvec)
             free(x->x_childvec);
+            x->x_childvec = NULL;
+        }
+        if (x->x_name)
+            free(x->x_name - (x->x_prefix_len ? x->x_prefix_len + 1 : 0));
+        sz = sizeof(struct xml);
         if (x->x_cv)
             cv_free(x->x_cv);
         if (x->x_ns_cache)
@@ -1971,14 +2313,37 @@ xml_free(cxobj *x)
         xml_search_index_free(x);
 #endif
         break;
-    case CX_BODY:
     case CX_ATTR:
-        if (x->x_value_cb)
-            cbuf_free(x->x_value_cb);
+        if (x->x_name)
+            free(x->x_name - (x->x_prefix_len ? x->x_prefix_len + 1 : 0));
+        sz = sizeof(struct xml);
+        if (x->x_value)
+            free(x->x_value);
+        break;
+    case CX_BODY:
+        sz = sizeof(struct xmlbody);
+        if (x->x_value)
+            free(x->x_value);
         break;
     default:
         break;
     }
+    if (sz)
+        memset(x, 0, sz);
+    return 0;
+}
+
+/*! Free an xml sub-tree recursively, but do not remove it from parent
+ *
+ * @param[in]  x  the xml tree to be freed.
+ * @see xml_purge where x is also removed from parent
+ */
+int
+xml_free(cxobj *x)
+{
+    if (x == NULL)
+        return 0;
+    xml_free0(x);
     free(x);
     _stats_xml_nr--;
     return 0;
@@ -2003,7 +2368,7 @@ xml_copy_one(cxobj *x0,
         goto done;
     }
     xml_type_set(x1, xml_type(x0));
-    if ((s = xml_name(x0))) /* malloced string */
+    if (xml_type(x0) != CX_BODY && (s = xml_name(x0))) /* malloced string */
         if ((xml_name_set(x1, s)) < 0)
             goto done;
     if ((s = xml_prefix(x0))) /* malloced string */
@@ -2018,7 +2383,6 @@ xml_copy_one(cxobj *x0,
         if ((s = xml_value(x0))){ /* malloced string */
             if (xml_value_set(x1, s) < 0)
                 goto done;
-
         }
         break;
     default:
@@ -2052,13 +2416,16 @@ xml_copy(cxobj *x0,
     int    retval = -1;
     cxobj *x;
     cxobj *xcopy;
+    int    ix = 0;
 
     if (xml_copy_one(x0, x1) <0)
         goto done;
-    x = NULL;
-    while ((x = xml_child_each(x0, x, -1)) != NULL) {
+    while ((x = xml_child_iter(x0, &ix, -1)) != NULL) {
         if ((xcopy = xml_new(xml_name(x), x1, xml_type(x))) == NULL)
             goto done;
+        if (xml_type(x) == CX_ELMNT && xml_child_nr(x)){
+            xml_childvec_set(xcopy, xml_child_nr(x));
+        }
         if (xml_copy(x, xcopy) < 0) /* recursion */
             goto done;
     }
@@ -2101,7 +2468,7 @@ xml_dup(cxobj *x0)
  * @retval        -1      Error
  * @code
  *  cxobj  **xvec = NULL;
- *  int      xlen = 0;
+ *  size_t   xlen = 0;
  *  cxobj   *x; 
  *
  *  if (cxvec_append(x, &xvec, &xlen) < 0) 
@@ -2115,7 +2482,7 @@ xml_dup(cxobj *x0)
 int
 cxvec_append(cxobj   *x,
              cxobj ***vec,
-             int     *len)
+             size_t  *len)
 {
     int retval = -1;
 
@@ -2169,7 +2536,6 @@ cxvec_prepend(cxobj   *x,
 }
 #endif
 
-
 /*! Apply a function call recursively on all xml node children recursively
  *
  * Recursively traverse all xml nodes in a parse-tree and apply fn(arg) for 
@@ -2205,12 +2571,12 @@ xml_apply(cxobj          *xn,
 {
     int        retval = -1;
     cxobj     *x;
+    int        ix = 0;
     int        ret;
 
     if (!is_element(xn))
         return 0;
-    x = NULL;
-    while ((x = xml_child_each(xn, x, type)) != NULL) {
+    while ((x = xml_child_iter(xn, &ix, type)) != NULL) {
         if ((ret = fn(x, arg)) < 0)
             goto done;
         if (ret == 2)
@@ -2287,7 +2653,7 @@ xml_apply0(cxobj          *xn,
  */
 int
 xml_apply_ancestor(cxobj        *xn,
-                   xml_applyfn_t fn, 
+                   xml_applyfn_t fn,
                    void         *arg)
 {
     int        retval = -1;
@@ -2358,7 +2724,7 @@ xml_root(cxobj *xn)
  * @endcode
  */
 int
-xml_operation(char                *opstr,
+xml_operation(const char          *opstr,
               enum operation_type *op)
 {
     if (strcmp("merge", opstr) == 0)
@@ -2423,7 +2789,7 @@ xml_operation2str(enum operation_type op)
  * @endcode
  */
 int
-xml_attr_insert2val(char             *instr,
+xml_attr_insert2val(const char       *instr,
                     enum insert_type *ins)
 {
     if (strcmp("first", instr) == 0)
@@ -2452,11 +2818,11 @@ xml_attr_insert2val(char             *instr,
  * @retval     NULL      Error
  */
 cxobj *
-xml_add_attr(cxobj *xn,
-             char  *name,
-             char  *value,
-             char  *prefix,
-             char  *namespace)
+xml_add_attr(cxobj      *xn,
+             const char *name,
+             const char *value,
+             const char *prefix,
+             const char *namespace)
 {
     cxobj *xa = NULL;
     char  *ns = NULL;
@@ -2529,15 +2895,18 @@ static int
 xml_search_index_free(cxobj *x)
 {
     struct search_index *si;
+    struct search_index *head;
 
-    while ((si = x->x_search_index) != NULL) {
-        DELQ(si, x->x_search_index, struct search_index *);
+    head = xml_search_index_head(x);
+    while ((si = head) != NULL) {
+        DELQ(si, head, struct search_index *);
         if (si->si_name)
             free(si->si_name);
         if (si->si_xvec)
             clixon_xvec_free(si->si_xvec);
         free(si);
     }
+    clixon_ptr2ptr_del(&_search_index_map, &_search_index_map_len, x);
     return 0;
 }
 
@@ -2553,6 +2922,7 @@ xml_search_index_add(cxobj *x,
                      char  *name)
 {
     struct search_index *si = NULL;
+    struct search_index *head;
 
     if ((si = malloc(sizeof(struct search_index))) == NULL){
         clixon_err(OE_XML, errno, "malloc");
@@ -2571,7 +2941,14 @@ xml_search_index_add(cxobj *x,
         si = NULL;
         goto done;
     }
-    ADDQ(si, x->x_search_index);
+    head = xml_search_index_head(x);
+    ADDQ(si, head);
+    /* Update (or add) the map entry to point to the new head */
+    clixon_ptr2ptr_del(&_search_index_map, &_search_index_map_len, x);
+    if (clixon_ptr2ptr_add(&_search_index_map, &_search_index_map_len, x, head) < 0){
+        si = NULL;
+        goto done;
+    }
  done:
     return si;
 }
@@ -2588,18 +2965,43 @@ xml_search_index_get(cxobj *x,
                      char  *name)
 {
     struct search_index *si = NULL;
+    struct search_index *head;
 
-    if ((si = x->x_search_index) != NULL) {
+    if ((head = xml_search_index_head(x)) != NULL) {
+        si = head;
         do {
             if (strcmp(si->si_name, name) == 0){
                 goto done;
                 break;
             }
             si = NEXTQ(struct search_index *, si);
-        } while (si && si != x->x_search_index);
+        } while (si && si != head);
+        si = NULL;
     }
  done:
     return si;
+}
+
+/*! Init common resources related to XML
+ */
+int
+xml_init(clixon_handle h)
+{
+    return 0;
+}
+
+/*! Free common resources related to XML
+ */
+int
+xml_exit(clixon_handle h)
+{
+#ifdef XML_EXPLICIT_INDEX
+    if (_candidate_parent_map) {
+        free(_candidate_parent_map);
+        _candidate_parent_map = NULL;
+    }
+#endif
+    return 0;
 }
 
 /*--------------------------------------------------*/
@@ -2613,20 +3015,22 @@ xml_search_index_get(cxobj *x,
  */
 int
 xml_search_vector_get(cxobj        *xp,
-                      char         *name,
+                      const char   *name,
                       clixon_xvec **xvec)
 {
     struct search_index *si;
+    struct search_index *head;
 
     *xvec = NULL;
-    if ((si = xp->x_search_index) != NULL) {
+    if ((head = xml_search_index_head(xp)) != NULL) {
+        si = head;
         do {
             if (strcmp(si->si_name, name) == 0){
                 *xvec = si->si_xvec;
                 break;
             }
             si = NEXTQ(struct search_index *, si);
-        } while (si && si != xp->x_search_index);
+        } while (si && si != head);
     }
     return 0;
 }
@@ -2731,10 +3135,10 @@ xml_search_child_rm(cxobj *xp,
  * If you need to delete a node you can do somethjing like:
  */
 cxobj *
-xml_child_index_each(cxobj           *xparent,
-                     char            *name,
-                     cxobj           *xprev,
-                     enum cxobj_type  type)
+xml_child_index_each(cxobj          *xparent,
+                     const char     *name,
+                     cxobj          *xprev,
+                     enum cxobj_type type)
 {
     cxobj        *xn = NULL;
     clixon_xvec  *xv = NULL;
@@ -2748,18 +3152,24 @@ xml_child_index_each(cxobj           *xparent,
         return NULL;
     if (xv == NULL)
         return NULL;
-    for (i=xprev?xprev->_x_vector_i+1:0; i<clixon_xvec_len(xv); i++){
+    if (xprev != NULL){
+        for (i = 0; i < clixon_xvec_len(xv); i++){
+            if (clixon_xvec_i(xv, i) == xprev){
+                i++;
+                break;
+            }
+        }
+    }
+    else
+        i = 0;
+    for (; i < clixon_xvec_len(xv); i++){
         if ((xn = clixon_xvec_i(xv, i)) == NULL)
             continue;
         if (type != CX_ERROR && xml_type(xn) != type)
             continue;
-        break; /* this is next object after previous */
+        return xn;
     }
-    if (i < clixon_xvec_len(xv)) /* found */
-        xn->_x_vector_i = i;
-    else
-        xn = NULL;
-    return xn;
+    return NULL;
 }
 
 #endif /* XML_EXPLICIT_INDEX */

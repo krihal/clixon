@@ -60,6 +60,7 @@
 #include "clixon_log.h"
 #include "clixon_debug.h"
 #include "clixon_options.h"
+#include "clixon_data.h"
 #include "clixon_proc.h"
 #include "clixon_xml_nsctx.h"
 #include "clixon_netconf_lib.h"
@@ -128,6 +129,7 @@ clixon_client_init(const char *config_file)
     /* Set clixon config file - reuse the one in the main installation */
     clicon_option_str_set(h, "CLICON_CONFIGFILE",
                           config_file?(char*)config_file:CLIXON_DEFAULT_CONFIG);
+    xml_init(h);
     yang_init(h);
     /* Find, read and parse configfile */
     if (clicon_options_main(h) < 0)
@@ -149,86 +151,22 @@ clixon_client_terminate(clixon_handle h)
     return 0;
 }
 
-/*! Send a lock request (internal)
- *
- * @param[in]  h      Clixon handle
- * @param[in]  sock   Open socket
- * @param[in]  descr  Description of peer for logging
- * @param[in]  lock   0: unlock, 1: lock  
- * @param[in]  db     Datastore name
- * @retval     0      OK
- * @retval    -1      Error
- */
-int
-clixon_client_lock(clixon_handle h,
-                   int           sock,
-                   const char   *descr,
-                   const int     lock,
-                   const char   *db)
-{
-    int    retval = -1;
-    cxobj *xret = NULL;
-    cxobj *xd;
-    cbuf  *msg = NULL;
-    cbuf  *msgret = NULL;
-    int    eof = 0;
-
-    clixon_debug(CLIXON_DBG_DEFAULT, "");
-    if (db == NULL){
-        clixon_err(OE_XML, EINVAL, "Expected db");
-        goto done;
-    }
-    if ((msg = cbuf_new()) == NULL){
-        clixon_err(OE_PLUGIN, errno, "cbuf_new");
-        goto done;
-    }
-    if ((msgret = cbuf_new()) == NULL){
-        clixon_err(OE_PLUGIN, errno, "cbuf_new");
-        goto done;
-    }
-    cprintf(msg, "<rpc xmlns=\"%s\" %s>"
-            "<%slock><target><%s/></target></%slock></rpc>",
-            NETCONF_BASE_NAMESPACE,
-            NETCONF_MESSAGE_ID_ATTR,
-            lock?"":"un", db, lock?"":"un");
-    if (clixon_rpc10(sock, descr, msg, msgret, &eof) < 0)
-        goto done;
-    if (eof){
-        close(sock);
-        clixon_err(OE_PROTO, ESHUTDOWN, "Unexpected close of CLICON_SOCK. Clixon backend daemon may have crashed.");
-        goto done;
-    }
-    if (clixon_xml_parse_string(cbuf_get(msgret), YB_NONE, NULL, &xret, NULL) < 0)
-        goto done;
-    if ((xd = xpath_first(xret, NULL, "/rpc-reply/rpc-error")) != NULL){
-        xd = xml_parent(xd); /* point to rpc-reply */
-        clixon_err_netconf(h, OE_NETCONF, 0, xd, "Get configuration");
-        goto done; /* Not fatal */
-    }
-    retval = 0;
- done:
-    clixon_debug(CLIXON_DBG_DEFAULT, "retval:%d", retval);
-    if (xret)
-        xml_free(xret);
-    if (msg)
-        cbuf_free(msg);
-    if (msgret)
-        cbuf_free(msgret);
-    return retval;
-}
-
 /*! Internal function to construct the encoding and hello message
  *
- * @param[in]  sock    Socket to netconf server
- * @param[in]  descr Description of peer for logging
- * @param[in]  version Netconf version for capability announcement
- * @retval     0       OK
- * @retval    -1       Error
+ * @param[in]  sock     Socket to netconf server
+ * @param[in]  descr    Description of peer for logging
+ * @param[in]  base10   Announce netconf 1.0 capability
+ * @param[in]  base11   Announce netconf 1.1 capability
+ * @param[in]  privcand Announce private-candidate capability
+ * @retval     0        OK
+ * @retval    -1        Error
  */
 int
 clixon_client_hello(int         sock,
                     const char *descr,
-                    int         version)
+                    int         base10,
+                    int         base11,
+                    int         privcand)
 {
     int   retval = -1;
     cbuf *msg = NULL;
@@ -241,10 +179,14 @@ clixon_client_hello(int         sock,
     //    cprintf(msg, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     cprintf(msg, "<hello xmlns=\"%s\">", NETCONF_BASE_NAMESPACE);
     cprintf(msg, "<capabilities>");
-    cprintf(msg, "<capability>%s</capability>", version==0?NETCONF_BASE_CAPABILITY_1_0:NETCONF_BASE_CAPABILITY_1_1);
+    if (base10)
+        cprintf(msg, "<capability>%s</capability>", NETCONF_BASE_CAPABILITY_1_0);
+    if (base11)
+        cprintf(msg, "<capability>%s</capability>", NETCONF_BASE_CAPABILITY_1_1);
+    if (privcand)
+         cprintf(msg, "<capability>%s</capability>", NETCONF_PRIVATE_CANDIDATE_CAPABILITY);
     cprintf(msg, "</capabilities>");
     cprintf(msg, "</hello>");
-    cprintf(msg, "]]>]]>");
     if (clixon_msg_send10(sock, descr, msg) < 0)
         goto done;
     retval = 0;
@@ -378,7 +320,7 @@ clixon_client_connect(clixon_handle      h,
     cch->cch_h = h;
     switch (socktype){
     case CLIXON_CLIENT_IPC:
-        if (clicon_rpc_connect(h, &cch->cch_socket) < 0)
+        if (clixon_rpc_connect(h, &cch->cch_socket) < 0)
             goto err;
         break;
     case CLIXON_CLIENT_NETCONF:
@@ -459,13 +401,14 @@ clixon_xml_bottom(cxobj  *xtop,
     cxobj *x;
     cxobj *xp;
     cxobj *xc = NULL;
+    int    ix;
 
     xp = xtop;
     while (xp != NULL){
         /* Find child, if many, one which is not a key, if any */
         xc = NULL;
-        x = NULL;
-        while ((x = xml_child_each(xp, x, CX_ELMNT)) != NULL)
+        ix = 0;
+        while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL)
             xc = x;
         /* xc is last XXX */
         if (xc == NULL)
@@ -513,14 +456,12 @@ clixon_client_get_xdata(clixon_handle h,
         clixon_err(OE_PLUGIN, errno, "cbuf_new");
         goto done;
     }
-    if ((msgret = cbuf_new()) == NULL){
-        clixon_err(OE_PLUGIN, errno, "cbuf_new");
-        goto done;
-    }
     cprintf(msg, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
     cprintf(msg, " xmlns:%s=\"%s\"",
             NETCONF_BASE_PREFIX, NETCONF_BASE_NAMESPACE);
     cprintf(msg, " %s", NETCONF_MESSAGE_ID_ATTR);
+    cprintf(msg, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    cprintf(msg, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, clicon_username_get(h));
     cprintf(msg, "><get-config><source><%s/></source>", db);
     if (xpath && strlen(xpath)){
         cprintf(msg, "<%s:filter %s:type=\"xpath\" xmlns=\"%s\" %s:select=\"%s\"",
@@ -534,11 +475,9 @@ clixon_client_get_xdata(clixon_handle h,
         cprintf(msg, "/>");
     }
     cprintf(msg, "</get-config></rpc>");
-    if (netconf_output_encap(0, msg) < 0) // XXX configurable session
-        goto done;
     if (clixon_msg_send10(sock, descr, msg) < 0)
         goto done;
-    if (clixon_msg_rcv10(sock, descr, msgret, &eof) < 0)
+    if (clixon_msg_rcv10(sock, descr, &msgret, &eof) < 0)
         goto done;
     if (eof){
         close(sock);
@@ -644,8 +583,8 @@ clixon_client_get_bool(clixon_client_handle ch,
     struct clixon_client_handle *cch = chandle(ch);
     char                        *val = NULL;
     char                        *reason = NULL;
-    int                          ret;
     uint8_t                      val0=0;
+    int                          ret;
 
     clixon_debug(CLIXON_DBG_DEFAULT, "");
     if (clixon_client_get_body_val(cch->cch_h, cch->cch_socket, cch->cch_descr,

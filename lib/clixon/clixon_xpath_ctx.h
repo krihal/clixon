@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -58,8 +58,10 @@ enum xp_objtype{
     XT_STRING
 };
 
-/* Expression evaluation occurs with respect to a context. XSLT and XPointer specify how the 
- * context is determined for XPath expressions used in XSLT and XPointer respectively. The 
+/*! XPath context and result
+ *
+ * Expression evaluation occurs with respect to a context. XSLT and XPointer specify how the
+ * context is determined for XPath expressions used in XSLT and XPointer respectively. The
  * context consists of:
  *  a node (the context node)
  *  a pair of non-zero positive integers (the context position and the context size)
@@ -77,7 +79,7 @@ enum xp_objtype{
 struct xp_ctx{
     enum xp_objtype xc_type;
     cxobj         **xc_nodeset; /* if type XT_NODESET */
-    int             xc_size;    /* Length of nodeset */
+    size_t          xc_size;    /* Length of nodeset */
     int             xc_position;
     int             xc_bool;    /* if xc_type XT_BOOL */
     double          xc_number;  /* if xc_type XT_NUMBER */
@@ -100,8 +102,8 @@ extern const map_str2int ctxmap[];
 int ctx_free(xp_ctx *xc);
 xp_ctx *ctx_dup(xp_ctx *xc);
 int ctx_nodeset_replace(xp_ctx *xc, cxobj **vec, size_t veclen);
-int ctx_print_cb(cbuf *cb, xp_ctx *xc, int indent, char *str);
-int ctx_print(FILE *f, xp_ctx *xc, char *str);
+int ctx_print_cb(cbuf *cb, xp_ctx *xc, int indent, const char *str);
+int ctx_print(FILE *f, xp_ctx *xc, const char *str);
 int ctx2boolean(xp_ctx *xc);
 int ctx2string(xp_ctx *xc, char **str0);
 int ctx2number(xp_ctx *xc, double *n0);

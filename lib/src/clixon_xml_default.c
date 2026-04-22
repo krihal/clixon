@@ -71,6 +71,7 @@
 #include "clixon_xml_sort.h"
 #include "clixon_xml_nsctx.h"
 #include "clixon_xml_map.h"
+#include "clixon_xml_diff.h"
 #include "clixon_xml_default.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_yang_module.h"
@@ -89,8 +90,8 @@ xml_default_create1(yang_stmt *y,
     int    retval = -1;
     char  *namespace;
     char  *prefix;
-    int    ret;
     cxobj *xc = NULL;
+    int    ret;
 
     if ((xc = xml_new(yang_argument_get(y), NULL, CX_ELMNT)) == NULL)
         goto done;
@@ -164,6 +165,41 @@ xml_default_create(yang_stmt *y,
     return retval;
 }
 
+/*! Create leaf-list element from an explicit cv default value
+ *
+ * @param[in]   y       Yang spec (leaf-list)
+ * @param[in]   xt      XML parent tree
+ * @param[in]   cv      The default value to use
+ * @retval      0       OK
+ * @retval     -1       Error
+ */
+static int
+xml_default_create_cv(yang_stmt *y,
+                      cxobj     *xt,
+                      cg_var    *cv)
+{
+    int    retval = -1;
+    cxobj *xc = NULL;
+    cxobj *xb;
+    char  *str;
+
+    if (xml_default_create1(y, xt, &xc) < 0)
+        goto done;
+    xml_flag_set(xc, XML_FLAG_DEFAULT);
+    if ((xb = xml_new("body", xc, CX_BODY)) == NULL)
+        goto done;
+    if ((str = cv2str_dup(cv)) == NULL){
+        clixon_err(OE_UNIX, errno, "cv2str_dup");
+        goto done;
+    }
+    if (xml_value_set(xb, str) < 0)
+        goto done;
+    free(str);
+    retval = 0;
+ done:
+    return retval;
+}
+
 /*! Traverse a choice
  *
  * From RFC7950 Sec 7.9.3
@@ -183,12 +219,13 @@ xml_default_choice(yang_stmt *yc,
     yang_stmt *ych = NULL;
     yang_stmt *yca = NULL;
     yang_stmt *ydef;
+    int        ix;
 
     clixon_debug(CLIXON_DBG_XML | CLIXON_DBG_DETAIL, "");
     /* 1. Is there a default case and no child under this choice?
      */
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((y = xml_spec(x)) == NULL)
             continue;
         /* Check if this child is a child of yc */
@@ -251,6 +288,16 @@ xml_nopresence_try(yang_stmt *yt,
                 goto ok;
             }
             break;
+        case Y_LEAF_LIST:
+            /* Default values exist in cvec */
+            if (yang_cvec_get(y) != NULL){
+                if (state && yang_config_ancestor(y))
+                    ;
+                else
+                    *createp = 1;
+                goto ok;
+            }
+            break;
         case Y_CONTAINER:
             if (yang_find(y, Y_PRESENCE, NULL) == NULL){
                 /* If this is non-presence, (and it does not exist in xt) call recursively 
@@ -286,7 +333,7 @@ xml_nopresence_try(yang_stmt *yt,
  * @param[in]   state   Set if global state, otherwise config
  * @retval      0       OK
  * @retval     -1       Error
- * XXX If state, should not add config defaults             
+ * XXX If state, should not add config defaults
  *      if (state && yang_config(yc)) 
  */
 static int
@@ -297,11 +344,15 @@ xml_default(yang_stmt *yt,
     int        retval = -1;
     yang_stmt *yc;
     cxobj     *xc;
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+    cxobj     *xc1;
+#endif
     int        top = 0; /* Top symbol (set default namespace) */
     int        create = 0;
     int        nr = 0;
     int        hit = 0;
     cg_var    *cv;
+    cvec      *cvv;
     int        inext;
 
     if (xt == NULL){ /* No xml */
@@ -347,6 +398,23 @@ xml_default(yang_stmt *yt,
                     }
                 }
                 break;
+            case Y_LEAF_LIST:
+                /* RFC 7950 Sec 7.7.2: defaults used when no instances exist in tree */
+                if ((cvv = yang_cvec_get(yc)) != NULL &&
+                    xml_find_type(xt, NULL, yang_argument_get(yc), CX_ELMNT) == NULL){
+                    /* Check when condition */
+                    if (yang_check_when_xpath(NULL, xt, yc, &hit, &nr, NULL) < 0)
+                        goto done;
+                    if (hit && nr == 0)
+                        break;
+                    cv = NULL;
+                    while ((cv = cvec_each(cvv, cv)) != NULL){
+                        if (xml_default_create_cv(yc, xt, cv) < 0)
+                            goto done;
+                    }
+                    xml_sort(xt);
+                }
+                break;
             case Y_CONTAINER:
                 if (yang_find(yc, Y_PRESENCE, NULL) == NULL){
                     /* Check when condition */
@@ -361,19 +429,37 @@ xml_default(yang_stmt *yt,
                      * defaults.
                      */
                     if (xml_find_type(xt, NULL, yang_argument_get(yc), CX_ELMNT) == NULL){
-                        /* No such container exist, recursively try if needed */
-                        if (xml_nopresence_try(yc, state, &create) < 0)
-                            goto done;
-                        if (create){
-                            /* Retval shows there is a default value need to create the
-                             * container */
-                            if (xml_default_create1(yc, xt, &xc) < 0)
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+                        if ((xc = yang_nopresence_cache_get(yc)) != NULL){
+                            if ((xc1 = xml_dup(xc)) == NULL)
+                                goto done;
+                            if (xml_addsub(xt, xc1) < 0)
                                 goto done;
                             xml_sort(xt);
-                            /* Then call it recursively */
-                            if (xml_default(yc, xc, state) < 0)
-                                goto done;
                         }
+                        else
+#endif
+                            {
+                                /* No such container exist, recursively try if needed */
+                                if (xml_nopresence_try(yc, state, &create) < 0)
+                                    goto done;
+                                if (create){
+                                    /* Retval shows there is a default value need to create the
+                                     * container */
+                                    if (xml_default_create1(yc, xt, &xc) < 0)
+                                        goto done;
+                                    xml_sort(xt);
+                                    /* Then call it recursively */
+                                    if (xml_default(yc, xc, state) < 0)
+                                        goto done;
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+                                    if ((xc1 = xml_dup(xc)) == NULL)
+                                        goto done;
+                                    if (yang_nopresence_cache_set(yc, xc1) < 0)
+                                        goto done;
+#endif
+                                }
+                            }
                     }
                 }
                 break;
@@ -416,6 +502,7 @@ xml_default_recurse(cxobj *xn,
     yang_stmt *yn;
     cxobj     *x;
     yang_stmt *y;
+    int        ix;
 
     if (flag){
         if (xml_flag(xn, XML_FLAG_CHANGE) != 0)
@@ -430,8 +517,8 @@ xml_default_recurse(cxobj *xn,
         if (xml_default(yn, xn, state) < 0)
             goto done;
     }
-    x = NULL;
-    while ((x = xml_child_each(xn, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         if ((y = (yang_stmt*)xml_spec(x)) != NULL){
             if (!state && !yang_config(y))
                 continue;
@@ -487,8 +574,8 @@ xml_global_defaults_create(cxobj     *xt,
  * @param[in]   flags   Only traverse nodes where flag is set
  * @retval      0       OK
  * @retval     -1       Error
- * Uses cache?
  * @see xml_default_recurse
+ * @note  sets datastore cache of special db elmnt symbol "global-defaults-config/state"
  */
 int
 xml_global_defaults(clixon_handle h,
@@ -499,7 +586,6 @@ xml_global_defaults(clixon_handle h,
                     int           state)
 {
     int        retval = -1;
-    db_elmnt   de0 = {0,};
     db_elmnt  *de = NULL;
     cxobj     *xcache = NULL;
     cxobj     *xpart = NULL;
@@ -507,24 +593,24 @@ xml_global_defaults(clixon_handle h,
     size_t     xlen;
     int        i;
     cxobj     *x0;
-    int        ret;
     char      *key;
+    int        ret;
 
     /* Use different keys for config and state */
     key = state ? "global-defaults-state" : "global-defaults-config";
     /* First get or compute global xml tree cache */
-    if ((de = clicon_db_elmnt_get(h, key)) == NULL){
-        /* Create it */
+    if ((de = xmldb_find(h, key)) == NULL){
+        if ((de = xmldb_new(h, key)) == NULL)
+            goto done;
         if ((xcache = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
             goto done;
         if (xml_global_defaults_create(xcache, yspec, state) < 0)
             goto done;
-        de0.de_xml = xcache;
-        clicon_db_elmnt_set(h, key, &de0);
+        xmldb_cache_set(de, xcache);
+
     }
     else
-        xcache = de->de_xml;
-
+        xcache = xmldb_cache_get(de);
     /* Here xcache has all global defaults. Now find the matching nodes 
      * XXX: nsc as 2nd argument
      */
@@ -548,7 +634,7 @@ xml_global_defaults(clixon_handle h,
     if (xml_apply(xpart, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset, (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE)) < 0)
         goto done;
     /* Merge global pruned tree with xt */
-    if ((ret = xml_merge(xt, xpart, yspec, NULL)) < 1) /* XXX reason */
+    if ((ret = xml_merge1(xt, xpart, yspec, 0, NULL)) < 1) /* XXX reason */
         goto done;
     retval = 0;
  done:
@@ -581,13 +667,13 @@ xml_default_nopresence(cxobj *xn,
 {
     int           retval = -1;
     cxobj        *x;
-    cxobj        *xprev;
     yang_stmt    *yn;
     yang_stmt    *y;
     int           rmx = 0; /* If set, remove this xn */
-    int           ret;
     enum rfc_6020 keyw;
     int           config = 1;
+    int           ix;
+    int           ret;
 
     if (flag){
         if (xml_flag(xn, XML_FLAG_CHANGE) != 0)
@@ -605,16 +691,15 @@ xml_default_nopresence(cxobj *xn,
         if (keyw == Y_CONTAINER &&
             yang_find(yn, Y_PRESENCE, NULL) == NULL)
             rmx = 1;
-        else if (keyw == Y_LEAF &&
+        else if ((keyw == Y_LEAF || keyw == Y_LEAF_LIST) &&
                  xml_flag(xn, XML_FLAG_DEFAULT) &&
                  mode != 3)
             rmx = 1;
         config = yang_config_ancestor(yn);
     }
     /* Loop thru children */
-    x = NULL;
-    xprev = NULL;
-    while ((x = xml_child_each(xn, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         /* 1: node is empty non-presence or default leaf (eg rmx) */
         if ((ret = xml_default_nopresence(x, mode, flag)) < 0)
             goto done;
@@ -631,7 +716,7 @@ xml_default_nopresence(cxobj *xn,
             case 3:
                 if (xml_purge(x) < 0)
                     goto done;
-                x = xprev;
+                ix--;
                 break;
             default:
                 break;
@@ -682,10 +767,12 @@ int
 xml_flag_state_default_value(cxobj   *x,
                              uint16_t flag)
 {
-    yang_stmt   *y;
-    cg_var      *cv;
-    char        *yv;
-    char        *xv;
+    yang_stmt    *y;
+    cg_var       *cv;
+    cvec         *cvv;
+    char         *yv;
+    char         *xv;
+    enum rfc_6020 keyw;
 
     xml_flag_reset(x, flag); /* Assume not default value */
     if ((xv = xml_body(x)) == NULL)
@@ -694,15 +781,33 @@ xml_flag_state_default_value(cxobj   *x,
         goto done;
     if (yang_config_ancestor(y) == 1)
         goto done;
-    if ((cv = yang_cv_get(y)) == NULL)
-        goto done;
-    if (cv_name_get(cv) == NULL)
-        goto done;
-    if ((yv = cv2str_dup(cv)) == NULL)
-        goto done;
-    if (strcmp(xv, yv) == 0)
-        xml_flag_set(x, flag); /* Actual value same as default value */
-    free(yv);
+    keyw = yang_keyword_get(y);
+    if (keyw == Y_LEAF_LIST){
+        if ((cvv = yang_cvec_get(y)) == NULL)
+            goto done;
+        cv = NULL;
+        while ((cv = cvec_each(cvv, cv)) != NULL){
+            if ((yv = cv2str_dup(cv)) == NULL)
+                goto done;
+            if (strcmp(xv, yv) == 0){
+                free(yv);
+                xml_flag_set(x, flag);
+                goto done;
+            }
+            free(yv);
+        }
+    }
+    else{
+        if ((cv = yang_cv_get(y)) == NULL)
+            goto done;
+        if (cv_name_get(cv) == NULL)
+            goto done;
+        if ((yv = cv2str_dup(cv)) == NULL)
+            goto done;
+        if (strcmp(xv, yv) == 0)
+            xml_flag_set(x, flag); /* Actual value same as default value */
+        free(yv);
+    }
   done:
     return 0;
 }
@@ -719,27 +824,46 @@ int
 xml_flag_default_value(cxobj   *x,
                        uint16_t flag)
 {
-    yang_stmt   *y;
-    cg_var      *cv;
-    char        *yv;
-    char        *xv;
+    yang_stmt    *y;
+    cg_var       *cv;
+    cvec         *cvv;
+    char         *yv;
+    char         *xv;
+    enum rfc_6020 keyw;
 
     xml_flag_reset(x, flag); /* Assume not default value */
     if ((xv = xml_body(x)) == NULL)
         goto done;
     if ((y = xml_spec(x)) == NULL)
         goto done;
-    if ((cv = yang_cv_get(y)) == NULL)
-        goto done;
-    if ((cv = yang_cv_get(y)) == NULL)
-        goto done;
-    if (cv_name_get(cv) == NULL)
-        goto done;
-    if ((yv = cv2str_dup(cv)) == NULL)
-        goto done;
-    if (strcmp(xv, yv) == 0)
-        xml_flag_set(x, flag); /* Actual value same as default value */
-    free(yv);
+    keyw = yang_keyword_get(y);
+    if (keyw == Y_LEAF_LIST){
+        /* leaf-list: check against all default values in cvec */
+        if ((cvv = yang_cvec_get(y)) == NULL)
+            goto done;
+        cv = NULL;
+        while ((cv = cvec_each(cvv, cv)) != NULL){
+            if ((yv = cv2str_dup(cv)) == NULL)
+                goto done;
+            if (strcmp(xv, yv) == 0){
+                free(yv);
+                xml_flag_set(x, flag);
+                goto done;
+            }
+            free(yv);
+        }
+    }
+    else{
+        if ((cv = yang_cv_get(y)) == NULL)
+            goto done;
+        if (cv_name_get(cv) == NULL)
+            goto done;
+        if ((yv = cv2str_dup(cv)) == NULL)
+            goto done;
+        if (strcmp(xv, yv) == 0)
+            xml_flag_set(x, flag); /* Actual value same as default value */
+        free(yv);
+    }
   done:
     return 0;
 }

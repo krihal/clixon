@@ -76,10 +76,12 @@
 #include "clixon_backend_commit.h"
 #include "backend_handle.h"
 #include "backend_startup.h"
+#include "backend_cache.h"
+#include "backend_clixon_lib.h"
 #include "backend_plugin_restconf.h"
 
 /* Command line options to be passed to getopt(3) */
-#define BACKEND_OPTS "hVD:f:E:l:C:d:p:b:Fza:u:P:1qs:c:U:g:y:o:"
+#define BACKEND_OPTS "hVD:f:E:l:C:d:p:b:Fza:u:P:1qs:c:U:g:y:Ao:"
 
 #define BACKEND_LOGFILE "/usr/local/var/clixon_backend.log"
 
@@ -91,19 +93,17 @@
 static int
 backend_terminate(clixon_handle h)
 {
-    char      *pidfile = clicon_backend_pidfile(h);
-    int       sockfamily = clicon_sock_family(h);
-    char      *sockpath = clicon_sock_str(h);
-    cxobj     *x;
+    char       *pidfile = clicon_backend_pidfile(h);
+    int         sockfamily = clicon_sock_family(h);
+    char       *sockpath = clicon_sock_str(h);
+    cxobj      *x;
     struct stat st;
-    int        ss;
-    cvec      *nsctx;
+    int         ss;
+    cvec       *nsctx;
 
     clixon_debug(CLIXON_DBG_BACKEND, "");
     if ((ss = clicon_socket_get(h)) != -1)
         close(ss);
-    /* Disconnect datastore */
-    xmldb_disconnect(h);
     /* Clear module state caches */
     if ((x = clicon_modst_cache_get(h, 0)) != NULL)
         xml_free(x);
@@ -112,12 +112,13 @@ backend_terminate(clixon_handle h)
     /* Free changelog */
     if ((x = clicon_xml_changelog_get(h)) != NULL)
         xml_free(x);
+    xml_yang_validate_exit(h);
+    xml_exit(h);
     yang_exit(h);
     if ((nsctx = clicon_nsctx_global_get(h)) != NULL)
         cvec_free(nsctx);
     clicon_data_cvec_del(h, "netconf-statistics");
-    if ((x = clicon_nacm_ext(h)) != NULL)
-        xml_free(x);
+    nacm_exit(h);
     if ((x = clicon_conf_xml(h)) != NULL)
         xml_free(x);
     confirmed_commit_free(h);
@@ -125,20 +126,24 @@ backend_terminate(clixon_handle h)
     /* Delete all plugins, RPC callbacks, and upgrade callbacks */
     clixon_plugin_module_exit(h);
     /* Delete all process-control entries */
-    clixon_process_delete_all(h); 
+    clixon_process_delete_all(h);
 
     xpath_optimize_exit();
     clixon_pagination_free(h);
-    
     if (pidfile)
-        unlink(pidfile);   
+        unlink(pidfile);
     if (sockfamily==AF_UNIX && lstat(sockpath, &st) == 0)
         unlink(sockpath);
     clixon_event_exit();
     clixon_debug(CLIXON_DBG_BACKEND, "done");
+
     clixon_err_exit();
     clixon_log_exit();
-    backend_handle_exit(h); /* Also deletes streams. Cannot use h after this. */
+    stream_delete_all(h, 1);
+    xmldb_delete_pattern(h, "^candidate");
+    xmldb_disconnect(h);
+    clixon_debug_exit();
+    backend_handle_exit(h); /* Cannot use h after this. */
     return 0;
 }
 
@@ -150,8 +155,8 @@ backend_sig_term(int arg)
     static int i=0;
 
     if (i++ == 0)
-        clixon_log(NULL, LOG_NOTICE, "%s: %s: pid: %u Signal %d", 
-                   __PROGRAM__, __FUNCTION__, getpid(), arg);
+        clixon_log(NULL, LOG_NOTICE, "%s: %s: pid: %u Signal %d",
+                   __PROGRAM__, __func__, getpid(), arg);
     else
         exit(1);
     clixon_exit_set(1); /* checked in clixon_event_loop() */
@@ -190,78 +195,6 @@ backend_server_socket(clixon_handle h)
         return -1;
     }
     return ss;
-}
-
-/*! Load external NACM file
- */
-static int
-nacm_load_external(clixon_handle h)
-{
-    int         retval = -1;
-    char       *filename; /* NACM config file */
-    yang_stmt  *yspec = NULL;
-    cxobj      *xt = NULL;
-    struct stat st;
-    FILE       *f = NULL;
-
-    filename = clicon_option_str(h, "CLICON_NACM_FILE");
-    if (filename == NULL || strlen(filename)==0){
-        clixon_err(OE_UNIX, errno, "CLICON_NACM_FILE not set in NACM external mode");
-        goto done;
-    }
-    if (stat(filename, &st) < 0){
-        clixon_err(OE_UNIX, errno, "%s", filename);
-        goto done;
-    }
-    if (!S_ISREG(st.st_mode)){
-        clixon_err(OE_UNIX, 0, "%s is not a regular file", filename);
-        goto done;
-    }
-    if ((f = fopen(filename, "r")) == NULL) {
-        clixon_err(OE_UNIX, errno, "configure file: %s", filename);
-        return -1;
-    }
-    if ((yspec = yspec_new1(h, YANG_DOMAIN_TOP, YANG_NACM_TOP)) == NULL)
-        goto done;
-    if (yang_spec_parse_module(h, "ietf-netconf-acm", NULL, yspec) < 0)
-        goto done;
-    /* Read configfile */
-    if (clixon_xml_parse_file(f, YB_MODULE, yspec, &xt, NULL) < 0)
-        goto done;
-    if (xt == NULL){
-        clixon_err(OE_XML, 0, "No xml tree in %s", filename);
-        goto done;
-    }
-    if (clicon_nacm_ext_set(h, xt) < 0)
-        goto done;
-
-    retval = 0;
- done:
-    if (f)
-        fclose(f);
-    return retval;
-}
-
-static int 
-xmldb_drop_priv(clixon_handle h, 
-                const char   *db, 
-                uid_t         uid,
-                gid_t         gid)
-{
-    int         retval = -1;
-    char       *filename = NULL;
-
-    if (xmldb_db2file(h, db, &filename) < 0)
-        goto done;
-    if (chown(filename, uid, gid) < 0){
-        clixon_err(OE_UNIX, errno, "chown");
-        goto done;
-    }
-    retval = 0;
- done:
-    if (filename)
-        free(filename);
-    return retval;
 }
 
 /*! Drop root privileges uid and gid to Clixon user/group and 
@@ -319,19 +252,21 @@ check_drop_priv(clixon_handle h,
             goto done;
     if (xmldb_drop_priv(h, "running", newuid, gid) < 0)
         goto done;
-    if (xmldb_exists(h, "candidate") != 1)
-        if (xmldb_create(h, "candidate") < 0)
+    if (!clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        if (xmldb_exists(h, "candidate") != 1)
+            if (xmldb_create(h, "candidate") < 0)
+                goto done;
+        if (xmldb_drop_priv(h, "candidate", newuid, gid) < 0)
             goto done;
-    if (xmldb_drop_priv(h, "candidate", newuid, gid) < 0)
-        goto done;
-    if (if_feature(yspec, "ietf-netconf", "startup")) {
+    }
+    if (if_feature(h, "ietf-netconf", "startup")) {
         if (xmldb_exists(h, "startup") != 1)
             if (xmldb_create(h, "startup") < 0)
                 goto done;
         if (xmldb_drop_priv(h, "startup", newuid, gid) < 0)
             goto done;
     }
-    if (if_feature(yspec, "ietf-netconf", "confirmed-commit")) {
+    if (if_feature(h, "ietf-netconf", "confirmed-commit")) {
         if (xmldb_exists(h, "rollback") != 1)
             if (xmldb_create(h, "rollback") < 0)
                 goto done;
@@ -473,8 +408,8 @@ usage(clixon_handle h,
             "\t-q \t\tQuit startup directly after upgrading and print result on stdout\n"
             "\t-U <user>\tRun backend daemon as this user AND drop privileges permanently\n"
             "\t-g <group>\tClient membership required to this group (default: %s)\n"
-
             "\t-y <file>\tLoad yang spec file (override yang main module)\n"
+            "\t-A\t\tDo not clear autocli cache on startup\n\n"
             "\t-o \"<option>=<value>\"\tGive configuration option overriding config file (see clixon-config.yang)\n",
             argv0,
             plgdir ? plgdir : "none",
@@ -510,7 +445,6 @@ main(int    argc,
     char         *pidfile;
     char         *sock;
     int           sockfamily;
-    char         *nacm_mode;
     int           logdst = CLIXON_LOG_SYSLOG|CLIXON_LOG_STDERR;
     yang_stmt    *yspec = NULL;
     char         *str;
@@ -524,12 +458,14 @@ main(int    argc,
     size_t        cligen_buflen;
     size_t        cligen_bufthreshold;
     int           dbg;
+    uint32_t      dbgundef = 0;
     size_t        sz;
     int           config_dump;
     enum format_enum config_dump_format = FORMAT_XML;
     int           print_version = 0;
     int32_t       d;
-    
+    int           autocli_cache_clear = 1;
+
     /* Initiate CLICON handle */
     if ((h = backend_handle_init()) == NULL)
         return -1;
@@ -544,7 +480,7 @@ main(int    argc,
     extraxml_file = NULL;
     dbg = 0;
     config_dump = 0;
-    
+
     /*
      * Command-line options for help, debug, and config-file
      */
@@ -558,7 +494,7 @@ main(int    argc,
                But this measn that we need to check if 'help' is set before 
                exiting, and then call usage() before exit.
             */
-            help = 1; 
+            help = 1;
             break;
         case 'V':
             cligen_output(stdout, "Clixon version: %s\n", CLIXON_VERSION);
@@ -567,11 +503,15 @@ main(int    argc,
         case 'D' : /* debug */
             /* Try first symbolic, then numeric match
              * Cant use yang_bits_map, too early in bootstrap, there is no yang */
-            if ((d = clixon_debug_str2key(optarg)) < 0 &&
-                sscanf(optarg, "%u", &d) != 1){
-                usage(h, argv[0]);
+            if ((d = clixon_debug_str2key(optarg)) < 0){
+                uint32_t u;
+                if (parse_uint32(optarg, &u, NULL) <= 0)
+                    dbgundef++;
+                else
+                    dbg |= u;
             }
-            dbg |= d;
+            else
+                dbg |= d;
             break;
         case 'f': /* config file */
             if (!strlen(optarg))
@@ -597,15 +537,15 @@ main(int    argc,
             logdst = d;
             break;
         }
-    /* 
-     * Here we have the debug flag settings, use that.
+    /* Here we have the debug flag settings, use that.
      * Syslogs also to stderr, but later turn stderr off in daemon mode. 
      * error only to syslog. debug to syslog
      * XXX: if started in a start-daemon script, there will be irritating
      * double syslogs until fork below. 
      */
-    clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst); 
+    clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst);
     clixon_debug_init(h, dbg);
+    xml_init(h);
     yang_init(h);
     /* Find and read configfile */
     if (clicon_options_main(h) < 0){
@@ -707,6 +647,9 @@ main(int    argc,
             if (clicon_option_add(h, "CLICON_YANG_MAIN_FILE", optarg) < 0)
                 goto done;
             break;
+        case 'A': /* Do not clear autocli cache on startup */
+            autocli_cache_clear = 0;
+            break;
         case 'o':{ /* Configuration option */
             char          *val;
             if ((val = index(optarg, '=')) == NULL)
@@ -726,8 +669,7 @@ main(int    argc,
 
     /* Access the remaining argv/argc options (after --) w clicon-argv_get() */
     clicon_argv_set(h, argv0, argc, argv);
-    
-    clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst); 
+    clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst);
 
     /* Defer: Wait to the last minute to print help message */
     if (help)
@@ -740,7 +682,9 @@ main(int    argc,
 
     if ((sz = clicon_option_int(h, "CLICON_LOG_STRING_LIMIT")) != 0)
         clixon_log_string_limit_set(sz);
-    
+    /* Init event handler */
+    clixon_event_init(h);
+
 #ifndef HAVE_LIBXML2
     if (clicon_yang_regexp(h) ==  REGEXP_LIBXML2){
         clixon_err(OE_FATAL, 0, "CLICON_YANG_REGEXP set to libxml2, but HAVE_LIBXML2 not set (Either change CLICON_YANG_REGEXP to posix, or run: configure --with-libxml2))");
@@ -763,15 +707,15 @@ main(int    argc,
         if (pid && pidfile_zapold(pid) < 0)
             return -1;
         if (lstat(pidfile, &st) == 0)
-            unlink(pidfile);   
+            unlink(pidfile);
         if (sockfamily==AF_UNIX && lstat(sock, &st) == 0)
-            unlink(sock);   
+            unlink(sock);
         backend_terminate(h);
         exit(0); /* OK */
     }
     else
         if (pid){
-            clixon_err(OE_DAEMON, 0, "Daemon already running with pid %d\n(Try killing it with %s -z)", 
+            clixon_err(OE_DAEMON, 0, "Daemon already running with pid %d\n(Try killing it with %s -z)",
                        pid, argv0);
             return -1; /* goto done deletes pidfile */
         }
@@ -780,9 +724,9 @@ main(int    argc,
      * Here there is either no old process or we have killed it,.. 
      */
     if (lstat(pidfile, &st) == 0)
-        unlink(pidfile);   
+        unlink(pidfile);
     if (sockfamily==AF_UNIX && lstat(sock, &st) == 0)
-        unlink(sock);   
+        unlink(sock);
 
     /* Sanity check: backend group exists */
     if ((backend_group = clicon_sock_group(h)) == NULL){
@@ -811,7 +755,7 @@ main(int    argc,
 
     /* Set default namespace according to CLICON_NAMESPACE_NETCONF_DEFAULT */
     xml_nsctx_namespace_netconf_default(h);
-    
+
     /* Add (hardcoded) netconf features in case ietf-netconf loaded here
      * Otherwise it is loaded in netconf_module_load below
      */
@@ -821,14 +765,8 @@ main(int    argc,
     /* In case ietf-yang-metadata is loaded by application, handle annotation extension */
     if (yang_metadata_init(h) < 0)
         goto done;
-    /* External NACM file? 
-     * Note, loads yang -> extensions -> plugins
-     */
-    nacm_mode = clicon_option_str(h, "CLICON_NACM_MODE");
-    if (nacm_mode && strcmp(nacm_mode, "external") == 0){
-        if (nacm_load_external(h) < 0)
-            goto done;
-    }
+    if (nacm_init(h) < 0)
+        goto done;
     yang_start(h);
     /* Create top-level data yangs */
     if ((yspec = yspec_new1(h, YANG_DOMAIN_TOP, YANG_DATA_TOP)) == NULL)
@@ -845,8 +783,35 @@ main(int    argc,
             goto done;
         goto ok;
     }
+    /* If any debug flags were undefined, try again after all plugins may have loaded */
+    if (dbgundef){
+        int dbg0 = dbg;
+
+        argc += optind;
+        argv -= optind;
+        opterr = 1;
+        optind = 1;
+        while ((c = getopt(argc, argv, BACKEND_OPTS)) != -1){
+            switch (c){
+            case 'D' :
+                /* May match extended debug flags not available previously */
+                if ((d = clixon_debug_str2key(optarg)) < 0){
+                    usage(h, argv[0]);
+                }
+                dbg |= d;
+                break;
+            default:
+                break;
+            }
+        }
+        if (dbg != dbg0)
+            clixon_debug_init(h, dbg);
+        argc -= optind;
+        argv += optind;
+    }
     /* Load Yang modules
      * 1. Load a yang module as a specific absolute filename */
+    clixon_debug(CLIXON_DBG_YANG, "Loading top/data YANGs");
     if ((str = clicon_yang_main_file(h)) != NULL)
         if (yang_spec_parse_file(h, str, yspec) < 0)
             goto done;
@@ -872,15 +837,15 @@ main(int    argc,
     /* Load yang restconf module */
     if (yang_spec_parse_module(h, "ietf-restconf", NULL, yspec)< 0)
         goto done;
-    /* Load yang YANG module state */
-    if (clicon_option_bool(h, "CLICON_XMLDB_MODSTATE") &&
-        yang_spec_parse_module(h, "ietf-yang-library", NULL, yspec)< 0)
-        goto done;
     /* Check restconf start/stop from backend */
     if (clicon_option_bool(h, "CLICON_BACKEND_RESTCONF_PROCESS")){
         if (backend_plugin_restconf_register(h, yspec) < 0)
             goto done;
     }
+    /* Load yang YANG module state */
+    if (clicon_option_bool(h, "CLICON_XMLDB_MODSTATE") &&
+        yang_spec_parse_module(h, "ietf-yang-library", NULL, yspec)< 0)
+        goto done;
     /* Here all modules are loaded 
      * Compute and set canonical namespace context
      */
@@ -889,8 +854,15 @@ main(int    argc,
     if (clicon_nsctx_global_set(h, nsctx_global) < 0)
         goto done;
 
-    /* Initialize server socket and save it to handle */
+    /* Set up standard netconf rpc callbacks */
     if (backend_rpc_init(h) < 0)
+        goto done;
+    /* Setup other rpc callbacks */
+    if (backend_commit_init(h) < 0)
+        goto done;
+    if (backend_clixon_lib_init(h) < 0)
+        goto done;
+    if (backend_clixon_cache_init(h) < 0)
         goto done;
 
     /* Must be after netconf_module_load, but before startup code */
@@ -898,7 +870,7 @@ main(int    argc,
         if (clixon_xml_changelog_init(h) < 0)
             goto done;
     /* Init commit confirmed */
-    if (if_feature(yspec, "ietf-netconf", "confirmed-commit")) {
+    if (if_feature(h, "ietf-netconf", "confirmed-commit")) {
         if (confirmed_commit_init(h) < 0)
             goto done;
     }
@@ -907,14 +879,14 @@ main(int    argc,
         goto done;
     /* Startup mode needs to be defined,  */
     startup_mode = clicon_startup_mode(h);
-    if ((int)startup_mode == -1){       
-        clixon_log(h, LOG_ERR, "Startup mode undefined. Specify option CLICON_STARTUP_MODE or specify -s option to clicon_backend."); 
+    if ((int)startup_mode == -1){
+        clixon_log(h, LOG_ERR, "Startup mode undefined. Specify option CLICON_STARTUP_MODE or specify -s option to clicon_backend.");
         goto done;
     }
     /* Check that netconf :startup is enabled */
     if ((startup_mode == SM_STARTUP || startup_mode == SM_RUNNING_STARTUP) &&
-        !if_feature(yspec, "ietf-netconf", "startup")){
-        clixon_log(h, LOG_ERR, "Startup mode selected but Netconf :startup feature is not enabled. Enable with option: <CLICON_FEATURE>ietf-netconf:startup</CLICON_FEATURE>"); 
+        !if_feature(h, "ietf-netconf", "startup")){
+        clixon_log(h, LOG_ERR, "Startup mode selected but Netconf :startup feature is not enabled. Enable with option: <CLICON_FEATURE>ietf-netconf:startup</CLICON_FEATURE>");
         goto done;
     }
 
@@ -930,14 +902,15 @@ main(int    argc,
      */
     if (xmldb_exists(h, "running") != 1){
         if (startup_mode == SM_RUNNING_STARTUP)
-            startup_mode = SM_STARTUP; 
+            startup_mode = SM_STARTUP;
         if (xmldb_create(h, "running") < 0)
             return -1;
     }
     else
         if (startup_mode == SM_RUNNING_STARTUP)
             startup_mode = SM_RUNNING;
-    xmldb_delete(h, "candidate");
+    if (xmldb_delete_pattern(h, "^candidate") < 0)
+        goto done;
     /* If startup fails, lib functions report invalidation info in a cbuf */
     if ((cbret = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
@@ -958,7 +931,7 @@ main(int    argc,
         break;
     case SM_RUNNING: /* Use running as startup */
         /* Copy original running to tmp as backup (restore if error) */
-        if (xmldb_copy(h, "running", "tmp") < 0)
+        if (xmldb_copy_file(h, "running", "tmp") < 0)
             goto done;
         ret = startup_mode_startup(h, "tmp", cbret);
         /* If ret fails, copy tmp back to running */
@@ -969,9 +942,9 @@ main(int    argc,
         if (ret2status(ret, &status) < 0)
             goto done;
         break;
-    case SM_STARTUP: 
+    case SM_STARTUP:
         /* Copy original running to tmp as backup (restore if error) */
-        if (xmldb_copy(h, "running", "tmp") < 0)
+        if (xmldb_copy_file(h, "running", "tmp") < 0)
             goto done;
         /* Load and commit from startup */
         ret = startup_mode_startup(h, "startup", cbret);
@@ -986,7 +959,7 @@ main(int    argc,
         /* if status = STARTUP_INVALID, cbret contains info */
         break;
     default:
-        break;  
+        break;
     }
     /* Quit after upgrade catch-all, running/startup quits in upgrade code */
     if (clicon_quit_upgrade_get(h) == 1)
@@ -1026,20 +999,16 @@ main(int    argc,
         status = STARTUP_OK;
         cbuf_reset(cbret); /* cbret contains error info */
     }
-    
-    /* Initiate the shared candidate. */
-    if (xmldb_copy(h, "running", "candidate") < 0)
-        goto done;
-    if (xmldb_modified_set(h, "candidate", 0) <0)
-        goto done;
-    
+    if (!clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        if (xmldb_candidate_new(h, "candidate", 0) == NULL)
+            goto done;
+    }
     /* Set startup status */
     if (clicon_startup_status_set(h, status) < 0)
         goto done;
 
     if (status == STARTUP_INVALID && cbuf_len(cbret))
         clixon_log(h, LOG_NOTICE, "%s: %u %s", __PROGRAM__, getpid(), cbuf_get(cbret));
-        
     /* Call backend plugin_start with user -- options */
     if (clixon_plugin_start_all(h) < 0)
         goto done;
@@ -1055,7 +1024,6 @@ main(int    argc,
 
     /* Debug dump of config options */
     clicon_option_dump(h, CLIXON_DBG_INIT);
-    
     /* Daemonize and initiate logging. Note error is initiated here to make
        daemonized errors OK. Before this stage, errors are logged on stderr 
        also */
@@ -1079,7 +1047,6 @@ main(int    argc,
     /* Write pid-file */
     if (pidfile_write(pidfile) <  0)
         goto done;
-
     if (set_signal(SIGTERM, backend_sig_term, NULL) < 0){
         clixon_err(OE_DAEMON, errno, "Setting signal");
         goto done;
@@ -1093,7 +1060,7 @@ main(int    argc,
         clixon_err(OE_DAEMON, errno, "Setting signal");
         goto done;
     }
-    /* Client exit in the middle of a transaction, handled in clicon_msg_send */
+    /* Client exit in the middle of a transaction */
     if (set_signal(SIGPIPE, SIG_IGN, NULL) < 0){
         clixon_err(OE_DAEMON, errno, "Setting signal");
         goto done;
@@ -1108,7 +1075,10 @@ main(int    argc,
      * initializations */
     if (check_drop_priv(h, gid, yspec) < 0)
         goto done;
-
+    if (autocli_cache_clear){
+        if (backend_autocli_clear_cache(h) < 0)
+            goto done;
+    }
     /* Start session-id for clients */
     clicon_session_id_set(h, 1);
 #if 0 /* debug */
@@ -1130,8 +1100,9 @@ main(int    argc,
  done:
     if (cbret)
         cbuf_free(cbret);
-    clixon_log(h, LOG_NOTICE, "%s: %u Terminated retval:%d", __PROGRAM__, getpid(), retval);
-    backend_terminate(h); /* Cannot use h after this */
-
+    if (h){
+        clixon_log(h, LOG_NOTICE, "%s: %u Terminated retval:%d", __PROGRAM__, getpid(), retval);
+        backend_terminate(h); /* Cannot use h after this */
+    }
     return retval;
 }

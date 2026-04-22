@@ -109,7 +109,7 @@ static clixon_handle _err_clixon_h = NULL;
 static clixon_err_cats *_err_cat_list = NULL;
 
 /* See enum clixon_err XXX: hide this and change to err_category */
-static int  _err_category         = 0; 
+static int  _err_category         = 0;
 
 /* Corresponds to errno.h XXX: change to errno */
 static int  _err_subnr      = 0;
@@ -276,7 +276,7 @@ clixon_err_args(clixon_handle h,
     int                     retval = -1;
     struct clixon_err_cats *cec;
     cbuf                   *cb = NULL;
-    
+
     /* Set the global variables */
     strncpy(_err_reason, msg, ERR_STRLEN-1);
     _err_category = category;
@@ -338,13 +338,13 @@ clixon_err_args(clixon_handle h,
     return retval;
 }
 
-/*! Generate netconf error msg to cbuf using callback to use in string printout or logs
+/*! Generate netconf error msg to cbuf to use in string printout or logs
  *
- * If no callback is registered, a default error message is genereated
- * @param[in]     xerr    Netconf error message on the level: <rpc-error>
- * @param[out]    cberr   Translation from netconf err to cbuf.
- * @retval        0       OK, with cberr set
- * @retval       -1       Error
+ * @param[in]  h      Clixon handle
+ * @param[in]  xerr   Netconf error message on the level: <rpc-error>
+ * @param[out] cberr  Translation from netconf err to cbuf.
+ * @retval     0      OK, with cberr set
+ * @retval    -1      Error
  * @code
  *     cbuf *cb = NULL;
  *     if ((cb = cbuf_new()) ==NULL){
@@ -363,6 +363,10 @@ netconf_err2cb(clixon_handle h,
     int    retval = -1;
     cxobj *x;
 
+    if (cberr == NULL){
+        errno = EINVAL;
+        goto done;
+    }
     if ((x = xml_find_type(xerr, NULL, "error-type", CX_ELMNT)) != NULL)
         cprintf(cberr, "%s ", xml_body(x));
     if ((x = xml_find_type(xerr, NULL, "error-tag", CX_ELMNT)) != NULL)

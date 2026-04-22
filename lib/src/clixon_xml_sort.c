@@ -41,14 +41,13 @@
 #endif
 
 #include <stdio.h>
-#define __USE_GNU /* for qsort_r */
+#define __USE_GNU /* for qsort_r or qsort_s */
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
 #include <limits.h>
 #include <stdint.h>
-#include <assert.h>
 #include <syslog.h>
 
 /* cligen */
@@ -97,11 +96,11 @@ xml_cv_cache(cxobj   *x,
     yang_stmt   *y;
     yang_stmt   *yrestype;
     enum cv_type cvtype;
-    int          ret;
     char        *reason=NULL;
     int          options = 0;
     uint8_t      fraction = 0;
     char        *body;
+    int          ret;
 
     if ((body = xml_body(x)) == NULL)
         body="";
@@ -152,8 +151,10 @@ xml_cv_cache_clear(cxobj *xt)
 {
     int    retval = -1;
     cxobj *x = NULL;
+    int    ix;
 
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL)
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL)
         if (xml_cv_set(x, NULL) < 0)
             goto done;
     retval = 0;
@@ -201,11 +202,11 @@ xml_cv_cache_clear(cxobj *xt)
  *     - yang_order() is one
  */
 int
-xml_cmp(cxobj  *x1,
-        cxobj  *x2,
-        int     same,
-        int     skip1,
-        char   *indexvar)
+xml_cmp(cxobj      *x1,
+        cxobj      *x2,
+        int         same,
+        int         skip1,
+        const char *indexvar)
 {
     yang_stmt  *y1;
     yang_stmt  *y2;
@@ -351,7 +352,6 @@ xml_cmp(cxobj  *x1,
                         goto done;
                     if (xml_cv_cache(x2b, &cv2) < 0) /* error case */
                         goto done;
-                    assert(cv1 && cv2);
                     equal = cv_cmp(cv1, cv2);
                 }
             }
@@ -360,52 +360,56 @@ xml_cmp(cxobj  *x1,
 #endif /* XML_EXPLICIT_INDEX */
         }
         else {
-        /* Use Y_LIST cache (see struct yang_stmt) */
-        cvk = yang_cvec_get(y1); /* Use Y_LIST cache, see ys_populate_list() */
-        cvi = NULL;
-        while ((cvi = cvec_each(cvk, cvi)) != NULL) {
-            keyname = cv_string_get(cvi); /* operational data may have NULL keys*/
-            x1b = xml_find(x1, keyname);
-            /* match1: key matching skipped for keys not in x1 (see explanation) */
-            if (skip1 && x1b == NULL)
-                continue;
-            x2b = xml_find(x2, keyname);
-            if (x1b == NULL && x2b == NULL)
-                ;
-            else if (x1b == NULL)
-                equal = -1;
-            else if (x2b == NULL)
-                equal = 1;
-            else{
-                b1 = xml_body(x1b);
-                b2 = xml_body(x2b);
-                if (b1 == NULL && b2 == NULL)
+            /* Use Y_LIST cache (see struct yang_stmt) */
+            cvk = yang_cvec_get(y1); /* Use Y_LIST cache, see ys_populate_list() */
+            cvi = NULL;
+            while ((cvi = cvec_each(cvk, cvi)) != NULL) {
+                keyname = cv_string_get(cvi); /* operational data may have NULL keys*/
+                x1b = xml_find(x1, keyname);
+                /* match1: key matching skipped for keys not in x1 (see explanation) */
+                if (skip1 && x1b == NULL)
+                    continue;
+                x2b = xml_find(x2, keyname);
+                if (x1b == NULL && x2b == NULL)
                     ;
-                else if (b1 == NULL)
+                else if (x1b == NULL)
                     equal = -1;
-                else if (b2 == NULL)
+                else if (x2b == NULL)
                     equal = 1;
                 else{
-                    if (xml_cv_cache(x1b, &cv1) < 0) /* error case */
-                        goto done;
-                    if (xml_cv_cache(x2b, &cv2) < 0) /* error case */
-                        goto done;
-                    assert(cv1 && cv2);
-                    equal = cv_cmp(cv1, cv2);
+                    b1 = xml_body(x1b);
+                    b2 = xml_body(x2b);
+                    // XXX b1 = "" and b2 = NULL is not match
+                    if (b1 == NULL && b2 == NULL)
+                        ;
+                    else if (b1 == NULL && strcmp(b2,"") == 0)
+                        ;
+                    else if (b2 == NULL && strcmp(b1,"") == 0)
+                        ;
+                    else if (b1 == NULL)
+                        equal = -1;
+                    else if (b2 == NULL)
+                        equal = 1;
+                    else{
+                        if (xml_cv_cache(x1b, &cv1) < 0) /* error case */
+                            goto done;
+                        if (xml_cv_cache(x2b, &cv2) < 0) /* error case */
+                            goto done;
+                        equal = cv_cmp(cv1, cv2);
+                    }
                 }
-            }
-            if (equal)
-                break;
-        } /* while cvi */
+                if (equal)
+                    break;
+            } /* while cvi */
         }
         break;
     default:
         /* This is a very special case such as for two choices - which is not validation correct, but we
            should sort them according to nr1, nr2 since their yang is equal order */
-        if (same)
-            equal = nr1-nr2;
         break;
     } /* switch */
+    if (same && equal == 0)
+        equal = nr1-nr2;
  done:
     clixon_debug(CLIXON_DBG_XML | CLIXON_DBG_DETAIL2, "%s %s eq:%d nr: %d %d yi: %d %d", xml_name(x1), xml_name(x2), equal, nr1, nr2, yi1, yi2);
     return equal;
@@ -434,7 +438,11 @@ xml_sort_by(cxobj *x,
             char  *indexvar)
 {
     xml_enumerate_children(x); /* This is to make sorting "stable", ie not change existing order */
+#ifdef HAVE_QSORT_S
+    qsort_s(xml_childvec_get(x), xml_child_nr(x), sizeof(cxobj *), xml_cmp_qsort, indexvar);
+#else
     qsort_r(xml_childvec_get(x), xml_child_nr(x), sizeof(cxobj *), xml_cmp_qsort, indexvar);
+#endif
     return 0;
 }
 
@@ -459,7 +467,11 @@ xml_sort(cxobj *x)
         return 1;
 #endif
     xml_enumerate_children(x); /* This is to make sorting "stable", ie not change existing order */
+#ifdef HAVE_QSORT_S
+    qsort_s(xml_childvec_get(x), xml_child_nr(x), sizeof(cxobj *), xml_cmp_qsort, NULL);
+#else
     qsort_r(xml_childvec_get(x), xml_child_nr(x), sizeof(cxobj *), xml_cmp_qsort, NULL);
+#endif
     return 0;
 }
 
@@ -475,6 +487,7 @@ xml_sort_recurse(cxobj *xn)
 {
     int    retval = -1;
     cxobj *x;
+    int    ix;
     int    ret;
 
     ret = xml_sort_verify(xn, NULL);
@@ -488,8 +501,8 @@ xml_sort_recurse(cxobj *xn)
     }
     if (xml_cv_cache_clear(xn) < 0)
         goto done;
-    x = NULL;
-    while ((x = xml_child_each(xn, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         if (xml_sort_recurse(x) < 0)
             goto done;
     }
@@ -672,7 +685,7 @@ search_multi_equals_xvec(clixon_xvec  *childvec,
  */
 int
 xml_search_indexvar_binary_pos(cxobj       *x1,
-                               char        *indexvar,
+                               const char  *indexvar,
                                clixon_xvec *ivec,
                                int          low,
                                int          upper,
@@ -929,7 +942,7 @@ xml_insert_userorder(cxobj           *xp,
                      yang_stmt       *yn,
                      int              mid,
                      enum insert_type ins,
-                     char            *key_val,
+                     const char      *key_val,
                      cvec            *nsc_key)
 {
     int        retval = -1;
@@ -1021,7 +1034,7 @@ xml_insert2(cxobj           *xp,
             int              yni,
             int              userorder,
             enum insert_type ins,
-            char            *key_val,
+            const char      *key_val,
             cvec            *nsc_key,
             int              low,
             int              upper)
@@ -1104,7 +1117,7 @@ int
 xml_insert(cxobj           *xp,
            cxobj           *xi,
            enum insert_type ins,
-           char            *key_val,
+           const char      *key_val,
            cvec            *nsc_key)
 {
     int        retval = -1;
@@ -1174,6 +1187,7 @@ xml_sort_verify(cxobj *x0,
     int    retval = -1;
     cxobj *x = NULL;
     cxobj *xprev = NULL;
+    int    ix;
 #ifndef STATE_ORDERED_BY_SYSTEM
     yang_stmt *ys;
 
@@ -1185,7 +1199,8 @@ xml_sort_verify(cxobj *x0,
 #endif
     if (xml_type(x0) == CX_ELMNT){
         xml_enumerate_children(x0);
-        while ((x = xml_child_each(x0, x, -1)) != NULL) {
+        ix = 0;
+        while ((x = xml_child_iter(x0, &ix, -1)) != NULL) {
             if (xprev != NULL){ /* Check xprev <= x */
                 if (xml_cmp(xprev, x, 1, 0, NULL) > 0)
                     goto done;
@@ -1210,15 +1225,14 @@ xml_sort_verify(cxobj *x0,
  * @see xml_cmp regarding what "match" means in this context (model-match not value-match)
  */
 int
-match_base_child(cxobj      *x0,
-                 cxobj      *x1c,
-                 yang_stmt  *yc,
-                 cxobj     **x0cp)
+match_base_child(cxobj     *x0,
+                 cxobj     *x1c,
+                 yang_stmt *yc,
+                 cxobj    **x0cp)
 {
     int          retval = -1;
     cvec        *cvk = NULL; /* vector of index keys */
     cg_var      *cvi;
-    cxobj       *xb;
     char        *keyname;
     clixon_xvec *xvec = NULL;
 
@@ -1232,16 +1246,14 @@ match_base_child(cxobj      *x0,
     case Y_CONTAINER:   /* Equal regardless */
     case Y_LEAF:        /* Equal regardless */
         break;
-    case Y_LEAF_LIST: /* Match with name and value */
-        if (xml_body(x1c) == NULL) /* Treat as empty string */
-            goto ok;
+    case Y_LEAF_LIST:
         break;
     case Y_LIST: /* Match with key values */
         cvk = yang_cvec_get(yc); /* Use Y_LIST cache, see ys_populate_list() */
         cvi = NULL;
         while ((cvi = cvec_each(cvk, cvi)) != NULL) {
             keyname = cv_string_get(cvi);
-            if ((xb = xml_find(x1c, keyname)) == NULL)
+            if (xml_find(x1c, keyname) == NULL) /* key absent */
                 goto ok;
         }
     default:
@@ -1265,7 +1277,7 @@ match_base_child(cxobj      *x0,
 /*! API for search in XML child list with non-indexed variables
  */
 static int
-xml_find_noyang_cvk(char        *ns0,
+xml_find_noyang_cvk(const char  *ns0,
                     cxobj       *xc,
                     cvec        *cvk,
                     clixon_xvec *xvec)
@@ -1277,6 +1289,7 @@ xml_find_noyang_cvk(char        *ns0,
     char   *keyname;
     char   *keyval;
     char   *body;
+    int     ix;
 
     cvi = NULL;
     /* Loop through index variables. xc should match all, on exit if cvi=NULL it macthes */
@@ -1293,8 +1306,8 @@ xml_find_noyang_cvk(char        *ns0,
         else{
             /* Index variable on form <id>=<val>
              * Loop through children of the matched x (to match keyname and value) */
-            xcc = NULL;
-            while ((xcc = xml_child_each(xc, xcc, CX_ELMNT)) != NULL) {
+            ix = 0;
+            while ((xcc = xml_child_iter(xc, &ix, CX_ELMNT)) != NULL) {
                 if (xml2ns(xcc, xml_prefix(xcc), &ns) < 0)
                     goto done;
                 if (strcmp(ns0, ns) != 0) /* Namespace does not match, skip */
@@ -1325,8 +1338,8 @@ xml_find_noyang_cvk(char        *ns0,
  */
 static int
 xml_find_noyang_name(cxobj       *xp,
-                     char        *ns0,
-                     char        *name,
+                     const char  *ns0,
+                     const char  *name,
                      cvec        *cvk,
                      clixon_xvec *xvec)
 
@@ -1334,14 +1347,15 @@ xml_find_noyang_name(cxobj       *xp,
     int     retval = -1;
     cxobj  *xc;
     char   *ns;
+    int     ix;
 
     if (name == NULL || ns0 == NULL){
         clixon_err(OE_XML, EINVAL, "name and namespace required");
         goto done;
     }
     /* Go through children linearly */
-    xc = NULL;
-    while ((xc = xml_child_each(xp, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
         ns = NULL;
         if (xml2ns(xc, xml_prefix(xc), &ns) < 0)
             goto done;
@@ -1401,6 +1415,7 @@ xml_find_index_yang(cxobj       *xp,
     char      *encstr;
     int        revert = 0;
     char      *indexvar = NULL;
+    int        ix;
 
     if (xp == NULL){
         clixon_err(OE_XML, EINVAL, "xp is NULL");
@@ -1486,8 +1501,8 @@ xml_find_index_yang(cxobj       *xp,
     /* Populate created XML tree with yang specs */
     if (xml_spec_set(xc, yc) < 0)
         goto done;
-    xk = NULL;
-    while ((xk = xml_child_each(xc, xk, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xk = xml_child_iter(xc, &ix, CX_ELMNT)) != NULL) {
         if ((yk = yang_find(yc, Y_LEAF, xml_name(xk))) == NULL){
             clixon_err(OE_YANG, ENOENT, "yang spec of key %s not found", xml_name(xk));
             goto done;
@@ -1539,7 +1554,7 @@ xml_find_index_yang(cxobj       *xp,
  * @param[in]  name   Name of child 
  * @param[in]  cvk    List of keys and values as CLIgen vector on the form k1=foo, k2=bar
  * @param[out] xvec   Array of result nodes. Must be initialized on entry
- * @retval     0      OK, see xret
+ * @retval     0      OK, see xvec
  * @retval    -1      Error
  * @code
  *    clixon_xvec *xv = NULL;
@@ -1554,7 +1569,7 @@ xml_find_index_yang(cxobj       *xp,
  *       x = clixon_xvec_i(xv, i);
  *       ...
  *    }
- *    clixon_xvec_free(xvec);
+ *    clixon_xvec_free(xv);
  * @endcode
  * Discussion: 
  * (1) Rule 2 on how to get the child name election seems unecessary complex. First, it would be 
@@ -1564,14 +1579,14 @@ xml_find_index_yang(cxobj       *xp,
 int
 clixon_xml_find_index(cxobj        *xp,
                       yang_stmt    *yp,
-                      char         *ns,
-                      char         *name,
+                      const char   *ns,
+                      const char   *name,
                       cvec         *cvk,
                       clixon_xvec  *xvec)
 {
     int        retval = -1;
-    int        ret;
     yang_stmt *yc = NULL;
+    int        ret;
 
     if (xvec == NULL){
         clixon_err(OE_YANG, EINVAL, "xvec");
@@ -1627,6 +1642,7 @@ clixon_xml_find_pos(cxobj        *xp,
     cxobj     *xc = NULL;
     char      *name;
     uint32_t   u;
+    int        ix;
 
     if (yc == NULL){
         clixon_err(OE_YANG, ENOENT, "yang spec not found");
@@ -1634,8 +1650,8 @@ clixon_xml_find_pos(cxobj        *xp,
     }
     name = yang_argument_get(yc);
     u = 0;
-    xc = NULL;
-    while ((xc = xml_child_each(xp, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(name, xml_name(xc)))
             continue;
         if (pos == u++){ /* Found */

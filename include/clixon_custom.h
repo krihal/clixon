@@ -1,6 +1,6 @@
 /*
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -24,14 +24,14 @@
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
   use your version of this file under the terms of Apache License version 2, indicate
-  your decision by deleting the provisions above and replace them with the 
+  your decision by deleting the provisions above and replace them with the
   notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
   the terms of any one of the Apache License version 2 or the GPL.
 
   ***** END LICENSE BLOCK *****
 
-  Custom file as boilerplate appended by clixon_config.h 
+  Custom file as boilerplate appended by clixon_config.h
   These are compile-time options. Runtime options are in clixon-config.yang.
   In general they are kludges and "should be removed" when code is improved
   and not proper system config options.
@@ -43,10 +43,6 @@
 #define strndup(s, n) clicon_strndup(s, n)
 #endif
 
-/* Set if you want to assert that all rpc messages have set username
- */
-#undef RPC_USERNAME_ASSERT
-
 /*! Optimize special list key searches in XPath finds
  *
  * Identify xpaths that search for exactly a list key, eg: "y[k='3']" and then call
@@ -57,10 +53,11 @@
 
 /*! Add explicit search indexes, so that binary search can be made for non-key list indexes
  *
- * This also applies if there are multiple keys and you want to search on only the second for 
+ * This also applies if there are multiple keys and you want to search on only the second for
  * example.
- * There may be some cases where the index vector is not updated, need to verify before 
+ * There may be some cases where the index vector is not updated, need to verify before
  * enabling this completely.
+ * Used in sort-by
  */
 #define XML_EXPLICIT_INDEX
 
@@ -80,32 +77,16 @@
  *
  * This is traditionally same as NETCONF_INPUT_CONFIG ("config") but can be different
  * If you change this, you need to change test shell variable in lib.sh: DATASTORE_TOP
- * Consider making this an option (but this has bootstrap problems) or configure option 
+ * Consider making this an option (but this has bootstrap problems) or configure option
  */
 #define DATASTORE_TOP_SYMBOL "config"
 
 /*! If set make an internal redirect if URI path indetifies a directory
  *
- * For example, path is /local, and redirect is 'index.html, the request 
+ * For example, path is /local, and redirect is 'index.html, the request
  * will be redirected to /local/index.html
  */
 #define HTTP_DATA_INTERNAL_REDIRECT "index.html"
-
-/*! Set a temporary parent for use in special case "when" xpath calls
- *
- * Problem is when changing an existing (candidate) in-memory datastore that yang "when" conditionals
- * should be changed in clixon_datastore_write.c:text_modify().
- * Problem is that the tree is in an intermediate state so that a when condition may not see the
- * full context.
- * More specifically, new nodes (x0) are created without hooking them into the existing parent (x0p)
- * and thus an xpath on the form "../PARENT" may not be evaluated as they should. x0 is eventually 
- * added to its parent but then it is more difficult to check the when condition.
- * This fix add the parent x0p as a "candidate" so that the xpath-eval function can use it as
- * an alternative if it exists.
- * Note although this solves many usecases involving parents and absolute paths, it still does not
- * solve all usecases, such as absolute usecases where the added node is looked for
- */
-#define XML_PARENT_CANDIDATE
 
 /*! Enable "remaining" attribute (sub-feature of list pagination)
  *
@@ -113,10 +94,13 @@
  */
 #undef LIST_PAGINATION_REMAINING
 
-/*! If backend is restarted, cli and netconf client will retry (once) and reconnect
+/*! If backend is restarted, clients will retry (once) and reconnect
  *
+ * But only if the socket is cached, ie was created in the prior message,
+ * (which also includes notification subscriptions)
+ * This applies to all clients: cli, netconf, restconf, snmp
  * Note, if client has locked or had edits in progress, these will be lost
- * A warning will be printed
+ * A warning will be logged
  * If not set, client will exit
  */
 #define PROTO_RESTART_RECONNECT
@@ -165,24 +149,14 @@
  *     uses y;
  *     <nodes>
  * }
- * If enabled, do not include "uses y" in the augmentation at "x" AND mark all nodes with 
+ * If enabled, do not include "uses y" in the augmentation at "x" AND mark all nodes with
  * YANG_FLAG_GROUPING
- * If disabled, include "uses y" in the augmentation AND do NOT mark expaneded nodes with 
+ * If disabled, include "uses y" in the augmentation AND do NOT mark expaneded nodes with
  * YANG_FLAG_GROUPING.
  * This affects the AUTOCLI expand-grouping=true behavior.
  * Disabled does not work
  */
 #define YANG_GROUPING_AUGMENT_SKIP
-
-/*! Start of restconf from backend (when CLICON_BACKEND_RESTCONF_PROCESS=true) using -R <inline>
- *
- * If set, send initial restconf config via -R <config> parameter at fork/exec.
- * Seems to be only an optimization since the config is queried from the backend anyway
- * The reason this probably should be undef:ed is that the restconf config appears in ps and other in 
- * cleartext
- * Plan is to remove this (undef:d) in next release
- */
-#undef RESTCONF_INLINE
 
 /*! Use SHA256 (32 bytes) instead of SHA1 (20 bytes)
  *
@@ -204,3 +178,145 @@
  * If not set, reduces memory with 8 bytes per yang-stmt.
  */
 #undef YANG_SPEC_LINENR
+
+/*! Effort to clear system-only config data from candidate cache after commit
+ *
+ * The idea was that the candidate would be re-loaded from file and populated (as running)
+ * However, there may be instances where the candidate cache is loaded without YANG binding,
+ * such as in xmldb_get0(h, "candidate", YB_NONE,...), whereas running cache is loaded with YANG.
+ * This causes xml_cmp to show that the datastores are unequal and may cause a wrong diff, or
+ * worse case an overwrite.
+ */
+#undef SYSTEM_ONLY_CONFIG_CANDIDATE_CLEAR
+
+/*! In full XPath namespace resolve, match even if namespace not resolved
+ *
+ * In the case of xpath lookup functions (eg xpath_vec_ctx) where nsc is defined, then
+ * matching with XML requires equal namespaces.
+ * However, some code is OK with the XPATH NSC being unresolved to NULL, even if the XML
+ * namespace is defined.
+ * This seems wrong and should be changed, but need further investigation
+ * @see https://github.com/clicon/clixon/issues/588
+ */
+#define XPATH_NS_ACCEPT_UNRESOLVED
+
+/*! Default algorithm needs two passes to resolve "when"-protected non-presence containers
+ *
+ * A non-presence container may be protected by a YANG "when" statement which relies on
+ * default values that have not yet been resolved.
+ * A more intelligent algorithm is needed
+ */
+#define XML_DEFAULT_WHEN_TWICE
+
+/*! If set, make optimized lookup of yspec + namespace -> module
+ *
+ * see yang_find_module_by_namespace
+ */
+#undef OPTIMIZE_YSPEC_NAMESPACE
+
+/*! If set, make optimization of non-presence default container
+ *
+ * Save the default XML in YANG and reuse next time
+ * see xml_default
+ */
+#define OPTIMIZE_NO_PRESENCE_CONTAINER
+
+/*! Fix startup mem issue of end callback: copy target db before writing to running
+ *
+ * diff may include default values, but these are removed before put.
+ * If diff is read by end callback, they may reference freed nodes.
+ * If no problem with patch, remove at next release
+ */
+#define STARTUP_COMMIT_REORDER
+
+/*! Optimize validation of leafrefs by doing an XPath cache and binary search
+ *
+ * 1) First a cache is used for XPath lookup
+ * If a path is ../, ../../ etc, keep a cache of previous results
+ * If the same, yang/xpath is used, see if the xml object have a common parent,
+ * for ../ one level up, for ../../ two levels up, etc
+ * If they match, re-use the result of the previous call.
+ * This avoids costly XPath lookups if the number of results is large
+ * Caveats:
+ * 1.1) There is only one cache.
+ *      Two leafref placed after each other invalidates the cache
+ * 1.2) This assumes that an XPath beginning ../ does not change result
+ * if ../ is removed. One could probably construct an XPath that does not
+ * behave like this.
+ * This is in validation code only, not generic XPath
+ *
+ * 2) Second, binary instead of linear search is done for results
+ * If a result of an XPath lookup contain elements that are part of the same
+ * LEAFLIST or LIST AND that list is ordered-by-system, then one can
+ * use binary search on that list instead of linear.
+ * LEAFREF_OPT_CACHE must be enabled
+ * Caveat: to find out whether all elements are one list a relatively costly
+ * loop is made once per yang, this could possibly change and the loop could
+ * be improved.
+
+ */
+#define LEAFREF_OPTIMIZE
+
+/*! Enable anydata as child in augments
+ *
+ * RFC 7950 Sec 7.17 does not include anydata in nodes that can be used within
+ * an augment statement. But eg RFC9144 yang-patch/edit augment relies on that.
+ * Enable to allow anydata in augments
+ */
+#define AUGMENT_ALLOW_ANYDATA
+
+/*! Ignore unimplemented XPath functions byreplacing them with true()
+ *
+ * Some XPath functions are not yet implemented. If set, occurences of those functions
+ * are replaced with the "true" function.
+ * Otherwise they result in YANG parse error.
+ */
+#undef XPATH_FUNCTION_NYI_IGNORE
+
+/*! Do not cause error if YANG unique with multiple descendendant nodes.
+ *
+ * Example from openconfig-network-instance.yang:
+ *    list interface {
+ *       key "id";
+ *       unique "config/interface config/subinterface";
+ */
+#define YANG_UNIQUE_MULTI_IGNORE
+
+/*! Keep candidate datastores in memory, do not sync to file.
+ *
+ * In-mem is good for performance, but difficult to debug
+ * Also may be unnecesary due to other optimizations
+ */
+#undef XMLDB_CANDIDATE_INMEM
+
+/*! Relax YANG validation for debugging
+ *
+ * Mainly for debugging but can be useful when bringing up new YANGs, use with care
+ * This includes:
+ * 1) Accepting mismatching revisions between filename and inside file
+ * 2) Implicitly set all YANG "require-instance" as false on all leafrefs
+ * 3) Implicitly set all YANG "when" as true everywhere
+ * 4) Ignore all missing mandatory elements in XML
+ * Note that disabling these validation may make you accept invalid YANGs that may fail with other tools later.
+ */
+#undef CLIXON_RELAX_VALIDATE
+
+/*! Force RFC 8525 module-set name to "default"
+ *
+ * This is a backward-compatible mechanism that hardcodes the RFC 8525 yang library module-set name to "default".
+ * The RFC does not mandate anything wrt this name.
+ * Clixon mounting code uses the name field to distinguish YANG domains, ie the name is a yang domain.
+ * In particular, in clixon the YANG domain for the top-level config and data YANG modules should be "top".
+ * Default YANG domain for mounted YANGs is "default"
+ * But in <7.7 the name of the module-state is hard-coded to "default" which confuses some code, the autocli
+ * generation code in particular.
+ * By defining this constant, the module-set name is always "default" which keeps backward compatibility
+ * Some systems may want to keep this backward-compatible since it changes the yang-lib XML and shuld therefore
+ * define this constant.
+ */
+#undef YANGLIB_MODSET_NAME_DEFAULT
+
+/*! Use iterators for xml_child_each and xml_child_iter, remaining code that doe not work properly
+ *
+ */
+#define XML_CHILD_USE_ITER

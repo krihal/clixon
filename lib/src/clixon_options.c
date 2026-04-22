@@ -131,12 +131,13 @@ static const map_str2int yang_regexp_map[] = {
  * @see enum format_enum
  */
 static const map_str2int _FORMATS[] = {
-    {"xml",     FORMAT_XML},
-    {"text",    FORMAT_TEXT},
-    {"json",    FORMAT_JSON},
-    {"cli",     FORMAT_CLI},
-    {"netconf", FORMAT_NETCONF},
-    {"default", FORMAT_DEFAULT},
+    {"xml",              FORMAT_XML},
+    {"text",             FORMAT_TEXT},
+    {"json",             FORMAT_JSON},
+    {"cli",              FORMAT_CLI},
+    {"netconf",          FORMAT_NETCONF},
+    {"default",          FORMAT_DEFAULT},
+    {"pipe-xml-default", FORMAT_PIPE_XML_DEFAULT},
     {NULL,      -1}
 };
 
@@ -145,10 +146,10 @@ static const map_str2int _FORMATS[] = {
  * @param[in]  showas   Format value (see enum format_enum)
  * @retval     str      String value
  */
-char *
+const char *
 format_int2str(enum format_enum showas)
 {
-    return (char*)clicon_int2str(_FORMATS, showas);
+    return clicon_int2str(_FORMATS, showas);
 }
 
 /*! Translate from string to numeric format representation
@@ -156,10 +157,17 @@ format_int2str(enum format_enum showas)
  * @param[in]  str       String value
  * @retval     enum      Format value (see enum format_enum)
  */
-enum format_enum
-format_str2int(char *str)
+int
+format_str2int(const char *str)
 {
     return clicon_str2int(_FORMATS, str);
+}
+
+static int
+cmpstringp(const void *p1,
+           const void *p2)
+{
+    return strcmp(*(const char **) p1, *(const char **) p2);
 }
 
 /*! Debug dump config options
@@ -168,7 +176,7 @@ format_str2int(char *str)
  * @param[in] dbglevel Debug level
  * @retval    0        OK
  * @retval   -1        Error
- * @note CLICON_FEATURE, CLICON_YANG_DIR and CLICON_SNMP_MIB are treated specially since they are lists
+ * @note CLICON_FEATURE, CLICON_YANG_DIR, CLICON_XMLDB_CACHE_STATUS and CLICON_SNMP_MIB are treated specially since they are lists
  * @note sub-config structs not shown: eg autocli/restconf
  * @see clicon_option_dump1  different formats
  * @see cli_show_options
@@ -185,9 +193,13 @@ clicon_option_dump(clixon_handle h,
     size_t         klen;
     size_t         vlen;
     cxobj         *x = NULL;
+    cxobj         *xconf;
+    int            ix;
 
     if (clicon_hash_keys(hash, &keys, &klen) < 0)
         goto done;
+    /* sort keys */
+    qsort(keys, klen, sizeof(char*), cmpstringp);
     for(i = 0; i < klen; i++) {
         val = clicon_hash_value(hash, keys[i], &vlen);
         if (vlen){
@@ -199,23 +211,30 @@ clicon_option_dump(clixon_handle h,
         else
             clixon_debug(dbglevel, "%s = NULL", keys[i]);
     }
-    /* Next print CLICON_FEATURE, CLICON_YANG_DIR and CLICON_SNMP_DIR from config tree
+    /* Next print CLICON_FEATURE, CLICON_YANG_DIR, CLICON_XMLDB_CACHE_STATUS, and CLICON_SNMP_DIR from config tree
      * Since they are lists they are placed in the config tree.
      */
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
+    xconf = clicon_conf_xml(h);
+    ix = 0;
+    while ((x = xml_child_iter(xconf, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(x), "CLICON_YANG_DIR") != 0)
             continue;
         clixon_debug(dbglevel, "%s =\t \"%s\"", xml_name(x), xml_body(x));
     }
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xconf, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(x), "CLICON_FEATURE") != 0)
             continue;
         clixon_debug(dbglevel, "%s =\t \"%s\"", xml_name(x), xml_body(x));
     }
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xconf, &ix, CX_ELMNT)) != NULL) {
+        if (strcmp(xml_name(x), "CLICON_XMLDB_CACHE_STATUS") != 0)
+            continue;
+        clixon_debug(dbglevel, "%s =\t \"%s\" \"%s\"", xml_name(x), xml_find_body(x, "name"), xml_find_body(x, "status"));
+    }
+    ix = 0;
+    while ((x = xml_child_iter(xconf, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(x), "CLICON_SNMP_MIB") != 0)
             continue;
         clixon_debug(dbglevel, "%s =\t \"%s\"", xml_name(x), xml_body(x));
@@ -253,7 +272,7 @@ clicon_option_dump1(clixon_handle h,
             goto done;
         break;
     case FORMAT_JSON:
-        if (clixon_json2file(f, xc, pretty, cligen_output, 0, 0) < 0)
+        if (clixon_json2file(f, xc, pretty, cligen_output, 0, 0, 0) < 0)
             goto done;
         break;
     case FORMAT_TEXT:
@@ -338,6 +357,7 @@ parse_configfile_one(clixon_handle h,
  * @param[in]  xe  Source XML (merge this to xt)
  * @retval     0   OK
  * @retval    -1   Error
+ * One could have used xml_merge, but there are several special conditions
  */
 static int
 merge_control_xml(clixon_handle h,
@@ -350,22 +370,49 @@ merge_control_xml(clixon_handle h,
     cxobj *xec;
     cxobj *xtc;
     cxobj *x;
-    //    int    ret;
+    int    ix;
+    char *key1;
+    char *key2;
 
-    /* One could have used xml_merge, but there are several special conditions */
-    xec = NULL;
-    while ((xec = xml_child_each(xe, xec, CX_ELMNT)) != NULL){
+
+    ix = 0;
+    while ((xec = xml_child_iter(xe, &ix, CX_ELMNT)) != NULL) {
         if ((name = xml_name(xec)) == NULL)
             continue;
+
         if ((body = xml_body(xec)) == NULL){
+            /* Special case for cache-status which is a list, merge may replace existing */
+            if (strcmp(name, "CLICON_XMLDB_CACHE_STATUS") == 0){
+                if ((key1 = xml_find_body(xec, "name")) != NULL){
+                    int ix2 = 0;
+                    while ((xtc = xml_child_iter(xt, &ix2, CX_ELMNT)) != NULL) {
+                        if (strcmp(xml_name(xtc), name) == 0 &&
+                            (key2 = xml_find_body(xtc, "name")) != NULL &&
+                            strcmp(key1, key2) == 0){
+                            if (xml_rm_children(xtc, -1) < 0)
+                                goto done;
+                            if (xml_copy(xec, xtc) < 0)
+                                goto done;
+                            break;
+                        }
+                    }
+                    if (xtc == NULL){ /* Copy and add to master */
+                        if ((x = xml_dup(xec)) == NULL)
+                            goto done;
+                        if (xml_addsub(xt, x) < 0)
+                            goto done;
+                    }
+                }
+                continue;
+            }
+            /* This is for containers such as autocli/restconf that are completely replaced */
             if ((xtc = xml_find_type(xt, NULL, name, CX_ELMNT)) != NULL){
                 if (xml_rm_children(xtc, -1) < 0)
                     goto done;
                 if (xml_copy(xec, xtc) < 0)
                     goto done;
             }
-            else{
-                /* Copy and add to master */
+            else{ /* Copy and add to master */
                 if ((x = xml_dup(xec)) == NULL)
                     goto done;
                 if (xml_addsub(xt, x) < 0)
@@ -433,18 +480,19 @@ parse_configfile(clixon_handle  h,
     yang_stmt     *y;
     char          *name;
     char          *body;
+    int            ix;
     clicon_hash_t *copt = clicon_options(h);
     cbuf          *cbret = NULL;
     cxobj         *xerr = NULL;
-    int            ret;
     cvec          *nsc = NULL;
     int            i;
-    int            ndp;
+    int            ndp = 0;
     struct dirent *dp = NULL;
     char           filename1[MAXPATHLEN];
     char          *extraconfdir = NULL;
     cxobj         *xe = NULL;
     DIR           *dirp;
+    int            ret;
 
     if (filename == NULL || !strlen(filename)){
         clixon_err(OE_UNIX, 0, "Not specified");
@@ -469,14 +517,22 @@ parse_configfile(clixon_handle  h,
         if ((xc = xpath_first(xt, 0, "CLICON_CONFIGDIR")) != NULL)
             extraconfdir = xml_body(xc);
     if (extraconfdir){ /* If extra dir, parse extra config files */
-        /* A check it exists (also done in clicon_file_dirent) */
+        /* A check it exists (also done in clicon_file_dirent)
+         */
         if ((dirp = opendir(extraconfdir)) == NULL) {
-            clixon_err(OE_UNIX, errno, "CLICON_CONFIGDIR: %s opendir", extraconfdir);
-            goto done;
+            if (errno == ENOENT){ /* See https://github.com/clicon/clixon/issues/653 */
+                clixon_log(h, LOG_WARNING, "Warning: CLICON_CONFIGDIR:%s: No such directory", extraconfdir);
+            }
+            else {
+                clixon_err(OE_UNIX, errno, "CLICON_CONFIGDIR: %s opendir", extraconfdir);
+                goto done;
+            }
         }
-        closedir(dirp);
-        if((ndp = clicon_file_dirent(extraconfdir, &dp, "\\.xml$", S_IFREG)) < 0)  /* Read dir */
-            goto done;
+        else {
+            closedir(dirp);
+            if((ndp = clicon_file_dirent(extraconfdir, &dp, "\\.xml$", S_IFREG)) < 0)  /* Read dir */
+                goto done;
+        }
         /* Loop through files */
         for (i = 0; i < ndp; i++){
             snprintf(filename1, sizeof(filename1), "%s/%s", extraconfdir, dp[i].d_name);
@@ -491,8 +547,8 @@ parse_configfile(clixon_handle  h,
         }
     }
     /* Check obsolete options before default expansion */
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((y = xml_spec(x)) != NULL){
             if ((yang_find(y, Y_STATUS, "obsolete")) != NULL){
                 clixon_err(OE_CFG, 0, "Clixon option %s is obsolete but given in the config file which is considered an error",
@@ -516,8 +572,8 @@ parse_configfile(clixon_handle  h,
     /* Add top-level hash options.
      * Hashed options are historical and could be replaced with xml, see eg clicon_option_str
      */
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         name = xml_name(x);
         body = xml_body(x);
         /* Ignore non-leafs */
@@ -532,6 +588,8 @@ parse_configfile(clixon_handle  h,
         if (strcmp(name,"CLICON_FEATURE")==0)
             continue;
         if (strcmp(name,"CLICON_YANG_DIR")==0)
+            continue;
+        if (strcmp(name,"CLICON_XMLDB_CACHE_STATUS") == 0)
             continue;
         if (strcmp(name,"CLICON_SNMP_MIB")==0)
             continue;
@@ -574,15 +632,21 @@ parse_configfile(clixon_handle  h,
 int
 clicon_option_add(clixon_handle h,
                   const char   *name,
-                  char         *value)
+                  const char   *value)
 {
     int            retval = -1;
     clicon_hash_t *copt = clicon_options(h);
     cxobj         *xconfig;
     cxobj         *xopt;
+    cxobj         *xsub;
+    const char    *subname;
 
     if ((xconfig = clicon_conf_xml(h)) == NULL){
         clixon_err(OE_UNIX, ENOENT, "option %s not found (clicon_conf_xml_set has not been called?)", name);
+        goto done;
+    }
+    if (strcmp(name, "CLICON_XMLDB_CACHE_STATUS")==0){
+        clixon_err(OE_UNIX, 0, "option %s cannot be set since it is a list with key/value", name);
         goto done;
     }
     if (strcmp(name, "CLICON_FEATURE")==0 ||
@@ -592,7 +656,27 @@ clicon_option_add(clixon_handle h,
                                 name, value, name) < 0)
             goto done;
     }
-    else{
+    else if (strncmp(name, "autocli/", strlen("autocli/")) == 0){
+        subname = name + strlen("autocli/");
+        if ((xsub = xml_find_type(xconfig, NULL, "autocli", CX_ELMNT)) != NULL){
+            if ((xopt = xpath_first(xconfig, 0, "%s", name)) != NULL)
+                xml_purge(xopt);
+            if (clixon_xml_parse_va(YB_NONE, NULL, &xsub, NULL, "<%s>%s</%s>",
+                                    subname, value, subname) < 0)
+                goto done;
+        }
+    }
+    else if (strncmp(name,"restconf/",(int)strlen("restconf/")) == 0){
+        subname = name + strlen("restconf/");
+        if ((xsub = xml_find_type(xconfig, NULL, "restconf", CX_ELMNT)) != NULL){
+            if ((xopt = xpath_first(xconfig, 0, "%s", name)) != NULL)
+                xml_purge(xopt);
+            if (clixon_xml_parse_va(YB_NONE, NULL, &xsub, NULL, "<%s>%s</%s>",
+                                    subname, value, subname) < 0)
+                goto done;
+        }
+    }
+    else {
         /* Add/change hash */
         if (clicon_hash_add(copt,
                             name,
@@ -694,8 +778,11 @@ clicon_options_main(clixon_handle h)
     /* Parse clixon yang spec */
     if (clicon_option_str(h, "CLICON_CONFIG_EXTEND") != NULL)
         yangspec = clicon_option_str(h, "CLICON_CONFIG_EXTEND");
+    clixon_debug(CLIXON_DBG_YANG, "Loading top/config YANGs");
     if (yang_spec_parse_module(h, yangspec, NULL, yspec) < 0)
         goto done;
+    /* Also called in main */
+    yang_start(h);
     clicon_conf_xml_set(h, NULL);
     if (xconfig){
         xml_free(xconfig);
@@ -736,30 +823,56 @@ int
 clixon_options_main_helper(clixon_handle h,
                            uint32_t      dbg,
                            uint32_t      logdst,
-                           char         *ident)
+                           const char   *ident)
 {
-    int   retval = -1;
-    int   relog = 0;
-    char *dstr;
+    int        retval = -1;
+    int        relog = 0;
+    yang_stmt *yspec;
+    char      *dstr;
+    char      *reason = NULL;
+    int        ret;
 
     relog = 0;
+    yspec = clicon_config_yang(h);
     dstr = clicon_option_str(h, "CLICON_DEBUG");
     if (dbg == 0 && dstr && strlen(dstr)){
-        if (yang_bits_map(clicon_config_yang(h),
-                          dstr,
-                          "/cc:clixon-config/cc:CLICON_DEBUG",
-                          &dbg) < 0)
+        yang_stmt *ymod;
+        yang_stmt *ytype;
+        yang_stmt *ybits;
+
+        /* Direct access of clixon_debug_t type */
+        if ((ymod = yang_find(yspec, Y_MODULE, "clixon-lib")) == NULL ||
+            (ytype = yang_find(ymod, Y_TYPEDEF, "clixon_debug_t")) == NULL ||
+            (ybits = yang_find(ytype, Y_TYPE, "bits")) == NULL){
+            clixon_err(OE_YANG, 0, "clixon_debug_t not found in clixon-lib.yang");
             goto done;
+        }
+        if ((ret = yang_bitsstr2flags(ybits, dstr, &dbg)) < 0)
+            goto done;
+        if (ret == 0){
+            if ((ret = parse_uint32(dstr, &dbg, &reason)) < 0){
+                clixon_err(OE_UNIX, errno, "error parsing dbg string:%s", dstr);
+                goto done;
+            }
+            if (ret == 0){
+                clixon_err(OE_YANG, EINVAL, "Bit string invalid: %s, no bit match or %s", dstr, reason);
+                goto done;
+            }
+        }
         relog++;
     }
     dstr = clicon_option_str(h, "CLICON_LOG_DESTINATION");
     if (logdst == 0 && dstr && strlen(dstr)){
         logdst = 0;
-        if (yang_bits_map(clicon_config_yang(h),
-                          dstr,
-                          "/cc:clixon-config/cc:CLICON_LOG_DESTINATION",
-                          &logdst) < 0)
+        if ((ret = yang_bits_map(yspec,
+                                 dstr,
+                                 "/cc:clixon-config/cc:CLICON_LOG_DESTINATION",
+                                 &logdst)) < 0)
             goto done;
+        if (ret == 0){
+            clixon_err(OE_YANG, EINVAL, "No match of log destination string %s", dstr);
+            goto done;
+        }
         relog++;
     }
     if (relog){
@@ -770,6 +883,8 @@ clixon_options_main_helper(clixon_handle h,
         clixon_log_file(dstr);
     retval = 0;
  done:
+    if (reason)
+        free(reason);
     return retval;
 }
 
@@ -786,7 +901,7 @@ clicon_option_exists(clixon_handle h,
 {
     clicon_hash_t *copt = clicon_options(h);
 
-    return (clicon_hash_lookup(copt, (char*)name) != NULL);
+    return (clicon_hash_lookup(copt, name) != NULL);
 }
 
 /*! Get a single string option string via handle
@@ -805,9 +920,9 @@ clicon_option_str(clixon_handle h,
 {
     clicon_hash_t *copt = clicon_options(h);
 
-    if (clicon_hash_lookup(copt, (char*)name) == NULL)
+    if (clicon_hash_lookup(copt, name) == NULL)
         return NULL;
-    return clicon_hash_value(copt, (char*)name, NULL);
+    return clicon_hash_value(copt, name, NULL);
 }
 
 /*! Set a single string option via handle 
@@ -821,11 +936,11 @@ clicon_option_str(clixon_handle h,
 int
 clicon_option_str_set(clixon_handle h,
                       const char   *name,
-                      char         *val)
+                      const char   *val)
 {
     clicon_hash_t *copt = clicon_options(h);
 
-    return clicon_hash_add(copt, (char*)name, val, strlen(val)+1)==NULL?-1:0;
+    return clicon_hash_add(copt, name, val, strlen(val)+1)==NULL?-1:0;
 }
 
 /*! Get options as integer but stored as string
@@ -940,7 +1055,7 @@ clicon_option_del(clixon_handle h,
 {
     clicon_hash_t *copt = clicon_options(h);
 
-    return clicon_hash_del(copt, (char*)name);
+    return clicon_hash_del(copt, name);
 }
 
 /*-----------------------------------------------------------------

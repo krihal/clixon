@@ -32,6 +32,7 @@ cat <<EOF > $cfg
   <CLICON_BACKEND_DIR>/usr/local/lib/$APPNAME/backend</CLICON_BACKEND_DIR>
   <CLICON_CLI_MODE>$APPNAME</CLICON_CLI_MODE>
   <CLICON_CLI_DIR>/usr/local/lib/$APPNAME/cli</CLICON_CLI_DIR>
+  <CLICON_CLI_VARONLY>1</CLICON_CLI_VARONLY>
   <CLICON_CLISPEC_DIR>$clidir</CLICON_CLISPEC_DIR>
   <CLICON_SOCK>/usr/local/var/run/$APPNAME.sock</CLICON_SOCK>
   <CLICON_BACKEND_PIDFILE>/usr/local/var/run/$APPNAME.pidfile</CLICON_BACKEND_PIDFILE>
@@ -44,7 +45,7 @@ module clixon-example {
     yang-version 1.1;
     namespace "urn:example:clixon";
     prefix ex;
-    import ietf-interfaces { 
+    import ietf-interfaces {
         prefix if;
     }
     import ietf-ip {
@@ -111,7 +112,7 @@ CLICON_PLUGIN="example_cli";
 
 set @datamodel, cli_auto_set();
 delete("Delete a configuration item") {
-      @datamodel, cli_auto_del(); 
+      @datamodel, @add:leafref-no-refer, cli_auto_del();
       all("Delete whole candidate configuration"), delete_all("candidate");
 }
 validate("Validate changes"), cli_validate();
@@ -175,7 +176,7 @@ fi
 
 new "wait backend"
 wait_backend
-    
+
 new "cli version"
 expectpart "$($clixon_cli -1 -f $cfg -V)" 0 "Clixon version: $CLIXON_VERSION" "Clixon main example version"
 
@@ -205,7 +206,7 @@ new "cli configure using encoded chars name <&"
 expectpart "$($clixon_cli -1 -f $cfg set interfaces interface "fddi&<" type ianaift:ethernetCsmacd)" 0 ""
 
 new "cli failed validate"
-expectpart "$($clixon_cli -1 -f $cfg -l o validate)" 255 "Validate failed. Edit and try again or discard changes: application missing-element Mandatory variable of interface in module ietf-interfaces <bad-element>type</bad-element>"
+expectpart "$($clixon_cli -1 -f $cfg -l o validate)" 255 "Validate failed. Edit and try again or discard changes: application missing-element Missing mandatory XML type node"
 
 new "cli configure ip addr"
 expectpart "$($clixon_cli -1 -f $cfg set interfaces interface eth/0/0 ipv4 address 1.2.3.4 prefix-length 24)" 0 "^$"
@@ -235,7 +236,7 @@ new "cli compare diff"
 expectpart "$($clixon_cli -1 -f $cfg -l o show compare text)" 0 "+\ *address 1.2.3.4"
 
 new "cli start shell"
-expectpart "$($clixon_cli -1 -f $cfg -l o shell echo foo)" 0 "foo" 
+expectpart "$($clixon_cli -1 -f $cfg -l o shell echo foo)" 0 "foo"
 
 new "cli save"
 expectpart "$($clixon_cli -1 -f $cfg -l o save $dir/foo cli)" 0 "^$"

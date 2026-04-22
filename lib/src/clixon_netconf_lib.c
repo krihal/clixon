@@ -69,7 +69,7 @@
 #include "clixon_options.h"
 #include "clixon_data.h"
 #include "clixon_xml_bind.h"
-#include "clixon_xml_map.h"
+#include "clixon_xml_diff.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_xml_io.h"
 #include "clixon_xpath_ctx.h"
@@ -93,10 +93,10 @@ static const map_str2int wdmap[] = {
  * @param[in] int  Integer representation of withdefaults values
  * @retval    str  String representation of withdefaults values
  */
-char *
+const char *
 withdefaults_int2str(int keyword)
 {
-    return (char*)clicon_int2str(wdmap, keyword);
+    return clicon_int2str(wdmap, keyword);
 }
 
 /*! Map from with-defaults strings to ints
@@ -105,9 +105,29 @@ withdefaults_int2str(int keyword)
  * @retval    int  Integer representation of withdefaults values
  */
 int
-withdefaults_str2int(char *str)
+withdefaults_str2int(const char *str)
 {
     return clicon_str2int(wdmap, str);
+}
+
+/*! Mapping between privcand resolution string <--> constants
+ */
+static const map_str2int prmap[] = {
+    {"revert-on-conflict", PR_REVERT},
+    {"prefer-candidate",   PR_PREFCAND},
+    {"prefer-running",     PR_PREFRUN},
+    {NULL,                -1}
+};
+
+/*! Map from private-candidate update resolution mode strings to ints
+ *
+ * @param[in] int  Integer representation of privcand resolution
+ * @retval    str  String representation of privcand resolution
+ */
+int
+privcand_res_str2key(const char *str)
+{
+    return clicon_str2int(prmap, str);
 }
 
 /*! Create Netconf in-use error XML tree according to RFC 6241 Appendix A
@@ -120,13 +140,13 @@ withdefaults_str2int(char *str)
  * @retval    -1        Error
  */
 int
-netconf_in_use(cbuf *cb,
-               char *type,
-               char *message)
+netconf_in_use(cbuf       *cb,
+               const char *type,
+               const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
-    
+
     if (cprintf(cb, "<rpc-reply xmlns=\"%s\"><rpc-error>"
                 "<error-type>%s</error-type>"
                 "<error-tag>in-use</error-tag>"
@@ -162,17 +182,17 @@ netconf_in_use(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_invalid_value_xml(cxobj **xret,
-                          char   *type,
-                          char   *message)
+netconf_invalid_value_xml(cxobj     **xret,
+                          const char *type,
+                          const char *message)
 {
     int    retval =-1;
     cxobj *xerr = NULL;
     char  *encstr = NULL;
-    
+
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -213,9 +233,9 @@ netconf_invalid_value_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_invalid_value(cbuf *cb,
-                      char *type,
-                      char *message)
+netconf_invalid_value(cbuf       *cb,
+                      const char *type,
+                      const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
@@ -242,9 +262,9 @@ netconf_invalid_value(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_too_big(cbuf *cb,
-                char *type,
-                char *message)
+netconf_too_big(cbuf       *cb,
+                const char *type,
+                const char *message)
 {
     int     retval = -1;
     char *encstr = NULL;
@@ -285,10 +305,10 @@ netconf_too_big(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_missing_attribute_xml(cxobj **xret,
-                              char   *type,
-                              char   *attr,
-                              char   *message)
+netconf_missing_attribute_xml(cxobj     **xret,
+                              const char *type,
+                              const char *attr,
+                              const char *message)
 {
     int    retval = -1;
     cxobj *xerr = NULL;
@@ -296,7 +316,7 @@ netconf_missing_attribute_xml(cxobj **xret,
 
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -338,10 +358,10 @@ netconf_missing_attribute_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_missing_attribute(cbuf *cb,
-                          char *type,
-                          char *attr,
-                          char *message)
+netconf_missing_attribute(cbuf       *cb,
+                          const char *type,
+                          const char *attr,
+                          const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
@@ -369,10 +389,10 @@ netconf_missing_attribute(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_bad_attribute(cbuf *cb,
-                      char *type,
-                      char *info,
-                      char *message)
+netconf_bad_attribute(cbuf       *cb,
+                      const char *type,
+                      const char *info,
+                      const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
@@ -398,13 +418,12 @@ netconf_bad_attribute(cbuf *cb,
  * @param[in]  message Error message (will be XML encoded)
  * @retval     0       OK
  * @retval    -1       Error
-
  */
 int
-netconf_bad_attribute_xml(cxobj **xret,
-                          char   *type,
-                          char   *info,
-                          char   *message)
+netconf_bad_attribute_xml(cxobj     **xret,
+                          const char *type,
+                          const char *info,
+                          const char *message)
 {
     int    retval = -1;
     cxobj *xerr = NULL;
@@ -412,7 +431,7 @@ netconf_bad_attribute_xml(cxobj **xret,
 
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -454,10 +473,10 @@ netconf_bad_attribute_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_unknown_attribute(cbuf *cb,
-                          char *type,
-                          char *info,
-                          char *message)
+netconf_unknown_attribute(cbuf       *cb,
+                          const char *type,
+                          const char *info,
+                          const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
@@ -487,48 +506,131 @@ netconf_unknown_attribute(cbuf *cb,
     goto done;
 }
 
-/*! Common Netconf element XML tree according to RFC 6241 App A
+/*! Create Netconf rpc-error XML tree with all parameters available.
+ *
+ * An unexpected attribute is present.
+ * @param[out] cb       CLIgen buf. Error XML is written in this buffer
+ * @param[in]  ns       Namespace.  If NULL the netconf base ns will be used
+ * @param[in]  type     Error type: "rpc", "application" or "protocol"
+ * @param[in]  severity Severity: "error" or "warning"
+ * @param[in]  tag      Error tag, like "invalid-value" or "unknown-attribute"
+ * @param[in]  info     bad-attribute or bad-element xml.  If NULL not included.
+ * @param[in]  message  Error message.  May be NULL.
+ * @retval     0        OK
+ * @retval    -1        Error
+ */
+int
+netconf_common_rpc_err(cbuf       *cb,
+                       const char *ns,
+                       const char *type,
+                       const char *tag,
+                       const char *severity,
+                       const char *info,
+                       const char *message)
+{
+    int   retval = -1;
+    char *encstr = NULL;
+
+    if (!ns)
+        ns = NETCONF_BASE_NAMESPACE;
+
+    if (cprintf(cb, "<rpc-reply xmlns=\"%s\"><rpc-error>"
+                "<error-type>%s</error-type>"
+                "<error-tag>%s</error-tag>"
+                "<error-severity>%s</error-severity>",
+                ns, type, tag, severity) < 0)
+        goto err;
+    if (info){
+        if (cprintf(cb, "<error-info>%s</error-info>", info) < 0)
+            goto err;
+    }
+    if (message){
+        if (xml_chardata_encode(&encstr, 0, "%s", message) < 0)
+            goto done;
+        if (cprintf(cb, "<error-message>%s</error-message>", encstr) < 0)
+            goto err;
+    }
+    if (cprintf(cb, "</rpc-error></rpc-reply>") < 0)
+        goto err;
+    retval = 0;
+ done:
+    if (encstr)
+        free(encstr);
+    return retval;
+ err:
+    clixon_err(OE_XML, errno, "cprintf");
+    goto done;
+}
+
+/*! Common Netconf element XML tree according to RFC 6241 App A, allow a
+ *  passed in namespace.
  *
  * @param[out] xret    Error XML tree. Free with xml_free after use
+ * @param[in]  ns      Namespace to use, if NULL it will use the default
  * @param[in]  type    Error type: "application" or "protocol"
  * @param[in]  tag     Error tag
- * @param[in]  element bad-element xml
- * @param[in]  message Error message (will be XML encoded)
+ * @param[in]  severity Message severity
+ * @param[in]  infotag Tag for the info, may be NULL if not tag required
+ * @param[in]  info    info, may be NULL if no info
+ * @param[in]  message Error message (will be XML encoded), may be NULL
  * @retval     0       OK
  * @retval    -1       Error
  */
-static int
-netconf_common_xml(cxobj **xret,
-                   char   *type,
-                   char   *tag,
-                   char   *infotag,
-                   char   *element,
-                   char   *message)
+int
+netconf_common_rpc_err_xml(cxobj     **xret,
+                           const char *ns,
+                           const char *type,
+                           const char *tag,
+                           const char *severity,
+                           const char *infotag,
+                           const char *info,
+                           const char *message)
 {
     int    retval =-1;
     cxobj *xerr;
     char  *encstr = NULL;
-    
+
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
+    if (!ns)
+        ns = NETCONF_BASE_NAMESPACE;
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
             goto done;
-        if (xml_add_attr(*xret, "xmlns", NETCONF_BASE_NAMESPACE, NULL, NULL) == NULL)
+        if (xml_add_attr(*xret, "xmlns", ns, NULL, NULL) == NULL)
             goto done;
     }
     else if (xml_name_set(*xret, "rpc-reply") < 0)
         goto done;
     if ((xerr = xml_new("rpc-error", *xret, CX_ELMNT)) == NULL)
         goto done;
-    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, "<error-type>%s</error-type>"
-                            "<error-tag>%s</error-tag>"
-                            "<error-info><%s>%s</%s></error-info>"
-                            "<error-severity>error</error-severity>",
-                            type, tag, infotag, element, infotag) < 0)
-        goto done;
+    if (infotag) {
+        if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL,
+                                "<error-type>%s</error-type>"
+                                "<error-tag>%s</error-tag>"
+                                "<error-info><%s>%s</%s></error-info>"
+                                "<error-severity>%s</error-severity>",
+                                type, tag, infotag, info, infotag,
+                                severity) < 0)
+            goto done;
+    } else if (info) {
+        if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL,
+                                "<error-type>%s</error-type>"
+                                "<error-tag>%s</error-tag>"
+                                "<error-info>%s</error-info>"
+                                "<error-severity>%s</error-severity>",
+                                type, tag, info, severity) < 0)
+            goto done;
+    } else {
+        if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL,
+                                "<error-type>%s</error-type>"
+                                "<error-tag>%s</error-tag>"
+                                "<error-severity>%s</error-severity>",
+                                type, tag, severity) < 0)
+            goto done;
+    }
     if (message){
         if (xml_chardata_encode(&encstr, 0, "%s", message) < 0)
             goto done;
@@ -541,29 +643,30 @@ netconf_common_xml(cxobj **xret,
     if (encstr)
         free(encstr);
     return retval;
-}    
+}
 
 /*! Create Netconf missing-element error XML tree according to RFC 6241 App A
  *
  * An expected element is missing.
  * @param[out] cb      CLIgen buf. Error XML is written in this buffer
  * @param[in]  type    Error type: "application" or "protocol"
- * @param[in]  info    bad-element xml
+ * @param[in]  element Missing element
  * @param[in]  message Error message
  * @retval     0       OK
  * @retval    -1       Error
  */
 int
-netconf_missing_element(cbuf      *cb, 
-                        char      *type,
-                        char      *element,
-                        char      *message)
+netconf_missing_element(cbuf       *cb,
+                        const char *type,
+                        const char *element,
+                        const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
 
-    if (netconf_common_xml(&xret, type, "missing-element",
-                           "bad-element", element, message) < 0)
+    if (netconf_common_rpc_err_xml(&xret, NETCONF_BASE_NAMESPACE, type,
+                                   "missing-element", "error",
+                                   "bad-element", element, message) < 0)
         goto done;
     if (clixon_xml2cbuf(cb, xret, 0, 0, NULL, -1, 0) < 0)
         goto done;
@@ -575,6 +678,7 @@ netconf_missing_element(cbuf      *cb,
 }
 
 /*! Create Netconf missing-element error XML tree according to RFC 6241 App A
+ *
  * @param[out] xret    Error XML tree. Free with xml_free after use
  * @param[in]  type    Error type: "application" or "protocol"
  * @param[in]  element bad-element xml
@@ -583,13 +687,14 @@ netconf_missing_element(cbuf      *cb,
  * @retval    -1       Error
  */
 int
-netconf_missing_element_xml(cxobj **xret,
-                            char   *type,
-                            char   *element,
-                            char   *message)
+netconf_missing_element_xml(cxobj     **xret,
+                            const char *type,
+                            const char *element,
+                            const char *message)
 {
-    return netconf_common_xml(xret, type, "missing-element",
-                              "bad-element", element, message);
+    return netconf_common_rpc_err_xml(xret, NETCONF_BASE_NAMESPACE, type,
+                                      "missing-element", "error",
+                                      "bad-element", element, message);
 }
 
 /*! Create Netconf bad-element error XML tree according to RFC 6241 App A
@@ -604,16 +709,17 @@ netconf_missing_element_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_bad_element(cbuf *cb,
-                    char *type,
-                    char *element,
-                    char *message)
+netconf_bad_element(cbuf       *cb,
+                    const char *type,
+                    const char *element,
+                    const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
 
-    if (netconf_common_xml(&xret, type, "bad-element",
-                           "bad-element",element, message) < 0)
+    if (netconf_common_rpc_err_xml(&xret, NETCONF_BASE_NAMESPACE, type,
+                                   "bad-element", "error",
+                                   "bad-element",element, message) < 0)
         goto done;
     if (clixon_xml2cbuf(cb, xret, 0, 0, NULL, -1, 0) < 0)
         goto done;
@@ -625,12 +731,14 @@ netconf_bad_element(cbuf *cb,
 }
 
 int
-netconf_bad_element_xml(cxobj **xret,
-                        char   *type,
-                        char   *element,
-                        char   *message)
+netconf_bad_element_xml(cxobj     **xret,
+                        const char *type,
+                        const char *element,
+                        const char *message)
 {
-    return netconf_common_xml(xret, type, "bad-element", "bad-element", element, message);
+    return netconf_common_rpc_err_xml(xret, NETCONF_BASE_NAMESPACE, type,
+                                      "bad-element", "error",
+                                      "bad-element", element, message);
 }
 
 /*! Create Netconf unknown-element error XML tree according to RFC 6241 App A
@@ -644,16 +752,17 @@ netconf_bad_element_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_unknown_element(cbuf *cb,
-                        char *type,
-                        char *element,
-                        char *message)
+netconf_unknown_element(cbuf       *cb,
+                        const char *type,
+                        const char *element,
+                        const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
 
-    if (netconf_common_xml(&xret, type, "unknown-element",
-                           "bad-element", element, message) < 0)
+    if (netconf_common_rpc_err_xml(&xret, NETCONF_BASE_NAMESPACE, type,
+                                   "unknown-element", "error",
+                                   "bad-element", element, message) < 0)
         goto done;
     if (clixon_xml2cbuf(cb, xret, 0, 0, NULL, -1, 0) < 0)
         goto done;
@@ -675,13 +784,14 @@ netconf_unknown_element(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_unknown_element_xml(cxobj **xret,
-                            char   *type,
-                            char   *element,
-                            char   *message)
+netconf_unknown_element_xml(cxobj     **xret,
+                            const char *type,
+                            const char *element,
+                            const char *message)
 {
-    return netconf_common_xml(xret, type, "unknown-element",
-                              "bad-element", element, message);
+    return netconf_common_rpc_err_xml(xret, NETCONF_BASE_NAMESPACE, type,
+                                      "unknown-element", "error",
+                                      "bad-element", element, message);
 }
 
 /*! Create Netconf unknown-namespace error XML tree according to RFC 6241 App A
@@ -695,16 +805,17 @@ netconf_unknown_element_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_unknown_namespace(cbuf *cb,
-                          char *type,
-                          char *ns,
-                          char *message)
+netconf_unknown_namespace(cbuf       *cb,
+                          const char *type,
+                          const char *ns,
+                          const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
 
-    if (netconf_common_xml(&xret, type, "unknown-namespace",
-                           "bad-namespace", ns, message) < 0)
+    if (netconf_common_rpc_err_xml(&xret, NETCONF_BASE_NAMESPACE, type,
+                                   "unknown-namespace", "error",
+                                   "bad-namespace", ns, message) < 0)
         goto done;
     if (clixon_xml2cbuf(cb, xret, 0, 0, NULL, -1, 0) < 0)
         goto done;
@@ -716,13 +827,14 @@ netconf_unknown_namespace(cbuf *cb,
 }
 
 int
-netconf_unknown_namespace_xml(cxobj **xret,
-                              char   *type,
-                              char   *ns,
-                              char   *message)
+netconf_unknown_namespace_xml(cxobj     **xret,
+                              const char *type,
+                              const char *ns,
+                              const char *message)
 {
-    return netconf_common_xml(xret, type, "unknown-namespace",
-                              "bad-namespace", ns, message);
+    return netconf_common_rpc_err_xml(xret, NETCONF_BASE_NAMESPACE, type,
+                                      "unknown-namespace", "error",
+                                      "bad-namespace", ns, message);
 }
 
 /*! Create Netconf access-denied error cbuf according to RFC 6241 App A
@@ -737,9 +849,9 @@ netconf_unknown_namespace_xml(cxobj **xret,
  * @see netconf_access_denied_xml  Same but returns XML tree
  */
 int
-netconf_access_denied(cbuf *cb,
-                      char *type,
-                      char *message)
+netconf_access_denied(cbuf       *cb,
+                      const char *type,
+                      const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
@@ -773,9 +885,9 @@ netconf_access_denied(cbuf *cb,
  * @see netconf_access_denied  Same but returns cligen buffer
  */
 int
-netconf_access_denied_xml(cxobj **xret,
-                          char   *type,
-                          char   *message)
+netconf_access_denied_xml(cxobj     **xret,
+                          const char *type,
+                          const char *message)
 {
     int    retval =-1;
     cxobj *xerr;
@@ -783,7 +895,7 @@ netconf_access_denied_xml(cxobj **xret,
 
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -824,9 +936,9 @@ netconf_access_denied_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_lock_denied(cbuf *cb,
-                    char *info,
-                    char *message)
+netconf_lock_denied(cbuf       *cb,
+                    const char *info,
+                    const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
@@ -866,13 +978,13 @@ netconf_lock_denied(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_resource_denied(cbuf *cb,
-                        char *type,
-                        char *message)
+netconf_resource_denied(cbuf       *cb,
+                        const char *type,
+                        const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
-    
+
     if (cprintf(cb, "<rpc-reply xmlns=\"%s\"><rpc-error>"
                 "<error-type>%s</error-type>"
                 "<error-tag>resource-denied</error-tag>"
@@ -908,9 +1020,9 @@ netconf_resource_denied(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_rollback_failed(cbuf *cb,
-                        char *type,
-                        char *message)
+netconf_rollback_failed(cbuf       *cb,
+                        const char *type,
+                        const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
@@ -950,8 +1062,8 @@ netconf_rollback_failed(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_data_exists(cbuf      *cb, 
-                    char      *message)
+netconf_data_exists(cbuf       *cb,
+                    const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
@@ -991,8 +1103,8 @@ netconf_data_exists(cbuf      *cb,
  * @retval    -1       Error
  */
 int
-netconf_data_missing(cbuf *cb,
-                     char *message)
+netconf_data_missing(cbuf       *cb,
+                     const char *message)
 {
     int   retval = -1;
     cxobj *xret = NULL;
@@ -1019,8 +1131,8 @@ netconf_data_missing(cbuf *cb,
  * @retval    -1       Error
  */
 int
-netconf_data_missing_xml(cxobj **xret,
-                         char   *message)
+netconf_data_missing_xml(cxobj     **xret,
+                         const char *message)
 {
     int   retval = -1;
     char *encstr = NULL;
@@ -1028,7 +1140,7 @@ netconf_data_missing_xml(cxobj **xret,
 
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -1040,11 +1152,11 @@ netconf_data_missing_xml(cxobj **xret,
         goto done;
     if ((xerr = xml_new("rpc-error", *xret, CX_ELMNT)) == NULL)
         goto done;
-    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, 
+    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL,
                             "<error-type>application</error-type>"
                             "<error-tag>data-missing</error-tag>") < 0)
         goto done;
-    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, 
+    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL,
                             "<error-severity>error</error-severity>") < 0)
         goto done;
     if (message){
@@ -1072,11 +1184,11 @@ netconf_data_missing_xml(cxobj **xret,
  * @retval    -1        Error
  */
 int
-netconf_missing_yang_xml(cxobj **xret,
-                         char   *path,
-                         char   *app_tag,
-                         char   *info,
-                         char   *message)
+netconf_missing_yang_xml(cxobj     **xret,
+                         const char *path,
+                         const char *app_tag,
+                         const char *info,
+                         const char *message)
 {
     int    retval = -1;
     char  *encstr = NULL;
@@ -1085,7 +1197,7 @@ netconf_missing_yang_xml(cxobj **xret,
 
     if (xret == NULL || path == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret or path is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -1099,7 +1211,7 @@ netconf_missing_yang_xml(cxobj **xret,
         goto done;
     if (xml_chardata_encode(&encpath, 0, "%s", path) < 0)
         goto done;
-    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, 
+    if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL,
                             "<error-type>application</error-type>"
                             "<error-tag>data-missing</error-tag>"
                             "<error-app-tag>%s</error-app-tag>"
@@ -1145,10 +1257,10 @@ netconf_missing_yang_xml(cxobj **xret,
  */
 
 int
-netconf_missing_choice_xml(cxobj **xret,
-                           cxobj  *x,
-                           char   *name,
-                           char   *message)
+netconf_missing_choice_xml(cxobj     **xret,
+                           cxobj      *x,
+                           const char *name,
+                           const char *message)
 {
     int    retval = -1;
     cbuf  *cbinfo = NULL;
@@ -1195,27 +1307,31 @@ netconf_missing_choice_xml(cxobj **xret,
  * @see netconf_operation_not_supported  Same but returns cligen buffer
  */
 int
-netconf_operation_not_supported_xml(cxobj **xret,
-                                    char   *type,
-                                    char   *message)
+netconf_operation_not_supported_xml(cxobj     **xret,
+                                    const char *type,
+                                    const char *message)
 {
     int   retval =-1;
     cxobj *xerr;
     char  *encstr = NULL;
-    
+    cxobj *x = NULL;
+
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
-        if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
+        if ((x = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
             goto done;
     }
-    else if (xml_name_set(*xret, "rpc-reply") < 0)
+    else {
+        x = *xret;
+        if (xml_name_set(x, "rpc-reply") < 0)
+            goto done;
+    }
+    if (xml_add_attr(x, "xmlns", NETCONF_BASE_NAMESPACE, NULL, NULL) == NULL)
         goto done;
-    if (xml_add_attr(*xret, "xmlns", NETCONF_BASE_NAMESPACE, NULL, NULL) == NULL)
-        goto done;
-    if ((xerr = xml_new("rpc-error", *xret, CX_ELMNT)) == NULL)
+    if ((xerr = xml_new("rpc-error", x, CX_ELMNT)) == NULL)
         goto done;
     if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, "<error-type>%s</error-type>"
                             "<error-tag>operation-not-supported</error-tag>"
@@ -1225,12 +1341,17 @@ netconf_operation_not_supported_xml(cxobj **xret,
     if (message){
         if (xml_chardata_encode(&encstr, 0, "%s", message) < 0)
              goto done;
-         if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, "<error-message>%s</error-message>",
-                                 encstr) < 0)
-        goto done;
+        if (clixon_xml_parse_va(YB_NONE, NULL, &xerr, NULL, "<error-message>%s</error-message>",
+                                encstr) < 0)
+            goto done;
     }
+    if (x != *xret)
+        *xret = x;
+    x = NULL;
     retval = 0;
  done:
+    if (x && x != *xret)
+        xml_free(x);
     if (encstr)
         free(encstr);
     return retval;
@@ -1247,9 +1368,9 @@ netconf_operation_not_supported_xml(cxobj **xret,
  * @retval    -1       Error
  */
 int
-netconf_operation_not_supported(cbuf *cb,
-                                char *type,
-                                char *message)
+netconf_operation_not_supported(cbuf       *cb,
+                                const char *type,
+                                const char *message)
 {
     int   retval = -1;
     cxobj *xret = NULL;
@@ -1271,25 +1392,45 @@ netconf_operation_not_supported(cbuf *cb,
  * some reason not covered by any other error condition.
  * @param[out] cb      CLIgen buf. Error XML is written in this buffer
  * @param[in]  type    Error type: "rpc", "application" or "protocol"
- * @param[in]  message Error message (will be XML encoded)
+ * @param[in]  message Format string for error message (will be XML encoded)
  * @retval     0       OK
  * @retval    -1       Error
  * @see netconf_operation_failed_xml  Same but returns XML tree
  */
 int
-netconf_operation_failed(cbuf  *cb,
-                         char  *type,
-                         char  *message)
+netconf_operation_failed(cbuf       *cb,
+                         char const *type,
+                         char const *messagefmt,
+                         ...)
 {
-    int    retval = -1;
-    cxobj *xret = NULL;
+    int     retval = -1;
+    cxobj  *xret = NULL;
+    char   *message = NULL;
+    size_t  len;
+    va_list ap;
 
+    va_start(ap, messagefmt);
+    len = vsnprintf(NULL, 0, messagefmt, ap);
+    va_end(ap);
+    if ((message = malloc(len+1)) == NULL){
+        clixon_err(OE_UNIX, errno, "malloc");
+        goto done;
+    }
+    va_start(ap, messagefmt);
+    if (vsnprintf(message, len+1, messagefmt, ap) < 0){
+        clixon_err(OE_UNIX, errno, "vsnprintf");
+        va_end(ap);
+        goto done;
+    }
+    va_end(ap);
     if (netconf_operation_failed_xml(&xret, type, message) < 0)
         goto done;
     if (clixon_xml2cbuf(cb, xret, 0, 0, NULL, -1, 0) < 0)
         goto done;
     retval = 0;
  done:
+    if (message)
+        free(message);
     if (xret)
         xml_free(xret);
     return retval;
@@ -1313,17 +1454,17 @@ netconf_operation_failed(cbuf  *cb,
  * @see netconf_operation_failed  Same but returns cligen buffer
  */
 int
-netconf_operation_failed_xml(cxobj **xret,
-                             char  *type,
-                             char  *message)
+netconf_operation_failed_xml(cxobj     **xret,
+                             const char *type,
+                             const char *message)
 {
     int   retval =-1;
     cxobj *xerr;
     char  *encstr = NULL;
-    
+
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -1367,8 +1508,8 @@ netconf_operation_failed_xml(cxobj **xret,
  * @see netconf_malformed_message_xml  Same but returns XML tree
  */
 int
-netconf_malformed_message(cbuf  *cb,
-                          char  *message)
+netconf_malformed_message(cbuf       *cb,
+                          const char *message)
 {
     int    retval = -1;
     cxobj *xret = NULL;
@@ -1403,8 +1544,8 @@ netconf_malformed_message(cbuf  *cb,
  * @see netconf_malformed_message  Same but returns cligen buffer
  */
 int
-netconf_malformed_message_xml(cxobj **xret,
-                              char   *message)
+netconf_malformed_message_xml(cxobj     **xret,
+                              const char *message)
 {
     int    retval =-1;
     cxobj *xerr;
@@ -1412,7 +1553,7 @@ netconf_malformed_message_xml(cxobj **xret,
 
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -1490,7 +1631,7 @@ netconf_data_not_unique_xml(cxobj **xret,
                             cvec   *cvk)
 {
     int     retval = -1;
-    cg_var *cvi = NULL; 
+    cg_var *cvi = NULL;
     cxobj  *xerr;
     cxobj  *xinfo = NULL;
     char   *path = NULL;
@@ -1498,7 +1639,7 @@ netconf_data_not_unique_xml(cxobj **xret,
 
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -1557,19 +1698,19 @@ netconf_data_not_unique_xml(cxobj **xret,
  * @see RFC7950 Sec 15.1
  */
 int
-netconf_minmax_elements_xml(cxobj **xret,
-                            cxobj  *xp,
-                            char   *name,
-                            int     max)
+netconf_minmax_elements_xml(cxobj     **xret,
+                            cxobj      *xp,
+                            const char *name,
+                            int         max)
 {
     int    retval = -1;
     cxobj *xerr;
     char  *path = NULL;
     char  *encpath = NULL;
-    
+
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_new("rpc-reply", NULL, CX_ELMNT)) == NULL)
@@ -1622,21 +1763,21 @@ netconf_trymerge(cxobj       *x,
     int    retval = -1;
     char  *reason = NULL;
     cxobj *xc;
-    
+
     if (xret == NULL){
         clixon_err(OE_NETCONF, EINVAL, "xret is NULL");
-        goto done;      
+        goto done;
     }
     if (*xret == NULL){
         if ((*xret = xml_dup(x)) == NULL)
             goto done;
         goto ok;
     }
-    if (xml_merge(*xret, x, yspec, &reason) < 0)
+    if (xml_merge1(*xret, x, yspec, 0, &reason) < 0)
         goto done;
     if (reason){
         while ((xc = xml_child_i(*xret, 0)) != NULL)
-            xml_purge(xc);          
+            xml_purge(xc);
         if (netconf_operation_failed_xml(xret, "rpc", reason)< 0)
             goto done;
         goto fail;
@@ -1674,7 +1815,7 @@ netconf_module_features(clixon_handle h)
 
     if ((xc = clicon_conf_xml(h)) == NULL){
         clixon_err(OE_CFG, ENOENT, "Clicon configuration not loaded");
-        goto done; 
+        goto done;
     }
     /* Enable features (hardcoded here) */
     if (clixon_xml_parse_string("<CLICON_FEATURE>ietf-netconf:candidate</CLICON_FEATURE>",
@@ -1701,14 +1842,14 @@ netconf_module_features(clixon_handle h)
 int
 netconf_module_load(clixon_handle h)
 {
-    int              retval = -1;
-    yang_stmt       *yspec;
-    
+    int        retval = -1;
+    yang_stmt *yspec;
+
     yspec = clicon_dbspec_yang(h);
     /* Load yang spec */
     if (yang_spec_parse_module(h, "ietf-netconf", NULL, yspec)< 0)
         goto done;
-    /* Load yang Netconf stream discovery 
+    /* Load yang Netconf stream discovery
      * Actually add by default since create-subscription is in this module
      */
     if (clicon_option_bool(h, "CLICON_STREAM_DISCOVERY_RFC5277"))
@@ -1746,6 +1887,12 @@ netconf_module_load(clixon_handle h)
     /* RFC6022 YANG Module for NETCONF Monitoring */
     if (yang_spec_parse_module(h, "ietf-netconf-monitoring", NULL, yspec)< 0)
         goto done;
+    /* RFC 9144 Comparison of Network Management Datastore Architecture (NMDA) Datastores */
+    if (yang_spec_parse_module(h, "ietf-nmda-compare", NULL, yspec)< 0)
+        goto done;
+    /* draft-ietf-netconf-privcand.txt */
+    if (yang_spec_parse_module(h, "ietf-netconf-private-candidate", NULL, yspec)< 0)
+        goto done;
     /* Framing: If hello protocol skipped, set framing direct, ie fix chunked framing if NETCONF-1.1
      * But start with default: RFC 4741 EOM ]]>]]>
      * For now this only applies to external protocol
@@ -1776,8 +1923,8 @@ netconf_module_load(clixon_handle h)
  * @endcode
  */
 char*
-netconf_db_find(cxobj *xn, 
-                char  *name)
+netconf_db_find(cxobj      *xn,
+                const char *name)
 {
     cxobj *xs; /* source */
     cxobj *xi;
@@ -1804,7 +1951,7 @@ static const map_str2int netconf_content_map[] = {
 };
 
 const netconf_content
-netconf_content_str2int(char *str)
+netconf_content_str2int(const char *str)
 {
     return clicon_str2int(netconf_content_map, str);
 }
@@ -1813,6 +1960,28 @@ const char *
 netconf_content_int2str(netconf_content nr)
 {
     return clicon_int2str(netconf_content_map, nr);
+}
+
+/*! NETCONF framing
+ *
+ * @see netconf-framing-type in clixon-lib.yang
+ */
+static const map_str2int netconf_framing_map[] = {
+    {"1.0",  NETCONF_SSH_EOM},
+    {"1.1",  NETCONF_SSH_CHUNKED},
+    {NULL,  -1}
+};
+
+const netconf_framing_type
+netconf_framing_str2int(const char *str)
+{
+    return clicon_str2int(netconf_framing_map, str);
+}
+
+const char *
+netconf_framing_int2str(netconf_framing_type fr)
+{
+    return clicon_int2str(netconf_framing_map, fr);
 }
 
 /*! List capabilities
@@ -1827,7 +1996,7 @@ netconf_content_int2str(netconf_content nr)
  *    MUST announce the modules it implements by implementing the YANG module 
  *    "ietf-yang-library" (RFC7895) and listing all implemented modules in the
  *    "/modules-state/module" list.
- *    MUST advertise urn:ietf:params:netconf:capability:yang-library:1.0?
+ *    MUST advertise urn:ietf:params:netconf:capability:yang-library:1.1?
  *    revision=<date>&module-set-id=<id> in the <hello> message.
  *
  * Question: should the NETCONF in RFC6241 sections 8.2-8.9 be announced both 
@@ -1845,7 +2014,6 @@ netconf_capabilites(clixon_handle h,
     int        retval = -1;
     char      *encstr = NULL;
     char      *ietf_yang_library_revision;
-    yang_stmt *yspec = clicon_dbspec_yang(h);
     char      *module_set_id;
 
     module_set_id = clicon_option_str(h, "CLICON_MODULE_SET_ID");
@@ -1860,7 +2028,7 @@ netconf_capabilites(clixon_handle h,
        that it supports multiple protocol versions. */
     cprintf(cb, "<capability>%s</capability>", NETCONF_BASE_CAPABILITY_1_0);
 
-    /* Check if RFC7895 loaded and revision found */
+    /* Check if RFC8526 (RFC7950 1.0) loaded and revision found */
     if ((ietf_yang_library_revision = yang_modules_revision(h)) != NULL){
         if (xml_chardata_encode(&encstr, 0, "urn:ietf:params:netconf:capability:yang-library:1.1?revision=%s&module-set-id=%s",
                                 ietf_yang_library_revision,
@@ -1877,7 +2045,7 @@ netconf_capabilites(clixon_handle h,
     /* RFC6241 Sec 8.6.  Validate Capability */
     cprintf(cb, "<capability>urn:ietf:params:netconf:capability:validate:1.1</capability>");
     /* rfc 6241 Sec 8.7 Distinct Startup Capability */
-    if (if_feature(yspec, "ietf-netconf", "startup"))
+    if (if_feature(h, "ietf-netconf", "startup"))
         cprintf(cb, "<capability>urn:ietf:params:netconf:capability:startup:1.0</capability>");
     /* RFC6241 Sec 8.9.  XPath Capability */
     cprintf(cb, "<capability>urn:ietf:params:netconf:capability:xpath:1.0</capability>");
@@ -1892,11 +2060,15 @@ netconf_capabilites(clixon_handle h,
      */
     if (clicon_option_bool(h, "CLICON_NETCONF_MONITORING"))
         cprintf(cb, "<capability>%s</capability>", NETCONF_MONITORING_NAMESPACE);
-
     /* It is somewhat arbitrary why some features/capabilities are hardocded and why some are not
      * rfc 6241 Sec 8.4 confirmed-commit capabilities */
-    if (if_feature(yspec, "ietf-netconf", "confirmed-commit"))
+    if (if_feature(h, "ietf-netconf", "confirmed-commit"))
         cprintf(cb, "<capability>urn:ietf:params:netconf:capability:confirmed-commit:1.1</capability>");
+
+    /* Private candidate option requires yang feature declaration */
+    if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")) {
+        cprintf(cb, "<capability>%s%s</capability>", NETCONF_PRIVATE_CANDIDATE_CAPABILITY, "?supported-resolution-modes=revert-on-conflict");
+    }
     cprintf(cb, "</capabilities>");
     retval = 0;
  done:
@@ -1942,14 +2114,13 @@ netconf_hello_server(clixon_handle h,
     cprintf(cb, "<hello xmlns=\"%s\">", NETCONF_BASE_NAMESPACE);
     if (netconf_capabilites(h, cb) < 0)
         goto done;
-    if (session_id) 
+    if (session_id)
         cprintf(cb, "<session-id>%lu</session-id>", (long unsigned int)session_id);
     cprintf(cb, "</hello>");
     retval = 0;
  done:
     return retval;
 }
-
 
 /*! Add internal error info to existing netconf error message by rewriting
  *
@@ -1965,9 +2136,9 @@ netconf_hello_server(clixon_handle h,
  * @retval    -1       Error
  */
 int
-clixon_netconf_internal_error(cxobj *xerr,
-                              char  *msg,
-                              char  *arg)
+clixon_netconf_internal_error(cxobj      *xerr,
+                              const char *msg,
+                              const char *arg)
 {
     int    retval = -1;
     cxobj *xr;
@@ -2016,16 +2187,16 @@ clixon_netconf_internal_error(cxobj *xerr,
  * @endcode
  */
 int
-netconf_parse_uint32(char     *name,
-                     char     *valstr,
-                     char     *defaultstr,
-                     uint32_t  defaultvalue,
-                     cbuf     *cbret,
-                     uint32_t *value)
+netconf_parse_uint32(const char *name,
+                     char       *valstr,
+                     const char *defaultstr,
+                     uint32_t    defaultvalue,
+                     cbuf       *cbret,
+                     uint32_t   *value)
 {
     int    retval = -1;
-    int    ret;
     char  *reason = NULL;
+    int    ret;
 
     if (valstr == NULL){
         clixon_err(OE_NETCONF, EINVAL, "valstr is NULL");
@@ -2060,16 +2231,16 @@ netconf_parse_uint32(char     *name,
  * @see netconf_parse_uint32_xml
  */
 int
-netconf_parse_uint32_xml(char     *name,
-                         char     *valstr,
-                         char     *defaultstr,
-                         uint32_t  defaultvalue,
-                         cxobj   **xerr,
-                         uint32_t *value)
+netconf_parse_uint32_xml(const char *name,
+                         char       *valstr,
+                         const char *defaultstr,
+                         uint32_t    defaultvalue,
+                         cxobj     **xerr,
+                         uint32_t   *value)
 {
     int    retval = -1;
-    int    ret;
     char  *reason = NULL;
+    int    ret;
 
     if (valstr == NULL){
         clixon_err(OE_NETCONF, EINVAL, "valstr is NULL");
@@ -2108,7 +2279,7 @@ int
 netconf_message_id_next(clixon_handle h)
 {
     int msgid;
-    
+
     if ((msgid=clicon_option_int(h, "netconf-message-id")) < 0){
         clicon_option_str_set(h, "netconf-message-id", NETCONF_MESSAGE_ID_DEFAULT);
         msgid = clicon_option_int(h, "netconf-message-id");
@@ -2135,6 +2306,7 @@ netconf_framing_preamble(netconf_framing_type framing,
 {
     int   retval = -1;
     char *body = NULL;
+    char *t;
 
     switch (framing){
     case NETCONF_SSH_EOM:
@@ -2143,6 +2315,13 @@ netconf_framing_preamble(netconf_framing_type framing,
         if ((body = strdup(cbuf_get(cb))) == NULL){
             clixon_err(OE_UNIX, errno, "strdup");
             goto done;
+        }
+        if (cbuf_len(cb) >= strlen("\n##\n")){
+            t = cbuf_get(cb)+cbuf_len(cb)-strlen("\n##\n");
+            if (strcmp(t, "\n##\n") == 0){
+                clixon_err(OE_NETCONF, 0, "Already encapsulated");
+                goto done;
+            }
         }
         cbuf_reset(cb);
         cprintf(cb, "\n#%zu\n", strlen(body));     /* Add RFC6242 chunked-end */
@@ -2158,22 +2337,36 @@ netconf_framing_preamble(netconf_framing_type framing,
 
 /*! Add netconf xml postamble of message. I.e, xml after the body of the message.
  *
- * @param[in]      framing Netconf framing
- * @param[in,out]  cb  Netconf packet (cligen buffer)
+ * @param[in]     framing Netconf framing
+ * @param[in,out] cb      Netconf packet (cligen buffer)
+ * @retval        0       OK
+ * @retval       -1       Error
  */
 int
 netconf_framing_postamble(netconf_framing_type framing,
                           cbuf                *cb)
 {
+    int   retval = -1;
+    char *t;
+
     switch (framing){
     case NETCONF_SSH_EOM:
+        if (cbuf_len(cb) >= strlen("]]>]]>")){
+            t = cbuf_get(cb)+cbuf_len(cb)-strlen("]]>]]>");
+            if (strcmp(t, "]]>]]>") == 0){
+                clixon_err(OE_NETCONF, 0, "Already encapsulated");
+                goto done;
+            }
+        }
         cprintf(cb, "]]>]]>");     /* Add RFC4742 end-of-message marker */
         break;
     case NETCONF_SSH_CHUNKED:
         cprintf(cb, "\n##\n");     /* Add RFC6242 chunked-end */
         break;
     }
-    return 0;
+    retval = 0;
+ done:
+    return retval;
 }
 
 /*! Send netconf message from cbuf on socket
@@ -2185,17 +2378,19 @@ netconf_framing_postamble(netconf_framing_type framing,
  * @retval     -1       Error
  * @see netconf_output_encap  for function with encapsulation
  */
-int 
-netconf_output(int   s,
-               cbuf *cb, 
-               char *msg)
+int
+netconf_output(int         s,
+               cbuf       *cb,
+               const char *msg)
 {
     int   retval = -1;
     char *buf = cbuf_get(cb);
     int   len = cbuf_len(cb);
 
-    clixon_debug(CLIXON_DBG_MSG, "Send ext len: %lu", cbuf_len(cb));
-    clixon_debug(CLIXON_DBG_MSG | CLIXON_DBG_DETAIL, "Send ext: %s", cbuf_get(cb));
+    if (clixon_debug_detail())
+        clixon_debug(CLIXON_DBG_MSG | CLIXON_DBG_DETAIL, "Send ext: %s", cbuf_get(cb));
+    else
+        clixon_debug(CLIXON_DBG_MSG | CLIXON_DBG_TRUNC, "Send ext: %s", cbuf_get(cb));
 #if 0 // Extra sanity check for debugging
     {
         cxobj *xt = NULL;
@@ -2211,14 +2406,14 @@ netconf_output(int   s,
         if (errno == EPIPE)
             clixon_debug(CLIXON_DBG_DEFAULT, "write err SIGPIPE");
         else
-            clixon_log(NULL, LOG_ERR, "%s: write: %s", __FUNCTION__, strerror(errno));
+            clixon_log(NULL, LOG_ERR, "%s: write: %s", __func__, strerror(errno));
         goto done;
     }
     retval = 0;
   done:
     return retval;
 }
-            
+
 /*! Encapsulate and send outgoing netconf packet as cbuf on socket
  *
  * @param[in]   framing Framing type, ie EOM(1.0) or chunked (1.1)
@@ -2229,12 +2424,12 @@ netconf_output(int   s,
  * @see netconf_output  without encapsulation
  * @see netconf_hello_msg where framing is set
  */
-int 
+int
 netconf_output_encap(netconf_framing_type framing,
                      cbuf                *cb)
 {
     int  retval = -1;
-    
+
     if (netconf_framing_preamble(framing, cb) < 0)
         goto done;
     if (netconf_framing_postamble(framing, cb) < 0)
@@ -2285,7 +2480,7 @@ netconf_output_encap(netconf_framing_type framing,
    C:  \n##\n
  */
 int
-netconf_input_chunked_framing(char    ch, 
+netconf_input_chunked_framing(char    ch,
                               int    *state,
                               size_t *size)
 {
@@ -2382,4 +2577,36 @@ netconf_input_chunked_framing(char    ch,
     *state = 0;
     retval = -1; /* Error */
     goto done;
+}
+
+/*! Transform netconf error msg from cbuf to cbuf in human readable form
+ *
+ * Utility function
+ * @param[in]  h      Clixon handle
+ * @param[in]  cb0    Netconf error message on some level: ...<rpc-
+ * @param[out] cberr  Translation from netconf err to cbuf.
+ * @retval     0      OK, with cberr set
+ * @retval    -1      Error
+ * @see netconf_err2cb  From xml to cbuf
+ */
+int
+netconf_cbuf_err2cb(clixon_handle h,
+                    cbuf         *cb0,
+                    cbuf         *cberr)
+{
+    int    retval = -1;
+    cxobj *xerr = NULL;
+    cxobj *xerr2;
+
+    if (clixon_xml_parse_string(cbuf_get(cb0), YB_NONE, NULL, &xerr, NULL) < 0)
+        goto done;
+    if (xerr && (xerr2 = xpath_first(xerr, NULL, "//rpc-error")) != NULL){
+        if (netconf_err2cb(h, xerr2, cberr) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    if (xerr)
+        xml_free(xerr);
+    return retval;
 }

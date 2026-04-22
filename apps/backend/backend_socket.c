@@ -74,6 +74,8 @@
 #include "backend_socket.h"
 #include "clixon_backend_client.h"
 #include "backend_client.h"
+#include "clixon_backend_plugin.h"
+#include "clixon_backend_commit.h"
 #include "backend_handle.h"
 
 /*! Open an INET stream socket and bind it to a file descriptor
@@ -148,18 +150,18 @@ config_socket_init_unix(clixon_handle h,
     }
     /* then find configuration group (for clients) and find its groupid */
     if ((config_group = clicon_sock_group(h)) == NULL){
-        clixon_err(OE_FATAL, 0, "clicon_sock_group option not set");
+        clixon_err(OE_FATAL, 0, "clicon_sock_group option not set %s", sock);
         return -1;
     }
     if (group_name2gid(config_group, &gid) < 0)
         return -1;
 #if 0
     if (gid == 0)
-        clixon_log(h, LOG_WARNING, "%s: No such group: %s", __FUNCTION__, config_group);
+        clixon_log(h, LOG_WARNING, "%s: No such group: %s", __func__, config_group);
 #endif
     /* create unix socket */
     if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) {
-        clixon_err(OE_UNIX, errno, "socket");
+        clixon_err(OE_UNIX, errno, "socket %s", sock);
         return -1;
     }
 //    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (void*)&one, sizeof(one));
@@ -168,7 +170,7 @@ config_socket_init_unix(clixon_handle h,
     strncpy(addr.sun_path, sock, sizeof(addr.sun_path)-1);
     old_mask = umask(S_IRWXO | S_IXGRP | S_IXUSR);
     if (bind(s, (struct sockaddr *)&addr, SUN_LEN(&addr)) < 0){
-        clixon_err(OE_UNIX, errno, "bind");
+        clixon_err(OE_UNIX, errno, "bind %s", sock);
         umask(old_mask);
         goto err;
     }
@@ -178,7 +180,7 @@ config_socket_init_unix(clixon_handle h,
         clixon_err(OE_UNIX, errno, "lchown(%s, %s)", sock, config_group);
         goto err;
     }
-    clixon_debug(CLIXON_DBG_BACKEND, "Listen on server socket at %s", addr.sun_path);
+    clixon_debug(CLIXON_DBG_INIT, "Listen on server socket at %s", addr.sun_path);
     if (listen(s, 5) < 0){
         clixon_err(OE_UNIX, errno, "listen");
         goto err;
@@ -230,19 +232,19 @@ int
 backend_accept_client(int   fd,
                       void *arg)
 {
-    int                  retval = -1;
-    clixon_handle        h = (clixon_handle)arg;
-    int                  s = -1;
-    struct sockaddr      from = {0,};
-    socklen_t            len;
-    struct client_entry *ce;
-    char                *name = NULL;
+    int             retval = -1;
+    clixon_handle   h = (clixon_handle)arg;
+    int             s = -1;
+    struct sockaddr from = {0,};
+    socklen_t       len;
+    client_entry   *ce;
+    char           *name = NULL;
 #ifdef HAVE_SO_PEERCRED        /* Linux. */
-    socklen_t            clen;
-    struct ucred         cr = {0,};
+    socklen_t       clen;
+    struct ucred    cr = {0,};
 #elif defined(HAVE_GETPEEREID) /* FreeBSD */
-    uid_t                euid;
-    uid_t                guid;
+    uid_t           euid;
+    uid_t           guid;
 #endif
 
     clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "");
@@ -254,7 +256,7 @@ backend_accept_client(int   fd,
     if ((ce = backend_client_add(h, &from)) == NULL)
         goto done;
     /*
-     * Get credentials of connected peer - only for unix socket 
+     * Get credentials of connected peer - only for unix socket
      */
     switch (from.sa_family){
     case AF_UNIX:
@@ -275,11 +277,7 @@ backend_accept_client(int   fd,
 #error "Need getsockopt O_PEERCRED or getpeereid for unix socket peer cred"
 #endif
         if (name != NULL){
-            if ((ce->ce_username = name) == NULL){
-                clixon_err(OE_UNIX, errno, "strdup");
-                name = NULL;
-                goto done;
-            }
+            ce->ce_username = name;
             name = NULL;
         }
         break;

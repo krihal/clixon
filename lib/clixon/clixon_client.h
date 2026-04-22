@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
   This file is part of CLIXON.
@@ -24,7 +24,7 @@
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
   use your version of this file under the terms of Apache License version 2, indicate
-  your decision by deleting the provisions above and replace them with the 
+  your decision by deleting the provisions above and replace them with the
   notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
   the terms of any one of the Apache License version 2 or the GPL.
@@ -42,12 +42,12 @@
 typedef void *clixon_handle;
 typedef void *clixon_client_handle;
 
-/* Connection type as parameter to connect 
+/* Connection type as parameter to connect
  */
 typedef enum {
     /* Internal IPC API, connect directly on local UNIX domain socket to backend
      * or using IP according to CLICON_SOCK_FAMILY setting
-     * see https://clixon-docs.readthedocs.io/en/latest/netconf.html#ipc 
+     * see https://clixon-docs.readthedocs.io/en/latest/netconf.html#ipc
      * Must be local on device
      */
     CLIXON_CLIENT_IPC,
@@ -73,8 +73,7 @@ extern "C" {
 
 clixon_handle clixon_client_init(const char *config_file);
 int   clixon_client_terminate(clixon_handle h);
-int   clixon_client_lock(clixon_handle h, int sock, const char *descr, const int lock, const char *db);
-int   clixon_client_hello(int sock, const char *descr, int version);
+int   clixon_client_hello(int sock, const char *descr, int base10, int base11, int privcand);
 clixon_client_handle clixon_client_connect(clixon_handle h, clixon_client_type socktype, const char *dest);
 int   clixon_client_disconnect(clixon_client_handle ch);
 int   clixon_client_get_bool(clixon_client_handle ch, int *rval, const char *xnamespace, const char *xpath);

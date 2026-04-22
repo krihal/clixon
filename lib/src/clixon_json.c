@@ -74,6 +74,7 @@
 #include "clixon_xml_bind.h"
 #include "clixon_xml_map.h"
 #include "clixon_xml_nsctx.h" /* namespace context */
+#include "clixon_yang_schema_mount.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_json.h"
 #include "clixon_json_parse.h"
@@ -99,7 +100,7 @@ enum array_element_type{
 };
 
 enum childtype{
-    NULL_CHILD=0, /* eg <a/> no children. Translated to null if in 
+    NULL_CHILD=0, /* eg <a/> no children. Translated to null if in
                    * array or leaf terminal, and to {} if proper object, ie container.
                    * anyxml/anydata?
                    */
@@ -107,7 +108,7 @@ enum childtype{
     ANY_CHILD,    /* eg <a><b/></a> or <a><b/><c/></a> */
 };
 
-/*! x is element and has exactly one child which in turn has none 
+/*! x is element and has exactly one child which in turn has none
  *
  * remove attributes from x
  * @see tleaf in clixon_xml_map.c
@@ -117,6 +118,7 @@ child_type(cxobj *x)
 {
     cxobj *xc;   /* the only child of x */
     int    clen; /* nr of children */
+    int    ix;
 
     clen = xml_child_nr_notype(x, CX_ATTR);
     if (xml_type(x) != CX_ELMNT)
@@ -126,8 +128,8 @@ child_type(cxobj *x)
     if (clen > 1)
         return ANY_CHILD;
     /* From here exactly one noattr child, get it */
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, -1)) != NULL)
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, -1)) != NULL)
         if (xml_type(xc) != CX_ATTR)
             break;
     if (xc == NULL)
@@ -182,14 +184,14 @@ arraytype2str(enum array_element_type lt)
 }
 
 /*! Check typeof x in array
- * 
+ *
  * Check if element is in an array, and if so, if it is in the start "[x,", in the middle: "[..,x,..]"
  * in the end: ",x]", or a single element: "[x]"
  * Some complexity when x is in different namespaces
  * @param[in]  xprev     The previous element (if any)
  * @param[in]  x         The element itself
  * @param[in]  xnext     The next element (if any)
- * @retval     arraytype Type of array 
+ * @retval     arraytype Type of array
  */
 static enum array_element_type
 array_eval(cxobj *xprev,
@@ -296,7 +298,7 @@ json_str_escape_cdata(cbuf *cb,
  * @param[in]     x     XML tree. Must be yang populated.
  * @param[in]     yspec Yang spec
  * @param[out]    xerr  Reason for invalid tree returned as netconf err msg or NULL
- * @retval        1     OK 
+ * @retval        1     OK
  * @retval        0     Invalid, wrt namespace.  xerr set
  * @retval       -1     Error
  * @see RFC7951 Sec 4 and 6.8
@@ -340,7 +342,7 @@ json2xml_decode_identityref(cxobj     *x,
                          prefix, body, ns);
             if (!xml_nsctx_get_prefix(nsc, ns, &prefix2)){
                 /* (no)  insert a xmlns:<prefix> statement
-                 * Get yang prefix from import statement of my mod 
+                 * Get yang prefix from import statement of my mod
                  * I am not sure this is correct
                  */
                 if (yang_find_prefix_by_namespace(y, ns, &prefix2) < 0)
@@ -396,25 +398,26 @@ json2xml_decode_identityref(cxobj     *x,
  *
  * Assume an xml tree where prefix:name have been split into "module":"name"
  * In other words, from JSON RFC7951 to XML namespace trees
- * 
+ *
  * @param[in]     x     XML tree. Must be yang populated. After json parsing
  * @param[in]     yspec Yang spec
  * @param[out]    xerr  Reason for invalid tree returned as netconf err msg or NULL
- * @retval        1     OK 
+ * @retval        1     OK
  * @retval        0     Invalid, wrt namespace.  xerr set
  * @retval       -1     Error
  * @see RFC7951 Sec 4 and 6.8
  */
 int
-json2xml_decode(cxobj     *x,
-                cxobj    **xerr)
+json2xml_decode(cxobj *x,
+                cxobj **xerr)
 {
     int           retval = -1;
     yang_stmt    *y;
     enum rfc_6020 keyword;
     cxobj        *xc;
-    int           ret;
     yang_stmt    *ytype = NULL;
+    int           ix;
+    int           ret;
 
     if ((y = xml_spec(x)) != NULL){
         keyword = yang_keyword_get(y);
@@ -434,8 +437,8 @@ json2xml_decode(cxobj     *x,
             }
         }
     }
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL){
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
         if ((ret = json2xml_decode(xc, xerr)) < 0)
             goto done;
         if (ret == 0)
@@ -540,6 +543,10 @@ xml2json_encode_leafs(cxobj     *xb,
         if (yang_type_get(yp, &origtype, &ytype, NULL, NULL, NULL, NULL, NULL) < 0)
             goto done;
         restype = ytype?yang_argument_get(ytype):NULL;
+        if (restype == NULL){
+            clixon_err(OE_YANG, 0, "Internal error: restype == NULL");
+            goto done;
+        }
         cvtype = yang_type2cv(yp);
         switch (cvtype){
         case CGV_STRING:
@@ -606,7 +613,7 @@ xml2json_encode_leafs(cxobj     *xb,
     }
  ok:
     /* write into original cb0
-     * includign quoting and encoding 
+     * includign quoting and encoding
      */
     if (quote){
         cprintf(cb0, "\"");
@@ -625,8 +632,9 @@ xml2json_encode_leafs(cxobj     *xb,
     return retval;
 }
 
-/* X has no XML child - no body.
- * If x is a container, use {} instead of null 
+/*! Check if X has no XML child - no body.
+ *
+ * If x is a container, use {} instead of null
  * if leaf or leaf-list then assume EMPTY type, then [null]
  * else null
  */
@@ -714,7 +722,7 @@ json_metadata_encoding(cbuf  *cb,
 /*! Encode XML attributes as JSON meta-data
  *
  * There are two methods for this:
- * 1) Registered meta-data according to RFC 7952 using md:annotate. 
+ * 1) Registered meta-data according to RFC 7952 using md:annotate.
  *    This is derived from a YANG module
  *    Examples: ietf-origin:origin, ietf-list-pagination: remaining
  * 2) Assigned, if someother mechanism, eg XSD is used
@@ -781,7 +789,7 @@ xml2json_encode_attr(cxobj     *xa,
     return retval;
 }
 
-/*! Do the actual work of translating XML to JSON 
+/*! Do the actual work of translating XML to JSON
  *
  * @param[out]  cb        Cligen text buffer containing json on exit
  * @param[in]   x         XML tree structure containing XML to translate
@@ -789,6 +797,7 @@ xml2json_encode_attr(cxobj     *xa,
  * @param[in]   level     Indentation level
  * @param[in]   pretty    Pretty-print output (2 means debug)
  * @param[in]   flat      Dont print NO_ARRAY object name (for _vec call)
+ * @param[in]   system_only Enable checks for system-only-config extension
  * @param[in]   modname0
  * @param[out]  metacbp   Meta encoding of attribute
  * @retval      0         OK
@@ -829,6 +838,7 @@ xml2json1_cbuf(cbuf                   *cb,
                int                     level,
                int                     pretty,
                int                     flat,
+               int                     system_only,
                char                   *modname0,
                cbuf                   *metacbp)
 {
@@ -838,17 +848,19 @@ xml2json1_cbuf(cbuf                   *cb,
     cxobj           *xp;
     enum childtype   childt;
     enum array_element_type xc_arraytype;
+    yang_stmt       *yc;
     yang_stmt       *ys;
     yang_stmt       *ymod = NULL; /* yang module */
     int              commas;
     char            *modname = NULL;
     cbuf            *metacbc = NULL;
+    int              exist;
 
     if ((ys = xml_spec(x)) != NULL){
         if (ys_real_module(ys, &ymod) < 0)
             goto done;
         modname = yang_argument_get(ymod);
-        /* Special case for ietf-netconf -> ietf-restconf translation 
+        /* Special case for ietf-netconf -> ietf-restconf translation
          * A special case is for return data on the form {"data":...}
          * See also json_xmlns_translate()
          */
@@ -942,7 +954,7 @@ xml2json1_cbuf(cbuf                   *cb,
         goto done;
     }
     /* Check for typed sub-body if:
-     * arraytype=* but child-type is BODY_CHILD 
+     * arraytype=* but child-type is BODY_CHILD
      * This is code for writing <a>42</a> as "a":42 and not "a":"42"
      */
     commas = xml_child_nr_notype(x, CX_ATTR) - 1;
@@ -957,21 +969,29 @@ xml2json1_cbuf(cbuf                   *cb,
         xc_arraytype = array_eval(i?xml_child_i(x,i-1):NULL,
                                   xc,
                                   xml_child_i(x, i+1));
-        if (xml2json1_cbuf(cb,
-                           xc,
-                           xc_arraytype,
-                           level+1, pretty, 0, modname0,
-                           metacbc) < 0)
-            goto done;
-        if (commas > 0) {
-            cprintf(cb, ",%s", pretty?"\n":"");
-            --commas;
+        exist = 0;
+        if ((yc = xml_spec(xc)) != NULL && system_only){
+            if (yang_extension_value(yc, "system-only-config", CLIXON_LIB_NS, &exist, NULL) < 0)
+                goto done;
+            if (exist && commas)
+                commas--;
+        }
+        if (!exist) {
+            if (xml2json1_cbuf(cb,
+                               xc,
+                               xc_arraytype,
+                               level+1, pretty, 0, system_only, modname0,
+                               metacbc) < 0)
+                goto done;
+            if (commas > 0) {
+                cprintf(cb, ",%s", pretty?"\n":"");
+                --commas;
+            }
         }
     }
     if (cbuf_len(metacbc)){
         cprintf(cb, "%s", cbuf_get(metacbc));
     }
-
     switch (arraytype){
     case BODY_ARRAY:
         break;
@@ -1038,24 +1058,25 @@ xml2json1_cbuf(cbuf                   *cb,
 
 /*! Translate an XML tree to JSON in a CLIgen buffer
  *
- * XML-style namespace notation in tree, but RFC7951 in output assume yang 
- * populated 
- *
- * @param[in,out] cb     Cligen buffer to write to
- * @param[in]     x      XML tree to translate from
- * @param[in]     pretty Set if output is pretty-printed
- * @param[in]     autocliext How to handle autocli extensions: 0: ignore 1: follow
- * @retval        0      OK
- * @retval       -1      Error
+ * XML-style namespace notation in tree, but RFC7951 in output assume yang
+ * populated
+ * @param[in,out] cb          Cligen buffer to write to
+ * @param[in]     x           XML tree to translate from
+ * @param[in]     pretty      Set if output is pretty-printed
+ * @param[in]     autocliext  How to handle autocli extensions: 0: ignore 1: follow
+ * @param[in]     system_only Enable checks for system-only-config extension
+ * @retval        0           OK
+ * @retval       -1           Error
  *
  * @see clixon_xml2cbuf     XML corresponding function
  * @see xml2json_cbuf_vec   Top symbol is list
  */
 static int
-xml2json_cbuf1(cbuf   *cb,
-               cxobj  *x,
-               int     pretty,
-               int     autocliext)
+xml2json_cbuf1(cbuf  *cb,
+               cxobj *x,
+               int    pretty,
+               int    autocliext,
+               int    system_only)
 {
     int                     retval = 1;
     int                     level = 0;
@@ -1070,6 +1091,7 @@ xml2json_cbuf1(cbuf   *cb,
         if (exist)
             goto ok;
     }
+
     cprintf(cb, "%*s{%s",
             pretty?level*PRETTYPRINT_INDENT:0,"",
             pretty?"\n":"");
@@ -1090,6 +1112,7 @@ xml2json_cbuf1(cbuf   *cb,
                        level+1,
                        pretty,
                        0,
+                       system_only,
                        NULL, /* ancestor modname / namespace */
                        NULL) < 0)
         goto done;
@@ -1105,16 +1128,16 @@ xml2json_cbuf1(cbuf   *cb,
 
 /*! Translate an XML tree to JSON in a CLIgen buffer skip top-level object
  *
- * XML-style namespace notation in tree, but RFC7951 in output assume yang 
+ * XML-style namespace notation in tree, but RFC7951 in output assume yang
  * populated 
- *
- * @param[in,out] cb      Cligen buffer to write to
- * @param[in]     xt      Top-level xml object
- * @param[in]     pretty  Set if output is pretty-printed
- * @param[in]     skiptop 0: Include top object 1: Skip top-object, only children, 
- * @param[in]     autocliext How to handle autocli extensions: 0: ignore 1: follow
- * @retval        0       OK
- * @retval       -1       Error
+ * @param[in,out] cb          Cligen buffer to write to
+ * @param[in]     xt          Top-level xml object
+ * @param[in]     pretty      Set if output is pretty-printed
+ * @param[in]     skiptop     0: Include top object 1: Skip top-object, only children,
+ * @param[in]     autocliext  How to handle autocli extensions: 0: ignore 1: follow
+ * @param[in]     system_only Enable checks for system-only-config extension
+ * @retval        0           OK
+ * @retval       -1           Error
  * @code
  *   cbuf *cb = cbuf_new();
  *   if (xml2json_cbuf(cb, xn, 0, 0, 0) < 0)
@@ -1128,23 +1151,26 @@ clixon_json2cbuf(cbuf  *cb,
                  cxobj *xt,
                  int    pretty,
                  int    skiptop,
-                 int    autocliext)
+                 int    autocliext,
+                 int    system_only)
 {
     int    retval = -1;
     cxobj *xc;
-    int    i=0;
+    int    i;
+    int    ix;
 
+    i = 0;
     if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xt, xc, CX_ELMNT)) != NULL){
+        ix = 0;
+        while ((xc = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
             if (i++)
                 cprintf(cb, ",");
-            if (xml2json_cbuf1(cb, xc, pretty, autocliext) < 0)
+            if (xml2json_cbuf1(cb, xc, pretty, autocliext, system_only) < 0)
                 goto done;
         }
     }
     else {
-        if (xml2json_cbuf1(cb, xt, pretty, autocliext) < 0)
+        if (xml2json_cbuf1(cb, xt, pretty, autocliext, system_only) < 0)
             goto done;
     }
     retval = 0;
@@ -1160,7 +1186,7 @@ clixon_json2cbuf(cbuf  *cb,
  * @param[in]  vec    Vector of xml objecst
  * @param[in]  veclen Length of vector
  * @param[in]  pretty Set if output is pretty-printed (2 for debug)
- * @param[in]  skiptop 0: Include top object 1: Skip top-object, only children, 
+ * @param[in]  skiptop 0: Include top object 1: Skip top-object, only children,
  * @retval     0      OK
  * @retval    -1      Error
  * @note This only works if the vector is uniform, ie same object name.
@@ -1180,7 +1206,9 @@ xml2json_cbuf_vec(cbuf      *cb,
     int    i;
     cxobj *xc0;
     cxobj *xc;
+    cxobj *x;
     cvec  *nsc = NULL;
+    int    ix;
 
     if ((xp = xml_new("xml2json", NULL, CX_ELMNT)) == NULL)
         goto done;
@@ -1191,8 +1219,9 @@ xml2json_cbuf_vec(cbuf      *cb,
         if (xml_nsctx_node(xc0, &nsc) < 0)
             goto done;
         if (skiptop){
-            cxobj *x = NULL;
-            while ((x = xml_child_each(xc0, x, CX_ELMNT)) != NULL) {
+            x = NULL;
+            ix = 0;
+            while ((x = xml_child_iter(xc0, &ix, CX_ELMNT)) != NULL) {
                 if ((xc = xml_dup(x)) == NULL)
                     goto done;
                 xml_addsub(xp, xc);
@@ -1217,7 +1246,7 @@ xml2json_cbuf_vec(cbuf      *cb,
                        NO_ARRAY,
                        level,
                        pretty,
-                       1, NULL, NULL) < 0)
+                       1, 0, NULL, NULL) < 0)
         goto done;
 
     if (0){
@@ -1237,19 +1266,20 @@ xml2json_cbuf_vec(cbuf      *cb,
 
 /*! Translate from xml tree to JSON and print to file using a callback
  *
- * @param[in]  f       File to print to
- * @param[in]  xn      XML tree to translate from
- * @param[in]  pretty  Set if output is pretty-printed
- * @param[in]  fn       File print function
- * @param[in]  skiptop 0: Include top object 1: Skip top-object, only children, 
- * @param[in]  autocliext How to handle autocli extensions: 0: ignore 1: follow
- * @retval     0       OK
- * @retval    -1       Error
+ * @param[in]  f           File to print to
+ * @param[in]  xn          XML tree to translate from
+ * @param[in]  pretty      Set if output is pretty-printed
+ * @param[in]  fn          File print function
+ * @param[in]  skiptop 0:  Include top object 1: Skip top-object, only children,
+ * @param[in]  autocliext  How to handle autocli extensions: 0: ignore 1: follow
+ * @param[in]  system_only Enable checks for system-only-config extension
+ * @retval     0           OK
+ * @retval    -1           Error
  *
  * @note yang is necessary to translate to one-member lists,
  * eg if a is a yang LIST <a>0</a> -> {"a":["0"]} and not {"a":"0"}
  * @code
- * if (clixon_json2file(stderr, xn, 0, fprintf, 0, 0) < 0)
+ * if (clixon_json2file(stderr, xn, 0, fprintf, 0, 0, 0) < 0)
  *   goto err;
  * @endcode
  */
@@ -1259,7 +1289,8 @@ clixon_json2file(FILE             *f,
                  int               pretty,
                  clicon_output_cb *fn,
                  int               skiptop,
-                 int               autocliext)
+                 int               autocliext,
+                 int               system_only)
 {
     int   retval = 1;
     cbuf *cb = NULL;
@@ -1270,7 +1301,7 @@ clixon_json2file(FILE             *f,
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
     }
-    if (clixon_json2cbuf(cb, xn, pretty, skiptop, autocliext) < 0)
+    if (clixon_json2cbuf(cb, xn, pretty, skiptop, autocliext, system_only) < 0)
         goto done;
     (*fn)(f, "%s", cbuf_get(cb));
     retval = 0;
@@ -1289,7 +1320,7 @@ int
 json_print(FILE  *f,
            cxobj *x)
 {
-    return clixon_json2file(f, x, 1, fprintf, 0, 0);
+    return clixon_json2file(f, x, 1, fprintf, 0, 0, 0);
 }
 
 /*! Translate a vector of xml objects to JSON File.
@@ -1300,8 +1331,8 @@ json_print(FILE  *f,
  * @param[in]  vec    Vector of xml objecst
  * @param[in]  veclen Length of vector
  * @param[in]  pretty Set if output is pretty-printed (2 for debug)
- * @param[in]  fn       File print function 
- * @param[in]  skiptop 0: Include top object 1: Skip top-object, only children, 
+ * @param[in]  fn       File print function
+ * @param[in]  skiptop 0: Include top object 1: Skip top-object, only children,
  * @retval     0      OK
  * @retval    -1      Error
  * @note This only works if the vector is uniform, ie same object name.
@@ -1335,13 +1366,25 @@ xml2json_vec(FILE             *f,
 
 /*! Translate from JSON module:name to XML default ns: xmlns="uri" recursively
  *
- * Assume an xml tree where prefix:name have been split into "module":"name"
- * In other words, from JSON to XML namespace trees
- * 
+ * JSON data (eg in RESTCONF) have module-names instead of local namespaces as prefixes
+ * When this is translated to XML without YANG knowledge, the XML still has the module-
+ * names instead of proper namespaces. Its an internal problem that have to do with
+ * parsing first being made without YANG. Only after YANG is bound to the XML may
+ * proper namespaces be derived. Therefore in an intermediate state, the XML looks
+ * "JSON-like" and needs to be translated
+ * Example:
+ *  <ietf-restconf:data> <---
+ *    <example:cont1>    <--
+ *      <interface>
+ * Translates to:
+ *  <data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">
+ *    <cont1 xmlns="urn:example:clixon">
+ *      <interface>
+ *
  * @param[in]     yspec Yang spec
  * @param[in,out] x     XML tree. Translate it in-line
  * @param[out]    xerr  Reason for invalid tree returned as netconf err msg or NULL
- * @retval        1     OK 
+ * @retval        1     OK
  * @retval        0     Invalid, wrt namespace.  xerr set
  * @retval       -1     Error
  * @note the opposite - xml2ns is made inline in xml2json1_cbuf
@@ -1358,6 +1401,7 @@ json_xmlns_translate(yang_stmt *yspec,
     char      *namespace;
     char      *modname = NULL;
     cxobj     *xc;
+    int        ix;
     int        ret;
 
     if ((modname = xml_prefix(x)) != NULL){ /* prefix is here module name */
@@ -1371,7 +1415,7 @@ json_xmlns_translate(yang_stmt *yspec,
             if (xerr &&
                 netconf_unknown_namespace_xml(xerr, "application",
                                               modname,
-                                              "No yang module found corresponding to prefix") < 0)
+                                              "No yang module found for corresponding prefix") < 0)
                 goto done;
             goto fail;
         }
@@ -1385,8 +1429,8 @@ json_xmlns_translate(yang_stmt *yspec,
         if (xml_namespace_change(x, namespace, NULL) < 0)
             goto done;
     }
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL){
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
         if ((ret = json_xmlns_translate(yspec, xc, xerr)) < 0)
             goto done;
         if (ret == 0)
@@ -1404,38 +1448,43 @@ json_xmlns_translate(yang_stmt *yspec,
  *
  * Parsing using yacc according to JSON syntax. Names with <prefix>:<id>
  * are split and interpreted as in RFC7951
- *
+ * @param[in]  h      Clixon handle sometimes NULL
  * @param[in]  str    Input string containing JSON
- * @param[in]  rfc7951 Do sanity checks according to RFC 7951 JSON Encoding of Data Modeled with YANG
+ * @param[in]  jsonenc JSON encoding according to RFC7951, prefixes are module-names
  * @param[in]  yb     How to bind yang to XML top-level when parsing (if rfc7951)
  * @param[in]  yspec  Yang specification (if rfc 7951)
  * @param[out] xt     XML top of tree typically w/o children on entry (but created)
- * @param[out] xerr   Reason for invalid returned as netconf err msg 
+ * @param[out] xerr   Reason for invalid returned as netconf err msg
  * @retval     1      OK and valid
  * @retval     0      Invalid (only if yang spec)
  * @retval    -1      Error
- * 
+ *
  * @see _xml_parse for XML variant
  * @see http://www.ecma-international.org/publications/files/ECMA-ST/ECMA-404.pdf
  * @see RFC 7951
  */
 static int
-_json_parse(char      *str,
-            int        rfc7951,
-            yang_bind  yb,
-            yang_stmt *yspec,
-            cxobj     *xt,
-            cxobj    **xerr)
+_json_parse(clixon_handle h,
+            const char   *str,
+            int           jsonenc,
+            yang_bind     yb,
+            yang_stmt    *yspec,
+            cxobj        *xt,
+            cxobj       **xerr)
 {
     int              retval = -1;
     clixon_json_yacc jy = {0,};
-    int              ret;
     cxobj           *x;
     cbuf            *cberr = NULL;
     int              i;
     int              failed = 0; /* yang assignment */
+    yang_stmt       *yt = NULL;
+    int              ret;
 
-    clixon_debug(CLIXON_DBG_PARSE, "%s", str);
+    if (clixon_debug_get() & CLIXON_DBG_DETAIL)
+        clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_DETAIL, "%s", str);
+    else
+        clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_TRUNC, "%s", str);
     jy.jy_parse_string = str;
     jy.jy_linenum = 1;
     jy.jy_current = xt;
@@ -1450,13 +1499,21 @@ _json_parse(char      *str,
             clixon_err(OE_JSON, 0, "JSON parser error with no error code (should not happen)");
         goto done;
     }
+
+    if ((yt = xml_spec(xt)) != NULL)
+        yspec = ys_spec(yt);
+    if (h && clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT") &&
+        xml_schema_mount_point(xt)) {
+        if (yang_schema_mount_yspec(h, xt, 0, NULL, &yspec, xerr) < 0)
+            goto done;
+    }
     /* Traverse new objects */
     for (i = 0; i < jy.jy_xlen; i++) {
         x = jy.jy_xvec[i];
-        /* RFC 7951 Section 4: A namespace-qualified member name MUST be used for all 
-         * members of a top-level JSON object 
+        /* RFC 7951 Section 4: A namespace-qualified member name MUST be used for all
+         * members of a top-level JSON object
          */
-        if (rfc7951 && xml_prefix(x) == NULL){
+        if (jsonenc && xml_prefix(x) == NULL){
             /* XXX: For top-level config file: */
             if (yb != YB_NONE || strcmp(xml_name(x),DATASTORE_TOP_SYMBOL)!=0){
                 if ((cberr = cbuf_new()) == NULL){
@@ -1469,43 +1526,46 @@ _json_parse(char      *str,
                 goto fail;
             }
         }
-        /* Names are split into name/prefix, but now add namespace info */
-        if ((ret = json_xmlns_translate(yspec, x, xerr)) < 0)
-            goto done;
-        if (ret == 0)
-            goto fail;
-        /* Now assign yang stmts to each XML node 
+        /* Now assign yang stmts to each XML node
          * XXX should be xml_bind_yang0_parent() sometimes.
          */
         switch (yb){
-        case YB_PARENT:
-            if ((ret = xml_bind_yang0(NULL, x, yb, yspec, xerr)) < 0)
+        case YB_NONE:
+            if ((ret = json_xmlns_translate(yspec, x, xerr)) < 0)
+                goto done;
+            if (ret == 0)
+                goto fail;
+            break;
+        case YB_MODULE:
+            if ((ret = xml_bind_yang0(h, x, yb, yspec, jsonenc, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
             break;
         case YB_MODULE_NEXT:
-            if ((ret = xml_bind_yang(NULL, x, YB_MODULE, yspec, xerr)) < 0)
+            if ((ret = xml_bind_yang(h, x, YB_MODULE, yspec, jsonenc, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
             break;
-        case YB_MODULE:
-            if ((ret = xml_bind_yang0(NULL, x, yb, yspec, xerr)) < 0)
+        case YB_PARENT:
+            if ((ret = xml_bind_yang0(h, x, yb, yspec, jsonenc, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
-            break;
-        case YB_NONE:
             break;
         case YB_RPC:
-            if ((ret = xml_bind_yang_rpc(NULL, x, yspec, xerr)) < 0)
+            if ((ret = json_xmlns_translate(yspec, x, xerr)) < 0)
+                goto done;
+            if (ret == 0)
+                goto fail;
+            if ((ret = xml_bind_yang_rpc_method(h, x, yspec, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
             break;
         }
-        /* Now find leafs with identityrefs (+transitive) and translate 
+        /* Now find leafs with identityrefs (+transitive) and translate
          * prefixes in values to XML namespaces */
         if ((ret = json2xml_decode(x, xerr)) < 0)
             goto done;
@@ -1514,14 +1574,14 @@ _json_parse(char      *str,
     }
     if (failed)
         goto fail;
-    /* Sort the complete tree after parsing. Sorting is not really meaningful if Yang 
+    /* Sort the complete tree after parsing. Sorting is not really meaningful if Yang
        not bound */
     if (yb != YB_NONE)
         if (xml_sort_recurse(xt) < 0)
             goto done;
     retval = 1;
  done:
-    clixon_debug(CLIXON_DBG_PARSE, "retval:%d", retval);
+    clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_DETAIL, "retval:%d", retval);
     if (cberr)
         cbuf_free(cberr);
     json_parse_exit(&jy);
@@ -1536,19 +1596,20 @@ _json_parse(char      *str,
 
 /*! Parse string containing JSON and return an XML tree
  *
+ * @param[in]     h     Clixon handle sometimes NULL
  * @param[in]     str   String containing JSON
- * @param[in]  rfc7951  Do sanity checks according to RFC 7951 JSON Encoding of Data Modeled with YANG
+ * @param[in]     jsonenc JSON encoding according to RFC7951, prefixes are module-names
  * @param[in]     yb    How to bind yang to XML top-level when parsing
  * @param[in]     yspec Yang specification, mandatory to make module->xmlns translation
  * @param[in,out] xt    Top object, if not exists, on success it is created with name 'top'
- * @param[out]    xerr  Reason for invalid returned as netconf err msg 
+ * @param[out]    xerr  Reason for invalid returned as netconf err msg
  * @retval        1     OK and valid
  * @retval        0     Invalid (only if yang spec) w xerr set
  * @retval       -1     Error
  *
  * @code
  *  cxobj *x = NULL;
- *  if (clixon_json_parse_string(str, 1, YB_MODULE, yspec, &x, &xerr) < 0)
+ *  if (clixon_json_parse_string(h, str, 1, YB_MODULE, yspec, &x, &xerr) < 0)
  *    err;
  *  xml_free(x);
  * @endcode
@@ -1557,12 +1618,13 @@ _json_parse(char      *str,
  * @see clixon_json_parse_file   From a file
  */
 int
-clixon_json_parse_string(char      *str,
-                         int        rfc7951,
-                         yang_bind  yb,
-                         yang_stmt *yspec,
-                         cxobj    **xt,
-                         cxobj    **xerr)
+clixon_json_parse_string(clixon_handle h,
+                         const char   *str,
+                         int           jsonenc,
+                         yang_bind     yb,
+                         yang_stmt    *yspec,
+                         cxobj       **xt,
+                         cxobj       **xerr)
 {
     clixon_debug(CLIXON_DBG_DEFAULT, "");
     if (xt==NULL){
@@ -1573,27 +1635,27 @@ clixon_json_parse_string(char      *str,
         if ((*xt = xml_new("top", NULL, CX_ELMNT)) == NULL)
             return -1;
     }
-    return _json_parse(str, rfc7951, yb, yspec, *xt, xerr);
+    return _json_parse(h, str, jsonenc, yb, yspec, *xt, xerr);
 }
 
-/*! Read a JSON definition from file and parse it into a parse-tree. 
+/*! Read a JSON definition from file and parse it into a parse-tree.
  *
  * File will be parsed as follows:
  *   (1) parsed according to JSON; # Only this check if yspec is NULL
- *   (2) sanity checked wrt yang  
+ *   (2) sanity checked wrt yang
  *   (3) namespaces check (using <ns>:<name> notation
  *   (4) an xml parse tree will be returned
  * Note, only (1) and (4) will be done if yspec is NULL.
- * Part of (3) is to split json names if they contain colon, 
+ * Part of (3) is to split json names if they contain colon,
  *   eg: name="a:b" -> prefix="a", name="b"
  * But this is not done if yspec=NULL, and is not part of the JSON spec
- * 
+ *
  * @param[in]     fp    File descriptor to the JSON file (ASCII string)
- * @param[in]  rfc7951 Do sanity checks according to RFC 7951 JSON Encoding of Data Modeled with YANG
+ * @param[in]     jsonenc JSON encoding according to RFC7951, prefixes are module-names
  * @param[in]     yb    How to bind yang to XML top-level when parsing
  * @param[in]     yspec Yang specification, or NULL
  * @param[in,out] xt    Pointer to (XML) parse tree. If empty, create.
- * @param[out]    xerr  Reason for invalid returned as netconf err msg 
+ * @param[out]    xerr  Reason for invalid returned as netconf err msg
  * @retval        1     OK and valid
  * @retval        0     Invalid (only if yang spec) w xerr set
  * @retval       -1     Error
@@ -1612,20 +1674,21 @@ clixon_json_parse_string(char      *str,
  */
 int
 clixon_json_parse_file(FILE      *fp,
-                       int        rfc7951,
+                       int        jsonenc,
                        yang_bind  yb,
                        yang_stmt *yspec,
                        cxobj    **xt,
                        cxobj    **xerr)
 {
     int       retval = -1;
-    int       ret;
     char     *jsonbuf = NULL;
     int       jsonbuflen = BUFLEN; /* start size */
     int       oldjsonbuflen;
     char     *ptr;
     char      ch;
     int       len = 0;
+    size_t    sz;
+    int       ret;
 
     if (xt==NULL){
         clixon_err(OE_JSON, EINVAL, "xt is NULL");
@@ -1638,23 +1701,25 @@ clixon_json_parse_file(FILE      *fp,
     memset(jsonbuf, 0, jsonbuflen);
     ptr = jsonbuf;
     while (1){
-        if ((ret = fread(&ch, 1, 1, fp)) < 0){
-            clixon_err(OE_JSON, errno, "read");
-            break;
-        }
-        if (ret != 0)
+        sz = fread(&ch, 1, 1, fp);
+        if (sz == 1){
             jsonbuf[len++] = ch;
-        if (ret == 0){
+        }
+        else if (sz == 0 && feof(fp)){
             if (*xt == NULL)
                 if ((*xt = xml_new(JSON_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
                     goto done;
             if (len){
-                if ((ret = _json_parse(ptr, rfc7951, yb, yspec, *xt, xerr)) < 0)
+                if ((ret = _json_parse(NULL, ptr, jsonenc, yb, yspec, *xt, xerr)) < 0)
                     goto done;
                 if (ret == 0)
                     goto fail;
             }
             break;
+        }
+        else {
+            clixon_err(OE_JSON, errno, "fread sz=%lu", sz);
+            goto done;
         }
         if (len >= jsonbuflen-1){ /* Space: one for the null character */
             oldjsonbuflen = jsonbuflen;
@@ -1680,5 +1745,3 @@ clixon_json_parse_file(FILE      *fp,
     retval = 0;
     goto done;
 }
-
-

@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -24,7 +24,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -62,6 +62,9 @@
                                * list elements using this index with binary search */
 #endif
 #define YANG_FLAG_STATE_LOCAL  0x10  /* Local inverted value of Y_CONFIG child */
+#ifdef YANG_MEM_OPT
+#define YANG_FLAG_MINI         0x20 /* Use mini-struct and orig-ptr to access all extra fields */
+#endif
 #define YANG_FLAG_DISABLED     0x40  /* Disabled due to if-feature evaluate to false
                                       * Transformed to ANYDATA but some code may need to check
                                       * why it is an ANYDATA
@@ -86,20 +89,25 @@
                                       * Set by ys_populate2
                                       * Read by yang_schema_mount_point
                                       */
-#define YANG_FLAG_MOUNTPOINT   0x200 /* Mark node as ACTUAL populated mount-point
-                                      * Set by yang_mount_set 
+#define YANG_FLAG_MTPOINT           0x200 /* Mark node as ACTUAL populated mount-point
+                                      * Set by yang_mount_set
                                       * Read by ys_free1
                                       */
 #define YANG_FLAG_SPEC_MOUNT   0x400 /* Top-level spec is mounted by other top-level tree
                                       */
+
 #define YANG_FLAG_WHEN         0x800 /* Use external map to access when-info for
-                                      * augment/grouping */
+                                      * augment/grouping. Stored on the concrete node; copies
+                                      * reattach via ys_cp_one */
 #define YANG_FLAG_MYMODULE    0x1000 /* Use external map to access my-module for
                                       * UNKNOWNS and augment/grouping */
 #define YANG_FLAG_REFINE      0x2000 /* In derived trees from grouping and augments, this node
                                       * may be different from orig, therefore do not use link to
                                       * original. May also be due to deviations of derived trees
                                       */
+#define YANG_FLAG_FIND        0x4000 /* Dynamic flag in yang_find for recursive sub-modules */
+#define YANG_FLAG_NOT_SUPPORT 0x8000 /* Deviate not-supported, dont check validate */
+
 /*! Names of top-level data YANGs
  */
 #define YANG_DOMAIN_TOP "top"
@@ -190,7 +198,7 @@ enum rfc_6020{
     Y_WHEN, /* See also ys_when_xpath / ys_when_nsc */
     Y_YANG_VERSION,
     Y_YIN_ELEMENT,
-    /* Note, from here not actual yang statement from the RFC */
+    /* Note, from here not actual yang statement from the RFC, see yang_rfc() */
     Y_MOUNTS, /* Top-level root single object, see clixon_yang_mounts_get() */
     Y_DOMAIN, /* YANG domain: many module revisions allowed but name+revision unique */
     Y_SPEC    /* Module set for single data, config and mount-point: unique module name */
@@ -231,16 +239,22 @@ enum validate_level_t {
 };
 typedef enum validate_level_t validate_level;
 
-/* Yang data definition statement
- * See RFC 7950 Sec 3:
+/*! YANG types in RFC (eg Y_SPEC is not in rfc, but added in implementation)
+ */
+#define yang_rfc(y) (yang_keyword_get(y) != Y_SPEC && yang_keyword_get(y) != Y_MOUNTS && yang_keyword_get(y) != Y_DOMAIN)
+
+/*! Yang data definition statement
+ *
+ * @see RFC 7950 Sec 3:
  *   o  data definition statement: A statement that defines new data
  *      nodes.  One of "container", "leaf", "leaf-list", "list", "choice",
  *      "case", "augment", "uses", "anydata", and "anyxml".
  */
 #define yang_datadefinition(y) (yang_datanode(y) || yang_keyword_get(y) == Y_CHOICE || yang_keyword_get(y) == Y_CASE || yang_keyword_get(y) == Y_AUGMENT || yang_keyword_get(y) == Y_USES)
 
-/* Yang schema node .
- * See RFC 7950 Sec 3:
+/*! Yang schema node .
+ *
+ * @see RFC 7950 Sec 3:
  *    o  schema node: A node in the schema tree.  One of action, container,
  *       leaf, leaf-list, list, choice, case, rpc, input, output,
  *       notification, anydata, and anyxml.
@@ -257,15 +271,18 @@ yang_stmt *yang_parent_get(yang_stmt *ys);
 enum rfc_6020 yang_keyword_get(yang_stmt *ys);
 char      *yang_argument_get(yang_stmt *ys);
 int        yang_argument_set(yang_stmt *ys, char *arg);
-int        yang_argument_dup(yang_stmt *ys, char *arg);
+int        yang_argument_dup(yang_stmt *ys, const char *arg);
 yang_stmt *yang_orig_get(yang_stmt *ys);
 int        yang_orig_set(yang_stmt *ys, yang_stmt *y0);
 cg_var    *yang_cv_get(yang_stmt *ys);
 int        yang_cv_set(yang_stmt *ys, cg_var *cv);
 cvec      *yang_cvec_get(yang_stmt *ys);
 int        yang_cvec_set(yang_stmt *ys, cvec *cvv);
-cg_var    *yang_cvec_add(yang_stmt *ys, enum cv_type type, char *name);
-int        yang_cvec_rm(yang_stmt *ys, char *name);
+cg_var    *yang_cvec_add(yang_stmt *ys, enum cv_type type, const char *name);
+int        yang_cvec_rm(yang_stmt *ys, const char *name);
+int        yang_ref_get(yang_stmt *ys);
+int        yang_ref_inc(yang_stmt *ys);
+int        yang_ref_dec(yang_stmt *ys);
 uint16_t   yang_flag_get(yang_stmt *ys, uint16_t flag);
 int        yang_flag_set(yang_stmt *ys, uint16_t flag);
 int        yang_flag_reset(yang_stmt *ys, uint16_t flag);
@@ -287,23 +304,22 @@ int        yang_stats_global(uint64_t *nr);
 int        yang_stats(yang_stmt *y, enum rfc_6020 keyw, uint64_t *nrp, size_t *szp);
 
 /* Other functions */
-yang_stmt *yspec_new(clixon_handle h, char *name);
-yang_stmt *yspec_new1(clixon_handle h, char *domain, char *name);
-yang_stmt *yspec_new_shared(clixon_handle h, char *xpath, char *domain, char *name, yang_stmt *yspec0);
-yang_stmt *ydomain_new(clixon_handle h, char *domain);
+yang_stmt *yspec_new(clixon_handle h, const char *name);
+yang_stmt *yspec_new1(clixon_handle h, const char *domain, const char *name);
+yang_stmt *ydomain_new(clixon_handle h, const char *domain);
 yang_stmt *ys_new(enum rfc_6020 keyw);
 yang_stmt *ys_prune(yang_stmt *yp, int i);
 int        ys_prune_self(yang_stmt *ys);
 int        ys_free1(yang_stmt *ys, int self);
 int        ys_free(yang_stmt *ys);
 int        ys_cp_one(yang_stmt *nw, yang_stmt *old);
-int        ys_cp(yang_stmt *nw, yang_stmt *old);
-yang_stmt *ys_dup(yang_stmt *old);
+yang_stmt *ys_dup(yang_stmt *old, int orig, int mini);
+int        ys_replace(yang_stmt *yorig, yang_stmt *yfrom);
 int        yn_insert(yang_stmt *ys_parent, yang_stmt *ys_child);
 int        yn_insert1(yang_stmt *ys_parent, yang_stmt *ys_child);
 yang_stmt *yn_iter(yang_stmt *yparent, int *inext);
-char      *yang_key2str(int keyword);
-int        yang_str2key(char *str);
+const char *yang_key2str(int keyword);
+int        yang_str2key(const char *str);
 int        ys_module_by_xml(yang_stmt *ysp, struct xml *xt, yang_stmt **ymodp);
 yang_stmt *ys_module(yang_stmt *ys);
 int        ys_real_module(yang_stmt *ys, yang_stmt **ymod);
@@ -311,45 +327,51 @@ yang_stmt *ys_spec(yang_stmt *ys);
 yang_stmt *ys_domain(yang_stmt *ys);
 yang_stmt *ys_mounts(yang_stmt *ys);
 yang_stmt *yang_find(yang_stmt *yn, int keyword, const char *argument);
-yang_stmt *yang_find_datanode(yang_stmt *yn, char *argument);
-yang_stmt *yang_find_schemanode(yang_stmt *yn, char *argument);
+yang_stmt *yang_find_datanode(yang_stmt *yn, const char *argument);
+yang_stmt *yang_find_datanode_ns(yang_stmt *yn, const char *argument, const char *ns);
+yang_stmt *yang_find_schemanode(yang_stmt *yn, const char *argument);
 char      *yang_find_myprefix(yang_stmt *ys);
 char      *yang_find_mynamespace(yang_stmt *ys);
-int        yang_find_prefix_by_namespace(yang_stmt *ys, char *ns, char **prefix);
-int        yang_find_namespace_by_prefix(yang_stmt *ys, char *prefix, char **ns);
+int        yang_find_prefix_by_namespace(yang_stmt *ys, const char *ns, char **prefix);
+int        yang_find_namespace_by_prefix(yang_stmt *ys, const char *prefix, char **ns);
 yang_stmt *yang_myroot(yang_stmt *ys);
 int        yang_choice_case_get(yang_stmt *yc, yang_stmt **ycase, yang_stmt **ychoice);
 yang_stmt *yang_choice(yang_stmt *y);
 int        yang_order(yang_stmt *y);
 int        yang_print_cb(FILE *f, yang_stmt *yn, clicon_output_cb *fn);
 int        yang_print(FILE *f, yang_stmt *yn);
+int        yang_print1(FILE *f, yang_stmt *yn);
 int        yang_print_cbuf(cbuf *cb, yang_stmt *yn, int marginal, int pretty);
+int        yang_dump1(FILE *f, yang_stmt *yn);
 int        yang_deviation(yang_stmt *ys, void *arg);
-int        yang_spec_print(FILE *f, yang_stmt *yspec);
 int        yang_spec_dump(yang_stmt *yspec, int debuglevel);
 int        yang_mounts_print(FILE *f, yang_stmt *ymounts);
-int        if_feature(yang_stmt *yspec, char *module, char *feature);
+int        if_feature(clixon_handle h, const char *module, const char *feature);
 int        ys_populate(yang_stmt *ys, void *arg);
 int        ys_populate2(yang_stmt *ys, void *arg);
 int        yang_apply(yang_stmt *yn, enum rfc_6020 key, yang_applyfn_t fn, int from, void *arg);
 int        yang_datanode(yang_stmt *ys);
-int        yang_abs_schema_nodeid(yang_stmt *ys, char *schema_nodeid, yang_stmt **yres);
-int        yang_desc_schema_nodeid(yang_stmt *yn, char *schema_nodeid, yang_stmt **yres);
+int        yang_abs_schema_nodeid(yang_stmt *ys, const char *schema_nodeid, yang_stmt **yres);
+int        yang_desc_schema_nodeid(yang_stmt *yn, const char *schema_nodeid, yang_stmt **yres);
 int        yang_config(yang_stmt *ys);
 int        yang_config_ancestor(yang_stmt *ys);
 int        yang_features(clixon_handle h, yang_stmt *yt);
-cvec      *yang_arg2cvec(yang_stmt *ys, char *delimi);
-int        yang_key_match(yang_stmt *yn, char *name, int *lastkey);
+cvec      *yang_arg2cvec(yang_stmt *ys, const char *delimi);
+int        yang_key_match(yang_stmt *yn, const char *name, int *lastkey);
 int        yang_type_cache_get2(yang_stmt *ytype, yang_stmt **resolved, int *options,
                                 cvec **cvv, cvec *patterns, cvec *regexps, uint8_t *fraction);
 int        yang_type_cache_set2(yang_stmt *ys, yang_stmt *resolved, int options, cvec *cvv,
                                 cvec *patterns, uint8_t fraction, int rxmode, cvec *regexps);
-yang_stmt *yang_anydata_add(yang_stmt *yp, char *name);
-int        yang_extension_value(yang_stmt *ys, char *name, char *ns, int *exist, char **value);
+yang_stmt *yang_anydata_add(yang_stmt *yp, const char *name);
+int        yang_extension_value(yang_stmt *ys, const char *name, const char *ns, int *exist, char **value);
 int        yang_sort_subelements(yang_stmt *ys);
 int        yang_single_child_type(yang_stmt *ys, enum rfc_6020 subkeyw);
 void      *yang_action_cb_get(yang_stmt *ys);
 int        yang_action_cb_add(yang_stmt *ys, void *rc);
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+void      *yang_nopresence_cache_get(yang_stmt *ys);
+int        yang_nopresence_cache_set(yang_stmt *ys, void *x);
+#endif
 int        ys_populate_feature(clixon_handle h, yang_stmt *ys);
 int        yang_init(clixon_handle h);
 int        yang_start(clixon_handle h);

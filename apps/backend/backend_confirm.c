@@ -137,7 +137,7 @@ confirmed_commit_state_get(clixon_handle h)
 }
 
 static int
-confirmed_commit_state_set(clixon_handle h,
+confirmed_commit_state_set(clixon_handle               h,
                            enum confirmed_commit_state state)
 {
     struct confirmed_commit *cc = NULL;
@@ -211,8 +211,8 @@ confirmed_commit_fn_arg_get(clixon_handle h,
 
 static int
 confirmed_commit_fn_arg_set(clixon_handle h,
-                            int        (*fn)(int, void*),
-                            void        *arg)
+                            int         (*fn)(int, void*),
+                            void         *arg)
 {
     struct confirmed_commit *cc = NULL;
 
@@ -325,7 +325,7 @@ cancel_rollback_event(clixon_handle h)
  * @see                 do_rollback()
  */
 static int
-rollback_fn(int  fd,
+rollback_fn(int   fd,
             void *arg)
 {
     clixon_handle h = arg;
@@ -721,12 +721,12 @@ from_client_cancel_commit(clixon_handle h,
                           void         *arg,
                           void         *regarg)
 {
-    cxobj               *persist_id_xml;
-    char                *persist_id = NULL;
-    uint32_t             myid;
-    int                  retval = -1;
-    int                  rollback = 0;
-    struct client_entry *ce = (struct client_entry *)arg;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    cxobj        *persist_id_xml;
+    char         *persist_id = NULL;
+    uint32_t      myid;
+    int           rollback = 0;
 
     myid = ce->ce_id;
     if ((persist_id_xml = xml_find_type(xe, NULL, "persist-id", CX_ELMNT)) != NULL) {

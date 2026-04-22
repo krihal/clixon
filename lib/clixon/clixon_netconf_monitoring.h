@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -24,7 +24,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -41,8 +41,8 @@
 /*
  * Prototypes
  */
-int netconf_monitoring_state_get(clixon_handle h, yang_stmt *yspec, char *xpath, cvec *nsc, cxobj **xret, cxobj **xerr);
+int netconf_monitoring_state_get(clixon_handle h, yang_stmt *yspec, const char *xpath, cvec *nsc, cxobj **xret, cxobj **xerr);
 int netconf_monitoring_statistics_init(clixon_handle h);
-int netconf_monitoring_counter_inc(clixon_handle h, char *name);
+int netconf_monitoring_counter_inc(clixon_handle h, const char *name);
 
 #endif  /* _CLIXON_NETCONF_MONITORING_H_ */

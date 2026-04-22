@@ -60,7 +60,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-    
+
 #ifndef _RESTCONF_NATIVE_H_
 #define _RESTCONF_NATIVE_H_
 
@@ -188,8 +188,6 @@ int               restconf_callhome_timer_unreg(restconf_socket *rsock);
 int               restconf_callhome_timer(restconf_socket *rsock, int status);
 int               restconf_socket_extract(clixon_handle h, cxobj *xs, cvec *nsc, restconf_socket *rsock,
                                           char **namespace, char **address, char **addrtype, uint16_t *port);
-
-
 
 #endif /* _RESTCONF_NATIVE_H_ */
 

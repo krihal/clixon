@@ -70,35 +70,26 @@
 #include "clixon_backend_commit.h"
 #include "backend_handle.h"
 #include "backend_get.h"
+#include "backend_cache.h"
 #include "backend_client.h"
-
-/*! Find client by session-id 
- *
- * @param[in] ce_list   List of clients
- * @param[in] id        Session id
- */
-static struct client_entry *
-ce_find_byid(struct client_entry *ce_list,
-             uint32_t             id)
-{
-    struct client_entry *ce;
-
-    for (ce = ce_list; ce; ce = ce->ce_next)
-        if (ce->ce_id == id)
-            return ce;
-    return NULL;
-}
 
 /*! Construct a client string description from client_entry information for logging
  *
+ * The fields in a description are:
+ *   u: Username of user creating the socket
+ *   t: Transport
+ *   a: Source host address
+ *   s: Session-id
+ *   m: Request message-id
+ *   r: RPC name
  * @param[in]  ce   Client entry struct
  * @param[out] cbp  Cligen buffer, deallocate with cbuf_free
  * @retval     0    OK 
  * @retval    -1    Error
  */
 static int
-ce_client_descr(struct client_entry *ce,
-                cbuf               **cbp)
+ce_client_descr(client_entry *ce,
+                cbuf        **cbp)
 {
     int   retval = -1;
     cbuf *cb = NULL;
@@ -115,9 +106,11 @@ ce_client_descr(struct client_entry *ce,
     if (ce->ce_transport){
         if (nodeid_split(ce->ce_transport, NULL, &id) < 0)
             goto done;
-        cprintf(cb, "%s:", id);
+        cprintf(cb, "t:%s ", id);
     }
-    cprintf(cb, "%u", ce->ce_id);
+    if (ce->ce_source_host)
+        cprintf(cb, "a:%s ", ce->ce_source_host);
+    cprintf(cb, "s:%u", ce->ce_id);
     *cbp = cb;
     retval = 0;
  done:
@@ -142,9 +135,9 @@ ce_event_cb(clixon_handle h,
             cxobj        *event,
             void         *arg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    cbuf                *cbce = NULL;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    cbuf         *cbce = NULL;
 
     clixon_debug(CLIXON_DBG_BACKEND, "op:%d", op);
     switch (op){
@@ -173,40 +166,61 @@ ce_event_cb(clixon_handle h,
     return retval;
 }
 
-/*! Unlock all db:s of a client and call user unlock calback 
+/*! Unlock all db:s of a client and call user unlock callback
  *
- * @param[in]  h       Clixon handle
- * @param[in]  id      Session id
+ * @param[in]  h   Clixon handle
+ * @param[in]  ce  Client entry
+ * @param[in]  id  Session id
  * @see xmldb_unlock_all  unlocks, but does not call user callbacks which is a backend thing
  */
 static int
 release_all_dbs(clixon_handle h,
+                client_entry *ce,
                 uint32_t      id)
 {
     int       retval = -1;
     char    **keys = NULL;
     size_t    klen;
     int       i;
-    uint32_t  iddb;
+    db_elmnt *de0 = NULL;
     db_elmnt *de;
+    char     *db1 = NULL;
+    char     *db0 = NULL;
+    uint32_t  ceid;
 
-    if (clicon_option_bool(h, "CLICON_AUTOLOCK") &&
-        (iddb = xmldb_islocked(h, "candidate")) == id){
-        if (xmldb_copy(h, "running", "candidate") < 0)
-            goto done;
-        xmldb_modified_set(h, "candidate", 0); /* reset dirty bit */
+    ceid = ce->ce_id;
+    if (xmldb_candidate_find(h, "candidate", ceid, &de0, &db0) < 0)
+        goto done;
+    if (de0 != NULL){
+        if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")) {
+            if (xmldb_delete(h, db0) < 0)
+                goto done;
+            if (xmldb_candidate_find(h, "candidate-orig", ceid, NULL, &db1) < 0)
+                goto done;
+            if (db1 != NULL){
+                if (xmldb_delete(h, db1) < 0)
+                    goto done;
+            }
+        }
+        /* RFC 6241, Sec 7.5 <lock>:
+         * The target configuration is <candidate>, it has already been
+         * modified, and these changes have not been committed or rolled back.
+         */
+        else if (xmldb_islocked(h, db0) == id &&
+            clicon_option_bool(h, "CLICON_AUTOLOCK")){
+            if (xmldb_copy(h, "running", db0) < 0)
+                goto done;
+            xmldb_modified_set(de0, 0); /* reset dirty bit */
+        }
     }
     /* get all db:s */
     if (clicon_hash_keys(clicon_db_elmnt(h), &keys, &klen) < 0)
         goto done;
     /* Identify the ones locked by client id */
     for (i = 0; i < klen; i++) {
-        if ((de = clicon_db_elmnt_get(h, keys[i])) != NULL &&
-            de->de_id == id){
-            de->de_id = 0; /* unlock */
-
-
-            clicon_db_elmnt_set(h, keys[i], de);
+        if ((de = xmldb_find(h, keys[i])) != NULL &&
+            xmldb_id_get(de) == id){
+            xmldb_id_set(de, 0); /* unlock */
             if (clixon_plugin_lockdb_all(h, keys[i], 0, id) < 0)
                 goto done;
         }
@@ -216,90 +230,6 @@ release_all_dbs(clixon_handle h,
     if (keys)
         free(keys);
     return retval;
-}
-
-/*! Get backend-specific client netconf monitoring state
- *
- * Backend-specific netconf monitoring state is:
- *   sessions
- * @param[in]     h       Clixon handle
- * @param[in]     yspec   Yang spec
- * @param[in]     xpath   XML Xpath
- * @param[in]     nsc     XML Namespace context for xpath
- * @param[in,out] xret    Existing XML tree, merge x into this
- * @param[out]    xerr    XML error tree, if retval = 0
- * @retval        1       OK
- * @retval        0       Statedata callback failed, error in xerr
- * @retval       -1       Error (fatal)
- * @see RFC 6022
- */
-int
-backend_monitoring_state_get(clixon_handle h,
-                             yang_stmt    *yspec,
-                             char         *xpath,
-                             cvec         *nsc,
-                             cxobj       **xret,
-                             cxobj       **xerr)
-{
-    int                  retval = -1;
-    cbuf                *cb = NULL;
-    struct client_entry *ce;
-    char                 timestr[28];
-    int                  ret;
-
-    if ((cb = cbuf_new()) ==NULL){
-        clixon_err(OE_XML, errno, "cbuf_new");
-        goto done;
-    }
-    cprintf(cb, "<netconf-state xmlns=\"%s\">", NETCONF_MONITORING_NAMESPACE);
-    cprintf(cb, "<sessions>");
-    for (ce = backend_client_list(h); ce; ce = ce->ce_next){
-        cprintf(cb, "<session>");
-        cprintf(cb, "<session-id>%u</session-id>", ce->ce_id);
-        if (ce->ce_transport == NULL){
-#ifdef NOTYET // XXX: too strict, race conditions in clixon_snmp
-            clixon_err(OE_XML, 0, "Mandatory element transport missing");
-            goto done;
-#else
-            cprintf(cb, "<transport xmlns:%s=\"%s\">cl:netconf</transport>",
-                    CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
-#endif
-        }
-        else
-            cprintf(cb, "<transport xmlns:%s=\"%s\">%s</transport>",
-                    CLIXON_LIB_PREFIX, CLIXON_LIB_NS,
-                    ce->ce_transport);
-        cprintf(cb, "<username>%s</username>", ce->ce_username);
-        if (ce->ce_source_host)
-            cprintf(cb, "<source-host>%s</source-host>", ce->ce_source_host);
-        if (ce->ce_time.tv_sec != 0){
-            if (time2str(&ce->ce_time, timestr, sizeof(timestr)) < 0){
-                clixon_err(OE_UNIX, errno, "time2str");
-                goto done;
-            }
-            cprintf(cb, "<login-time>%s</login-time>", timestr);
-        }
-        cprintf(cb, "<in-rpcs>%u</in-rpcs>", ce->ce_in_rpcs);
-        cprintf(cb, "<in-bad-rpcs>%u</in-bad-rpcs>", ce->ce_in_bad_rpcs);
-        cprintf(cb, "<out-rpc-errors>%u</out-rpc-errors>", ce->ce_out_rpc_errors);
-        cprintf(cb, "<out-notifications>%u</out-notifications>", ce->ce_out_notifications);
-        cprintf(cb, "</session>");
-    }
-    cprintf(cb, "</sessions>");
-    cprintf(cb, "</netconf-state>");
-    if ((ret = clixon_xml_parse_string(cbuf_get(cb), YB_MODULE, yspec, xret, xerr)) < 0)
-        goto done;
-    if (ret == 0)
-        goto fail;
-    retval = 1;
- done:
-    clixon_debug(CLIXON_DBG_BACKEND, "retval:%d", retval);
-    if (cb)
-        cbuf_free(cb);
-    return retval;
- fail:
-    retval = 0;
-    goto done;
 }
 
 /*! Remove client entry state
@@ -314,35 +244,30 @@ backend_monitoring_state_get(clixon_handle h,
  * @see backend_client_delete for actual deallocation of client entry struct
  */
 int
-backend_client_rm(clixon_handle        h,
-                  struct client_entry *ce)
+backend_client_rm(clixon_handle h,
+                  client_entry *ce)
 {
-    struct client_entry  *c;
-    struct client_entry  *c0;
-    struct client_entry **ce_prev;
-    uint32_t              myid = ce->ce_id;
-    yang_stmt            *yspec;
-    int                   retval = -1;
+    client_entry  *c;
+    client_entry  *c0;
+    client_entry **ce_prev;
+    uint32_t       myid = ce->ce_id;
+    yang_stmt     *yspec;
 
     /* If the confirmed-commit feature is enabled, rollback any ephemeral commit originated by this client */
-    if ((yspec = clicon_dbspec_yang(h)) == NULL) {
-        clixon_err(OE_YANG, ENOENT, "No yang spec");
-        goto done;
-    }
-    if (if_feature(yspec, "ietf-netconf", "confirmed-commit")) {
-        if (confirmed_commit_state_get(h) == EPHEMERAL) {
-            /* See if this client is the origin */
-            clixon_debug(CLIXON_DBG_BACKEND, "session_id: %u, confirmed_commit.session_id: %u", ce->ce_id, confirmed_commit_session_id_get(h));
-
-            if (myid == confirmed_commit_session_id_get(h)) {
-                clixon_debug(CLIXON_DBG_BACKEND, "ok, rolling back");
-                clixon_log(h, LOG_NOTICE, "a client with an active ephemeral confirmed-commit has disconnected; rolling back");
-
-                /* do_rollback errors are logged internally and there is no client to report errors to, so errors are
-                 * ignored here.
-                 */
-                cancel_rollback_event(h);
-                do_rollback(h, NULL);
+    if ((yspec = clicon_dbspec_yang(h)) != NULL) {
+        if (if_feature(h, "ietf-netconf", "confirmed-commit")) {
+            if (confirmed_commit_state_get(h) == EPHEMERAL) {
+                /* See if this client is the origin */
+                clixon_debug(CLIXON_DBG_BACKEND, "session_id: %u, confirmed_commit.session_id: %u", ce->ce_id, confirmed_commit_session_id_get(h));
+                if (myid == confirmed_commit_session_id_get(h)) {
+                    clixon_debug(CLIXON_DBG_BACKEND, "ok, rolling back");
+                    clixon_log(h, LOG_NOTICE, "a client with an active ephemeral confirmed-commit has disconnected; rolling back");
+                    /* do_rollback errors are logged internally and there is no client to report errors to, so errors are
+                     * ignored here.
+                     */
+                    cancel_rollback_event(h);
+                    do_rollback(h, NULL);
+                }
             }
         }
     }
@@ -358,98 +283,19 @@ backend_client_rm(clixon_handle        h,
                 clixon_event_unreg_fd(ce->ce_s, from_client);
                 close(ce->ce_s);
                 ce->ce_s = 0;
-                if (release_all_dbs(h, ce->ce_id) < 0)
-                    return -1;
             }
             break;
         }
         ce_prev = &c->ce_next;
     }
-    retval = backend_client_delete(h, ce); /* actually purge it */
- done:
-    return retval;
-}
-
-/*! Get clixon per datastore stats
- *
- * @param[in]     h       Clixon handle
- * @param[in]     dbname  Datastore name
- * @param[in,out] cb      Cligen buf
- * @retval        0       OK
- * @retval       -1       Error
- */
-static int
-clixon_stats_datastore_get(clixon_handle h,
-                           char         *dbname,
-                           cbuf         *cb)
-{
-    int       retval = -1;
-    cxobj    *xt = NULL; /* should not be freed */
-    uint64_t  nr = 0;
-    size_t    sz = 0;
-    cxobj    *xn = NULL;
-    int       ret;
-
-    clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "%s", dbname);
-    /* This is the db cache */
-    if ((xt = xmldb_cache_get(h, dbname)) == NULL){
-        /* Trigger cache if no exist (trick to ensure cache is present) */
-        if ((ret = xmldb_get0(h, dbname, YB_MODULE, NULL, "/", 1, 0, &xn, NULL, NULL)) < 0)
-            //goto done;
-            goto ok;
-        if (ret == 0)
-            goto ok;
-        xt = xmldb_cache_get(h, dbname);
-    }
-    if (xt != NULL){
-        if (xml_stats(xt, &nr, &sz) < 0)
-            goto done;
-        cprintf(cb, "<datastore><name>%s</name><nr>%" PRIu64 "</nr>"
-                "<size>%zu</size></datastore>",
-                dbname, nr, sz);
-    }
- ok:
-    retval = 0;
- done:
-    if (xn)
-        xml_free(xn);
-    return retval;
-}
-
-/*! Get clixon per yang-spec stats
- *
- * @param[in]     h       Clixon handle
- * @param[in]     dbname  Datastore name
- * @param[in,out] cb      Cligen buf
- * @retval        0       OK
- * @retval       -1       Error
- */
-static int
-clixon_stats_module_get(clixon_handle h,
-                        yang_stmt    *ys,
-                        cbuf         *cb)
-{
-    int       retval = -1;
-    uint64_t  nr = 0;
-    size_t    sz = 0;
-    cxobj    *xn = NULL;
-
-    if (ys == NULL)
-        return 0;
-    if (yang_stats(ys, 0, &nr, &sz) < 0)
-        goto done;
-    cprintf(cb, "<nr>%" PRIu64 "</nr><size>%zu</size>", nr, sz);
-    retval = 0;
- done:
-    if (xn)
-        xml_free(xn);
-    return retval;
+    return backend_client_delete(h, ce); /* actually purge it */
 }
 
 /*! Do lock checks and lock
 
  * @param[in]  h     Clixon handle
  * @param[out] cbret Return xml tree, eg <rpc-reply>..., <rpc-error..
+ * @param[in]  id    Client id
  * @param[in]  db    Datastore
  * @retval     1     OK
  * @retval     0     Failed
@@ -459,17 +305,19 @@ static int
 do_lock(clixon_handle h,
         cbuf         *cbret,
         uint32_t      id,
-         char        *db)
+        db_elmnt     *de)
 {
     int        retval = -1;
     uint32_t   otherid;
     cbuf      *cbx = NULL; /* Assist cbuf */
     yang_stmt *yspec;
+    char      *db;
 
     if ((yspec = clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_YANG, ENOENT, "No yang spec");
         goto done;
     }
+    db = xmldb_name_get(de);
     if ((cbx = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
@@ -477,21 +325,24 @@ do_lock(clixon_handle h,
     /* 2) The target configuration is <candidate>, it has already been modified, and
      *    these changes have not been committed or rolled back.
      */
-    if (strcmp(db, "candidate") == 0 &&
-        xmldb_modified_get(h, db)){
-        if (netconf_lock_denied(cbret, "<session-id>0</session-id>",
-                                "Operation failed, candidate has already been modified and the changes have not been committed or rolled back (RFC 6241 7.5)") < 0)
-            goto done;
-        goto failed;
+    if (xmldb_candidate_get(de)) {
+        if (xmldb_exists(h, db) &&
+            xmldb_modified_get(de)){
+            if (netconf_lock_denied(cbret, "<session-id>0</session-id>",
+                                    "Operation failed, candidate has already been modified and the changes have not been committed or rolled back (RFC 6241 7.5)") < 0)
+                goto done;
+            goto failed;
+        }
     }
     /* 3) The target configuration is <running>, and another NETCONF
      *    session has an ongoing confirmed commit
      */
     if (strcmp(db, "running") == 0 &&
-        if_feature(yspec, "ietf-netconf", "confirmed-commit") &&
+        if_feature(h, "ietf-netconf", "confirmed-commit") &&
         confirmed_commit_state_get(h) != INACTIVE){
         if ((otherid = confirmed_commit_session_id_get(h)) != 0){
             cprintf(cbx, "<session-id>%u</session-id>", otherid);
+            cprintf(cbx, "<db>running</db>");
             if (netconf_lock_denied(cbret, cbuf_get(cbx),
                                     "Operation failed, another session has an ongoing confirmed commit") < 0)
                 goto done;
@@ -500,6 +351,13 @@ do_lock(clixon_handle h,
     }
     if (xmldb_lock(h, db, id) < 0)
         goto done;
+    if (xmldb_candidate_get(de)) {
+        /* Add system-only config to candidate cache */
+        if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")){
+            if (system_only_data_add(h, db) < 0)
+                goto done;
+        }
+    }
     /* user callback */
     if (clixon_plugin_lockdb_all(h, db, 1, id) < 0)
         goto done;
@@ -516,8 +374,8 @@ do_lock(clixon_handle h,
 /*! Loads all or part of a specified configuration to target configuration
  * 
  * @param[in]  h       Clixon handle 
- * @param[in]  xn      Request: <rpc><xn></rpc> 
- * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error.. 
+ * @param[in]  xe      Request: <rpc><xn></rpc>
+ * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
  * @param[in]  arg     client-entry
  * @param[in]  regarg  User argument given at rpc_callback_register() 
  * @retval     0       OK
@@ -533,41 +391,42 @@ do_lock(clixon_handle h,
  */
 static int
 from_client_edit_config(clixon_handle h,
-                        cxobj        *xn,
+                        cxobj        *xe,
                         cbuf         *cbret,
                         void         *arg,
                         void         *regarg)
 {
-    int                 retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    uint32_t            myid = ce->ce_id;
-    uint32_t            iddb;
-    char               *target;
-    cxobj              *xc;
-    cxobj              *x;
-    enum operation_type operation = OP_MERGE;
-    int                 non_config = 0;
-    yang_stmt          *yspec;
-    cbuf               *cbx = NULL; /* Assist cbuf */
-    int                 ret;
-    char               *username;
-    cxobj              *xret = NULL;
-    char               *attr;
-    int                 autocommit = 0;
-    char               *val = NULL;
-    cvec               *nsc = NULL;
-    char               *prefix = NULL;
+    int                  retval = -1;
+    client_entry        *ce = (client_entry *)arg;
+    uint32_t             myid = ce->ce_id;
+    uint32_t             iddb;
+    char                *target = NULL;
+    cxobj               *xc;
+    cxobj               *x;
+    enum operation_type  operation = OP_MERGE;
+    int                  non_config = 0;
+    yang_stmt           *yspec;
+    cbuf                *cbx = NULL; /* Assist cbuf */
+    char                *username;
+    cxobj               *xret = NULL;
+    char                *attr;
+    int                  autocommit = 0;
+    char                *val = NULL;
+    cvec                *nsc = NULL;
+    char                *prefix = NULL;
+    db_elmnt            *de = NULL;
+    int                  ret;
 
     username = clicon_username_get(h);
     if ((yspec =  clicon_dbspec_yang(h)) == NULL){
-        clixon_err(OE_YANG, ENOENT, "No yang spec9");
+        clixon_err(OE_YANG, ENOENT, "No yang spec");
         goto done;
     }
-    if ((target = netconf_db_find(xn, "target")) == NULL){
-        if (netconf_missing_element(cbret, "protocol", "target", NULL) < 0)
-            goto done;
+    if ((ret = xmldb_netconf_name_find(h, xe, "target", ce, 1, &de, cbret)) < 0)
+        goto done;
+    if (ret == 0)
         goto ok;
-    }
+    target = xmldb_name_get(de);
     if ((cbx = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
@@ -576,27 +435,37 @@ from_client_edit_config(clixon_handle h,
     iddb = xmldb_islocked(h, target);
     if (iddb && myid != iddb){
         cprintf(cbx, "<session-id>%u</session-id>", iddb);
+        cprintf(cbx, "<db>%s</db>", target);
         if (netconf_lock_denied(cbret, cbuf_get(cbx), "Operation failed, lock is already held") < 0)
             goto done;
         goto ok;
     }
-    if (clicon_option_bool(h, "CLICON_AUTOLOCK")){
-        if ((ret = do_lock(h, cbret, myid, target)) < 0)
+    /* Here iddb is =0 (not locked) or locked by this process =myid */
+    if (iddb == 0 && clicon_option_bool(h, "CLICON_AUTOLOCK") &&
+        xmldb_candidate_get(de)){
+        if ((ret = do_lock(h, cbret, myid, de)) < 0)
             goto done;
         if (ret == 0)
             goto ok;
     }
-    if (xml_nsctx_node(xn, &nsc) < 0)
+    if (xmldb_candidate_get(de)) {
+        /* Add system-only config to candidate cache */
+        if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")){
+            if (system_only_data_add(h, target) < 0)
+                goto done;
+        }
+    }
+    if (xml_nsctx_node(xe, &nsc) < 0)
         goto done;
     /* Get prefix of netconf base namespace in the incoming message */
     if (xml_nsctx_get_prefix(nsc, NETCONF_BASE_NAMESPACE, &prefix) == 0){
         cprintf(cbx, "No appropriate prefix exists for: %s", NETCONF_BASE_NAMESPACE);
-        if (netconf_unknown_namespace(cbret, "protocol", xml_name(xn), cbuf_get(cbx)) < 0)
+        if (netconf_unknown_namespace(cbret, "protocol", xml_name(xe), cbuf_get(cbx)) < 0)
             goto done;
         goto ok;
     }
     /* Get default-operation element */
-    if ((x = xpath_first(xn, nsc, "%s%sdefault-operation", prefix?prefix:"", prefix?":":"")) != NULL){
+    if ((x = xpath_first(xe, nsc, "%s%sdefault-operation", prefix?prefix:"", prefix?":":"")) != NULL){
         if (xml_operation(xml_body(x), &operation) < 0){
             if (netconf_invalid_value(cbret, "protocol", "Wrong operation")< 0)
                 goto done;
@@ -604,7 +473,7 @@ from_client_edit_config(clixon_handle h,
         }
     }
     /* Get config element */
-    if ((xc = xpath_first(xn, nsc, "%s%s%s",
+    if ((xc = xpath_first(xe, nsc, "%s%s%s",
                           prefix?prefix:"",
                           prefix?":":"",
                           NETCONF_INPUT_CONFIG)) == NULL){
@@ -620,10 +489,10 @@ from_client_edit_config(clixon_handle h,
     /* Populate XML with Yang spec. Binding is done in from_client_msg only frm an RPC perspective,
      * where <config> is ANYDATA
      */
-    if ((ret = xml_bind_yang(h, xc, YB_MODULE, yspec, &xret)) < 0)
+    if ((ret = xml_bind_yang(h, xc, YB_MODULE, yspec, 0, &xret)) < 0)
         goto done;
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto ok;
     }
@@ -631,7 +500,7 @@ from_client_edit_config(clixon_handle h,
     if ((ret = xml_non_config_data(xc, &xret)) < 0)
         goto done;
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto ok;
     }
@@ -644,34 +513,47 @@ from_client_edit_config(clixon_handle h,
      */
     if ((ret = xml_yang_validate_minmax(xc, 1, &xret)) < 0)
         goto done;
-    /* Disable duplicate check in NETCONF messages.*/
-    if (clicon_option_bool(h, "CLICON_NETCONF_DUPLICATE_ALLOW"))
-        ;
-    else if (ret == 1 && (ret = xml_yang_validate_unique_recurse(xc, &xret)) < 0)
-        goto done;
-    /* xmldb_put (difflist handling) requires list keys */
-    if (ret == 1 && (ret = xml_yang_validate_list_key_only(xc, &xret)) < 0)
-        goto done;
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto ok;
     }
-    /* Cant do this earlier since we dont have a yang spec to
-     * the upper part of the tree, until we get the "config" tree.
-     */
+    /* Must do before duplicate check,
+     * should probably be done before minmax check above */
     if (xml_sort_recurse(xc) < 0)
         goto done;
+    /* Disable duplicate check in NETCONF messages. */
+    if (clicon_option_bool(h, "CLICON_NETCONF_DUPLICATE_ALLOW")){
+        if ((ret = xml_duplicate_detect(xc, 1, NULL)) < 0)
+            goto done;
+    }
+    else {
+        if ((ret = xml_duplicate_detect(xc, 0, &xret)) < 0)
+            goto done;
+    }
+    if (ret == 0){
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
+            goto done;
+        goto ok;
+    }
+    /* xmldb_put (difflist handling) requires list keys */
+    if ((ret = xml_yang_validate_list_key_only(xc, &xret)) < 0)
+        goto done;
+    if (ret == 0){
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
+            goto done;
+        goto ok;
+    }
     if ((ret = xmldb_put(h, target, operation, xc, username, cbret)) < 0){
-        if (netconf_operation_failed(cbret, "protocol", clixon_err_reason())< 0)
+        if (netconf_operation_failed(cbret, "protocol", "%s", clixon_err_reason())< 0)
             goto done;
         goto ok;
     }
     if (ret == 0)
         goto ok;
-    xmldb_modified_set(h, target, 1); /* mark as dirty */
+    xmldb_modified_set(de, 1); /* mark as dirty */
     /* Clixon extension: autocommit */
-    if ((attr = xml_find_value(xn, "autocommit")) != NULL &&
+    if ((attr = xml_find_value(xe, "autocommit")) != NULL &&
         strcmp(attr,"true") == 0)
         autocommit = 1;
     /* If autocommit option is set or requested by client */
@@ -689,7 +571,7 @@ from_client_edit_config(clixon_handle h,
          *              then the RESTCONF edit operation MUST fail with a "409 Conflict"
          *              status-line.  The error-tag "in-use" is used in this case.
          */
-        if (if_feature(yspec, "ietf-netconf", "confirmed-commit")) {
+        if (if_feature(h, "ietf-netconf", "confirmed-commit")) {
             switch (confirmed_commit_state_get(h)){
             case INACTIVE:
                 break;
@@ -704,26 +586,35 @@ from_client_edit_config(clixon_handle h,
                 break;
             }
         }
-        if ((ret = candidate_commit(h, NULL, "candidate", myid, 0, cbret)) < 0){ /* Assume validation fail, nofatal */
-            if (netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+        if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")) {
+            /* First step, rebase private candidate with running */
+            if ((ret = backend_update(h, ce->ce_id, de, cbret)) < 0)
                 goto done;
-            xmldb_copy(h, "running", "candidate");
+            if (ret == 0)
+                goto ok;
+        }
+        if ((ret = candidate_commit(h, NULL, target, myid, 0, cbret)) < 0){ /* Assume validation fail, nofatal */
+            if (clixon_plugin_report_err(h, cbret) < 0)
+                goto done;
+            xmldb_copy(h, "running", target);
             goto ok;
         }
         if (ret == 0){ /* discard */
-            if (xmldb_copy(h, "running", "candidate") < 0){
-                if (netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+            if (xmldb_copy(h, "running", target) < 0){
+                if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
                     goto done;
                 goto ok;
             }
             goto ok;
         }
+        if (xmldb_post_commit(h, ce->ce_id) < 0)
+            goto done;
     }
     /* Clixon extension: copy */
-    if ((attr = xml_find_value(xn, "copystartup")) != NULL &&
-        strcmp(attr,"true") == 0){
+    if ((attr = xml_find_value(xe, "copystartup")) != NULL &&
+        strcmp(attr, "true") == 0){
         if (xmldb_copy(h, "running", "startup") < 0){
-            if (netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+            if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
                 goto done;
             goto ok;
         }
@@ -733,12 +624,23 @@ from_client_edit_config(clixon_handle h,
         goto done;
     }
     cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok", NETCONF_BASE_NAMESPACE);
+    // Set in text_modify
     if (clicon_data_get(h, "objectexisted", &val) == 0)
         cprintf(cbret, " %s:objectexisted=\"%s\" xmlns:%s=\"%s\"",
                 CLIXON_LIB_PREFIX, val,
                 CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
     cprintf(cbret, "/></rpc-reply>");
  ok:
+    /* Unwind auto-lock if no changes made, ie put deny */
+    if (de &&
+        xmldb_modified_get(de) == 0 &&
+        clicon_option_bool(h, "CLICON_AUTOLOCK") &&
+        xmldb_islocked(h, target) == myid){
+        xmldb_unlock(h, target);
+        /* user callback */
+        if (clixon_plugin_lockdb_all(h, target, 0, myid) < 0)
+            goto done;
+    }
     retval = 0;
  done:
     if (nsc)
@@ -772,40 +674,45 @@ from_client_copy_config(clixon_handle h,
                         void         *arg,
                         void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    char                *source;
-    char                *target;
-    uint32_t             iddb;
-    uint32_t             myid = ce->ce_id;
-    cbuf                *cbx = NULL; /* Assist cbuf */
-    cbuf                *cbmsg = NULL;
-    int                  ret;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    char         *source;
+    char         *target;
+    uint32_t      iddb;
+    uint32_t      myid = ce->ce_id;
+    cbuf         *cbx = NULL; /* Assist cbuf */
+    cbuf         *cbmsg = NULL;
+    db_elmnt     *detarget = NULL;
+    db_elmnt     *desrc = NULL;
+    int           ret;
 
-    if ((source = netconf_db_find(xe, "source")) == NULL){
-        if (netconf_missing_element(cbret, "protocol", "source", NULL) < 0)
-            goto done;
-        goto ok;
-    }
-    if ((cbx = cbuf_new()) == NULL){
-        clixon_err(OE_XML, errno, "cbuf_new");
+    if ((ret = xmldb_netconf_name_find(h, xe, "target", ce, 1, &detarget, cbret)) < 0)
         goto done;
-    }
-    if ((target = netconf_db_find(xe, "target")) == NULL){
-        if (netconf_missing_element(cbret, "protocol", "target", NULL) < 0)
-            goto done;
+    if (ret == 0)
         goto ok;
-    }
+    target = xmldb_name_get(detarget);
+    if ((ret = xmldb_netconf_name_find(h, xe, "source", ce, 0, &desrc, cbret)) < 0)
+        goto done;
+    if (ret == 0)
+        goto ok;
+    source = xmldb_name_get(desrc);
     /* Check if target locked by other client */
     iddb = xmldb_islocked(h, target);
     if (iddb && myid != iddb){
+        if ((cbx = cbuf_new()) == NULL){
+            clixon_err(OE_XML, errno, "cbuf_new");
+            goto done;
+        }
         cprintf(cbx, "<session-id>%u</session-id>", iddb);
+        cprintf(cbx, "<db>%s</db>", target);
         if (netconf_lock_denied(cbret, cbuf_get(cbx), "Copy failed, lock is already held") < 0)
             goto done;
         goto ok;
     }
-    if (clicon_option_bool(h, "CLICON_AUTOLOCK")){
-        if ((ret = do_lock(h, cbret, myid, target)) < 0)
+    /* Here iddb is =0 (not locked) or locked by this process =myid */
+    if (iddb == 0 && clicon_option_bool(h, "CLICON_AUTOLOCK") &&
+        xmldb_candidate_get(detarget)){
+        if ((ret = do_lock(h, cbret, myid, detarget)) < 0)
             goto done;
         if (ret == 0)
             goto ok;
@@ -816,11 +723,24 @@ from_client_copy_config(clixon_handle h,
             goto done;
         }
         cprintf(cbmsg, "Copy %s datastore to %s: %s", source, target, clixon_err_reason());
-        if (netconf_operation_failed(cbret, "application", cbuf_get(cbmsg))< 0)
+        if (netconf_operation_failed(cbret, "application", "%s", cbuf_get(cbmsg))< 0)
             goto done;
         goto ok;
     }
-    xmldb_modified_set(h, target, 1); /* mark as dirty */
+    if (xmldb_candidate_get(detarget)){
+        xmldb_modified_set(detarget, 1); /* mark as dirty */
+        /* Add system-only config to candidate */
+        if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")){
+            if (system_only_data_add(h, target) < 0)
+                goto done;
+        }
+    }
+    /* Remove system-only-config data from destination cache */
+    if (xmldb_candidate_get(desrc)){
+        if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")){
+            xmldb_clear(h, target);
+        }
+    }
     cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
  ok:
     retval = 0;
@@ -849,18 +769,24 @@ from_client_delete_config(clixon_handle h,
                           void         *arg,
                           void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    char                *target;
-    uint32_t             iddb;
-    uint32_t             myid = ce->ce_id;
-    cbuf                *cbx = NULL; /* Assist cbuf */
-    cbuf                *cbmsg = NULL;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    char         *target;
+    uint32_t      iddb;
+    uint32_t      myid = ce->ce_id;
+    cbuf         *cbx = NULL; /* Assist cbuf */
+    cbuf         *cbmsg = NULL;
+    db_elmnt     *de;
+    char         *db1 = NULL;
+    int           ret;
 
-    /* XXX should use prefix cf edit_config */
-    if ((target = netconf_db_find(xe, "target")) == NULL ||
-        strcmp(target, "running")==0){
-        if (netconf_missing_element(cbret, "protocol", "target", NULL) < 0)
+    if ((ret = xmldb_netconf_name_find(h, xe, "target", ce, 1, &de, cbret)) < 0)
+        goto done;
+    if (ret == 0)
+        goto ok;
+    target = xmldb_name_get(de);
+    if (strcmp(target, "running") == 0){
+        if (netconf_missing_element(cbret, "protocol", "target", "Target cannot be running in delete-config") < 0)
             goto done;
         goto ok;
     }
@@ -872,6 +798,7 @@ from_client_delete_config(clixon_handle h,
     iddb = xmldb_islocked(h, target);
     if (iddb && myid != iddb){
         cprintf(cbx, "<session-id>%u</session-id>", iddb);
+        cprintf(cbx, "<db>%s</db>", target);
         if (netconf_lock_denied(cbret, cbuf_get(cbx), "Operation failed, lock is already held") < 0)
             goto done;
         goto ok;
@@ -882,21 +809,36 @@ from_client_delete_config(clixon_handle h,
             goto done;
         }
         cprintf(cbmsg, "Delete %s datastore: %s", target, clixon_err_reason());
-        if (netconf_operation_failed(cbret, "protocol", cbuf_get(cbmsg))< 0)
+        if (netconf_operation_failed(cbret, "protocol", "%s", cbuf_get(cbmsg))< 0)
             goto done;
         goto ok;
     }
-    if (xmldb_create(h, target) < 0){
-        if ((cbmsg = cbuf_new()) == NULL){
-            clixon_err(OE_UNIX, errno, "cbuf_new");
+    if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE") &&
+        xmldb_candidate_get(de)){
+        /* deleting the private candidate will destroy the private candidate for
+           that session */
+        if (xmldb_candidate_find(h, "candidate-orig", ce->ce_id, NULL, &db1) < 0)
+            goto done;
+        if (db1 == NULL){
+            clixon_err(OE_DB, 0, "candidate-orig not found");
             goto done;
         }
-        cprintf(cbmsg, "Create %s datastore: %s", target, clixon_err_reason());
-        if (netconf_operation_failed(cbret, "protocol", cbuf_get(cbmsg))< 0)
+        if (xmldb_delete(h, db1) < 0)
             goto done;
-        goto ok;
     }
-    xmldb_modified_set(h, target, 1); /* mark as dirty */
+    else {
+        if (xmldb_create(h, target) < 0){
+            if ((cbmsg = cbuf_new()) == NULL){
+                clixon_err(OE_UNIX, errno, "cbuf_new");
+                goto done;
+            }
+            cprintf(cbmsg, "Create %s datastore: %s", target, clixon_err_reason());
+            if (netconf_operation_failed(cbret, "protocol", "%s", cbuf_get(cbmsg))< 0)
+                goto done;
+            goto ok;
+        }
+        xmldb_modified_set(de, 1); /* mark as dirty */
+    }
     cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
  ok:
     retval = 0;
@@ -925,19 +867,20 @@ from_client_lock(clixon_handle h,
                  void         *arg,
                  void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    uint32_t             id = ce->ce_id;
-    char                *db;
-    int                  ret;
-    cbuf                *cbx = NULL; /* Assist cbuf */
-    uint32_t             iddb;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    uint32_t      id = ce->ce_id;
+    char         *db;
+    cbuf         *cbx = NULL; /* Assist cbuf */
+    db_elmnt     *de;
+    uint32_t      iddb;
+    int           ret;
 
-    if ((db = netconf_db_find(xe, "target")) == NULL){
-        if (netconf_missing_element(cbret, "protocol", "target", NULL) < 0)
-            goto done;
+    if ((ret = xmldb_netconf_name_find(h, xe, "target", ce, 1, &de, cbret)) < 0)
+        goto done;
+    if (ret == 0)
         goto ok;
-    }
+    db = xmldb_name_get(de);
     if ((cbx = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
@@ -948,11 +891,16 @@ from_client_lock(clixon_handle h,
      */
     if ((iddb = xmldb_islocked(h, db)) != 0){
         cprintf(cbx, "<session-id>%u</session-id>", iddb);
+        cprintf(cbx, "<db>%s</db>", db);
         if (netconf_lock_denied(cbret, cbuf_get(cbx), "Operation failed, lock is already held") < 0)
             goto done;
         goto ok;
     }
-    if ((ret = do_lock(h, cbret, id, db)) < 0)
+    if ((de = xmldb_find(h, db)) == NULL){
+        clixon_err(OE_DB, 0, "DB not found %s", db);
+        goto done;
+    }
+    if ((ret = do_lock(h, cbret, id, de)) < 0)
         goto done;
     if (ret == 0)
         goto ok;
@@ -974,6 +922,10 @@ from_client_lock(clixon_handle h,
  * @param[in]  regarg  User argument given at rpc_callback_register()
  * @retval     0       OK
  * @retval    -1       Error
+ *
+ * RFC 6241, 8.3.5.2: To facilitate easy recovery, any outstanding changes are discarded when the
+ * lock is released, whether explicitly with the <unlock> operation or implicitly from session
+ * failure. (XXX This is not implemented)
  */
 static int
 from_client_unlock(clixon_handle h,
@@ -982,18 +934,20 @@ from_client_unlock(clixon_handle h,
                    void         *arg,
                    void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    uint32_t             id = ce->ce_id;
-    uint32_t             iddb; /* DBs lock, if any */
-    char                *db;
-    cbuf                *cbx = NULL; /* Assist cbuf */
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    uint32_t      id = ce->ce_id;
+    uint32_t      iddb; /* DBs lock, if any */
+    char         *db;
+    cbuf         *cbx = NULL; /* Assist cbuf */
+    db_elmnt     *de;
+    int           ret;
 
-    if ((db = netconf_db_find(xe, "target")) == NULL){
-        if (netconf_missing_element(cbret, "protocol", "target", NULL) < 0)
-            goto done;
+    if ((ret = xmldb_netconf_name_find(h, xe, "target", ce, 1, &de, cbret)) < 0)
+        goto done;
+    if (ret == 0)
         goto ok;
-    }
+    db = xmldb_name_get(de);
     if ((cbx = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
@@ -1006,6 +960,7 @@ from_client_unlock(clixon_handle h,
      */
     if (iddb == 0){
         cprintf(cbx, "<session-id>0</session-id>");
+        cprintf(cbx, "<db>%s</db>", db);
         if (netconf_lock_denied(cbret, cbuf_get(cbx), "Unlock failed, lock is not currently active") < 0)
             goto done;
         goto ok;
@@ -1015,6 +970,7 @@ from_client_unlock(clixon_handle h,
      */
     else if (iddb != id){
         cprintf(cbx, "<session-id>%u</session-id>", iddb);
+        cprintf(cbx, "<db>%s</db>", db);
         if (netconf_lock_denied(cbret, cbuf_get(cbx), "Unlock failed, lock held by other session") < 0)
             goto done;
         goto ok;
@@ -1052,10 +1008,10 @@ from_client_close_session(clixon_handle h,
                           void         *arg,
                           void         *regarg)
 {
-    struct client_entry *ce = (struct client_entry *)arg;
-    uint32_t             id = ce->ce_id;
+    client_entry *ce = (client_entry *)arg;
+    uint32_t      id = ce->ce_id;
 
-    if (release_all_dbs(h, id) < 0)
+    if (release_all_dbs(h, ce, id) < 0)
         return -1;
     stream_ss_delete_all(h, ce_event_cb, (void*)ce);
     cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
@@ -1079,13 +1035,14 @@ from_client_kill_session(clixon_handle h,
                          void         *arg,
                          void         *regarg)
 {
-    int                  retval = -1;
-    uint32_t             id; /* session id */
-    char                *str = NULL;
-    struct client_entry *ce;
-    cxobj               *x;
-    int                  ret;
-    char                *reason = NULL;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    client_entry *ce1;
+    uint32_t      id; /* session id */
+    char         *str = NULL;
+    cxobj        *x;
+    char         *reason = NULL;
+    int           ret;
 
     if ((x = xml_find(xe, "session-id")) == NULL ||
         (str = xml_find_value(x, "body")) == NULL){
@@ -1098,10 +1055,10 @@ from_client_kill_session(clixon_handle h,
     if (ret == 0)
         goto ok;
     /* may or may not be in active client list, probably not */
-    if ((ce = ce_find_byid(backend_client_list(h), id)) != NULL){
-        backend_client_rm(h, ce); /* Removes client struct */
+    if ((ce1 = backend_client_find(h, id)) != NULL){
+        backend_client_rm(h, ce1); /* Removes client struct */
     }
-    if (release_all_dbs(h, id) < 0)
+    if (release_all_dbs(h, ce, id) < 0)
         goto done;
     cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
  ok:
@@ -1137,19 +1094,20 @@ from_client_create_subscription(clixon_handle h,
                                 void         *arg,
                                 void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    char                *stream = "NETCONF";
-    cxobj               *x; /* Generic xml tree */
-    cxobj               *xfilter; /* Filter xml tree */
-    char                *ftype;
-    char                *starttime = NULL;
-    char                *stoptime = NULL;
-    char                *selector = NULL;
-    struct timeval       start;
-    struct timeval       stop;
-    cvec                *nsc = NULL;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    char          *stream = "NETCONF";
+    cxobj         *x; /* Generic xml tree */
+    cxobj         *xfilter; /* Filter xml tree */
+    char          *ftype;
+    char          *starttime = NULL;
+    char          *stoptime = NULL;
+    char          *selector = NULL;
+    struct timeval start;
+    struct timeval stop;
+    cvec          *nsc = NULL;
 
+    clixon_debug(CLIXON_DBG_STREAM, "");
     /* XXX should use prefix cf edit_config */
     if ((nsc = xml_nsctx_init(NULL, EVENT_RFC5277_NAMESPACE)) == NULL)
         goto done;
@@ -1248,7 +1206,7 @@ from_client_get_schema(clixon_handle h,
     cbuf       *cbyang = NULL;
     cbuf       *cbmsg = NULL;
     const char *filename;
-    int        inext;
+    int         inext;
 
     if ((yspec =  clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_YANG, ENOENT, "No yang spec");
@@ -1324,8 +1282,12 @@ from_client_get_schema(clixon_handle h,
         goto done;
     }
     if ((filename = yang_filename_get(ymatch)) != NULL){
+        if (clicon_option_bool(h, "CLICON_NETCONF_MONITORING_GETSCHEMA_CDATA"))
+            cprintf(cbyang, "<![CDATA[");
         if (clicon_file_cbuf(filename, cbyang) < 0)
             goto done;
+        if (clicon_option_bool(h, "CLICON_NETCONF_MONITORING_GETSCHEMA_CDATA"))
+            cprintf(cbyang, "]]>");
     }
     xml_chardata_cbuf_append(cbret, 0, cbuf_get(cbyang));
     cprintf(cbret, "</data></rpc-reply>");
@@ -1341,46 +1303,125 @@ from_client_get_schema(clixon_handle h,
     return retval;
 }
 
-/*! Set debug level.
+/*! Given two datastores and xpath, return diff in textual form
  *
- * @param[in]  h       Clixon handle
- * @param[in]  xe      Request: <rpc><xn></rpc>
- * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
- * @param[in]  arg     client-entry
- * @param[in]  regarg  User argument given at rpc_callback_register() 
- * @retval     0       OK
- * @retval    -1       Error
+ * @param[in]   h      Clixon handle
+ * @param[in]   xpath  XPath note
+ * @param[in]   db1    First datastore
+ * @param[in]   db2    Second datastore
+ * @param[out]  cbret  CLIgen buff with NETCONF reply
+ * @retval      0      OK
+ * @retval     -1      Error
  */
 static int
-from_client_debug(clixon_handle h,
-                  cxobj        *xe,
-                  cbuf         *cbret,
-                  void         *arg,
-                  void         *regarg)
+datastore_compare(clixon_handle h,
+                  char         *xpath,
+                  cvec         *nsc,
+                  db_elmnt     *de1,
+                  db_elmnt     *de2,
+                  cbuf         *cbret)
 {
-    int      retval = -1;
-    uint32_t level;
-    char    *valstr;
+    int        retval = -1;
+    char      *db1;
+    char      *db2;
+    cxobj     *xt1 = NULL;
+    cxobj     *xt2 = NULL;
+    cxobj     *x1;
+    cxobj     *x2;
+    cxobj     *xerr = NULL;
+    cxobj     *xdiff = NULL;
+    cxobj     *xpatch;
+    yang_stmt *yspec;
+    yang_stmt *ymod;
+    yang_stmt *yo = NULL;
+    int        ret;
 
-    if ((valstr = xml_find_body(xe, "level")) == NULL){
-        if (netconf_missing_element(cbret, "application", "level", NULL) < 0)
+    db1 = xmldb_name_get(de1);
+    db2 = xmldb_name_get(de2);
+    clixon_debug(CLIXON_DBG_XML, "%s %s %s", xpath, db1, db2);
+    yspec = clicon_dbspec_yang(h);
+    if ((ret = xmldb_get_cache(h, db1, &xt1, &xerr)) < 0)
+        goto done;
+    if (ret == 0){
+        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
             goto done;
         goto ok;
     }
-    level = atoi(valstr);
-
-    clixon_debug_init(h, level); /* 0: dont debug, 1:debug */
-    setlogmask(LOG_UPTO(level?LOG_DEBUG:LOG_INFO)); /* for syslog */
-    clixon_log(h, LOG_NOTICE, "%s debug:%d", __FUNCTION__, clixon_debug_get());
-    cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
+    if (clixon_xml_diff_nacm_read(h, xt1, xpath) < 0)
+        goto done;
+    if (xpath)
+        x1 = xpath_first(xt1, nsc, "%s", xpath);
+    else
+        x1 = xt1;
+    if ((ret = xmldb_get_cache(h, db2, &xt2, &xerr)) < 0)
+        goto done;
+    if (ret == 0){
+        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            goto done;
+        goto ok;
+    }
+    if (clixon_xml_diff_nacm_read(h, xt2, xpath) < 0)
+        goto done;
+    if (xpath){
+        x2 = xpath_first(xt2, nsc, "%s", xpath);
+    }
+    else
+        x2 = xt2;
+    if ((ret = clixon_xml_parse_va(YB_NONE, NULL, &xdiff, &xerr, "<differences xmlns=\"%s\"><yang-patch><patch-id>patch</patch-id><comment>diff between %s (source) and %s (target)</comment></yang-patch></differences>",
+            NETCONF_COMPARE_NAMESPACE, db1, db2)) < 0)
+        goto done;
+    if (ret == 0){
+        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            goto done;
+        goto ok;
+    }
+    /* Special trick to bind yang rpc, see xml_bind_yang_rpc_reply */
+    if ((ymod = yang_find_module_by_namespace(yspec, NETCONF_COMPARE_NAMESPACE)) == NULL){
+        clixon_err(OE_YANG, 0, "compare yang not found");
+        goto done;
+    }
+    if (yang_abs_schema_nodeid(ymod, "/compare/output", &yo) < 0)
+        goto done;
+    xml_spec_set(xdiff, yo);
+    if ((ret = xml_bind_yang(h, xdiff, YB_PARENT, NULL, 0, &xerr)) < 0)
+        goto done;
+    if (ret == 0){
+        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            goto done;
+        goto ok;
+    }
+    if (xml_rootchild(xdiff, 0, &xdiff) < 0)
+        goto done;
+    xpatch = xml_find_type(xdiff, NULL, "yang-patch", CX_ELMNT);
+    if (clixon_xml_diff2patch(x1, x2, 0x0, xpatch) < 0)
+        goto done;
+    if (xpath_first(xpatch, NULL, "edit") == NULL){
+        cprintf(cbret, "<rpc-reply xmlns=\"%s\"><no-matches xmlns=\"%s\"/></rpc-reply>",
+                NETCONF_BASE_NAMESPACE, NETCONF_COMPARE_NAMESPACE);
+    }
+    else {
+        cprintf(cbret, "<rpc-reply xmlns=\"%s\">", NETCONF_BASE_NAMESPACE);
+        if (clixon_xml2cbuf(cbret, xdiff, 0, 0, NULL, -1, 0) < 0)
+            goto done;
+        cprintf(cbret, "</rpc-reply>");
+    }
  ok:
     retval = 0;
  done:
+    if (xerr)
+        xml_free(xerr);
+    if (xdiff)
+        xml_free(xdiff);
     return retval;
 }
 
-/*! Check liveness of backend daemon,  just send a reply
+/*! NMDA datastore compare operation
  *
+ * Source is first db, Target is second.
+ * Changes are from source to target, so that if a node is in target but not in source,
+ * it is "created", and "removed" if it is in source but not in target.
+ * Typical use-case: source is running (old db) and target is candidate(new db),
+ * then add/remove makes sense as part of a commit operation.
  * @param[in]  h       Clixon handle
  * @param[in]  xe      Request: <rpc><xn></rpc>
  * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
@@ -1388,225 +1429,129 @@ from_client_debug(clixon_handle h,
  * @param[in]  regarg  User argument given at rpc_callback_register()
  * @retval     0       OK
  * @retval    -1       Error
+ * @see RFC 9144, ietf-nmda-compare.yang
  */
 static int
-from_client_ping(clixon_handle h,
-                 cxobj        *xe,
-                 cbuf         *cbret,
-                 void         *arg,
-                 void         *regarg)
+from_client_compare(clixon_handle h,
+                    cxobj        *xe,
+                    cbuf         *cbret,
+                    void         *arg,
+                    void         *regarg)
 {
-    cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
-    return 0;
-}
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    char         *db1;
+    char         *db2;
+    char         *id1 = NULL;
+    char         *id2 = NULL;
+    db_elmnt     *de1 = NULL;
+    db_elmnt     *de2 = NULL;
+    cxobj        *xpath_filter = NULL;
+    char         *xpath0;
+    char         *xpath1 = NULL;
+    char         *xpath = NULL;
+    cvec         *nsc = NULL;
 
-/*! Check liveness of backend daemon,  just send a reply
- *
- * @param[in]  h       Clixon handle
- * @param[in]  xe      Request: <rpc><xn></rpc>
- * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
- * @param[in]  arg     client-entry
- * @param[in]  regarg  User argument given at rpc_callback_register()
- * @retval     0       OK
- * @retval    -1       Error
- */
-static int
-from_client_stats(clixon_handle h,
-                  cxobj        *xe,
-                  cbuf         *cbret,
-                  void         *arg,
-                  void         *regarg)
-{
-    int        retval = -1;
-    uint64_t   nr;
-    char      *str;
-    int        modules = 0;
-    yang_stmt *yspec0;
-    yang_stmt *ymounts;
-    yang_stmt *ydomain;
-    yang_stmt *yspec;
-    yang_stmt *ymodule;
-    cxobj     *xt = NULL;
-    char      *domain;
-    int        inext;
-    int        inext2;
-    int        inext3;
-
-    if ((str = xml_find_body(xe, "modules")) != NULL)
-        modules = strcmp(str, "true") == 0;
-    yspec0 = clicon_dbspec_yang(h);
-    cprintf(cbret, "<rpc-reply xmlns=\"%s\">", NETCONF_BASE_NAMESPACE);
-    cprintf(cbret, "<global xmlns=\"%s\">", CLIXON_LIB_NS);
-    nr=0;
-    xml_stats_global(&nr);
-    cprintf(cbret, "<xmlnr>%" PRIu64 "</xmlnr>", nr);
-    nr=0;
-    yang_stats_global(&nr);
-    cprintf(cbret, "<yangnr>%" PRIu64 "</yangnr>", nr);
-    cprintf(cbret, "</global>");
-    cprintf(cbret, "<datastores xmlns=\"%s\">", CLIXON_LIB_NS);
-    if (clixon_stats_datastore_get(h, "running", cbret) < 0)
-        goto done;
-    if (clixon_stats_datastore_get(h, "candidate", cbret) < 0)
-        goto done;
-    if (if_feature(yspec0, "ietf-netconf", "startup"))
-	if (clixon_stats_datastore_get(h, "startup", cbret) < 0)
-	    goto done;
-    cprintf(cbret, "</datastores>");
-    if ((ymounts = clixon_yang_mounts_get(h)) == NULL){
-        clixon_err(OE_YANG, ENOENT, "Top-level yang mounts not found");
-        goto done;
-    }
-    cprintf(cbret, "<module-sets xmlns=\"%s\">", CLIXON_LIB_NS);
-    inext = 0;
-    while ((ydomain = yn_iter(ymounts, &inext)) != NULL) {
-        domain = yang_argument_get(ydomain);
-        /* per module-set, first configuration, then main dbspec, then mountpoints */
-        inext2 = 0;
-        while ((yspec = yn_iter(ydomain, &inext2)) != NULL) {
-            cprintf(cbret, "<module-set>");
-            cprintf(cbret, "<name>%s/%s</name>", domain, yang_argument_get(yspec));
-            if (clixon_stats_module_get(h, ydomain, cbret) < 0)
-                goto done;
-            if (modules){
-                inext3 = 0;
-                while ((ymodule = yn_iter(yspec, &inext3)) != NULL) {
-                    cprintf(cbret, "<module><name>%s</name>", yang_argument_get(ymodule));
-                    if (clixon_stats_module_get(h, ymodule, cbret) < 0)
-                        goto done;
-                    cprintf(cbret, "</module>");
-                }
-            }
-            cprintf(cbret, "</module-set>");
-        }
-    }
-    cprintf(cbret, "</module-sets>");
-    cprintf(cbret, "</rpc-reply>");
-    retval = 0;
- done:
-    if (xt)
-	xml_free(xt);
-    return retval;
-}
-
-/*! Request restart of specific plugins
- *
- * @param[in]  h       Clixon handle
- * @param[in]  xe      Request: <rpc><xn></rpc>
- * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
- * @param[in]  arg     client-entry
- * @param[in]  regarg  User argument given at rpc_callback_register()
- * @retval     0       OK
- * @retval    -1       Error
- */
-static int
-from_client_restart_plugin(clixon_handle h,
-                           cxobj        *xe,
-                           cbuf         *cbret,
-                           void         *arg,
-                           void         *regarg)
-{
-    int            retval = -1;
-    char          *name;
-    cxobj        **vec = NULL;
-    size_t         veclen;
-    int            i;
-    clixon_plugin_t *cp;
-    int            ret;
-
-    if (xpath_vec(xe, NULL, "plugin", &vec, &veclen) < 0)
-        goto done;
-    for (i=0; i<veclen; i++){
-        name = xml_body(vec[i]);
-        if ((cp = clixon_plugin_find(h, name)) == NULL){
-            if (netconf_bad_element(cbret, "application", "plugin", "No such plugin") < 0)
-                goto done;
-            goto ok;
-        }
-        if ((ret = from_client_restart_one(h, cp, cbret)) < 0)
+    if (xml_find(xe, "all") != NULL){
+        if (netconf_operation_not_supported(cbret, "application", "all not supported") < 0)
             goto done;
-        if (ret == 0)
-            goto ok; /* cbret set */
-   }
-    cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
+        goto ok;
+    }
+    if (xml_find(xe, "report-origin") != NULL){
+        if (netconf_operation_not_supported(cbret, "application", "report-origin not supported") < 0)
+            goto done;
+        goto ok;
+    }
+    if (xml_find(xe, "subtree-filter") != NULL){
+        if (netconf_operation_not_supported(cbret, "application", "subtree-filter not supported") < 0)
+            goto done;
+        goto ok;
+    }
+
+    /* Alt: see dsref handling in rpc_datastore_diff */
+    if ((db1 = xml_find_body(xe, "source")) == NULL){
+        if (netconf_missing_element(cbret, "protocol", "source", NULL) < 0)
+            goto done;
+    }
+    if (nodeid_split(db1, NULL, &id1) < 0)
+        goto done;
+    if (id1 == NULL){
+        if (netconf_invalid_value(cbret, "protocol", "missing source identifier") < 0)
+            goto done;
+    }
+    if (xmldb_find_create(h, id1, ce->ce_id, &de1, NULL) < 0)
+        goto done;
+    if ((db2 = xml_find_body(xe, "target")) == NULL){
+        if (netconf_missing_element(cbret, "protocol", "target", NULL) < 0)
+            goto done;
+    }
+    if (nodeid_split(db2, NULL, &id2) < 0)
+        goto done;
+    if (id2 == NULL){
+        if (netconf_invalid_value(cbret, "protocol", "missing target identifier") < 0)
+            goto done;
+    }
+    if (xmldb_find_create(h, id2, ce->ce_id, &de2, NULL) < 0)
+        goto done;
+    /* filter: subtree-filter or xpath-filter */
+    if ((xpath_filter = xml_find(xe, "xpath-filter")) != NULL){
+        if ((xpath0 = xml_body(xpath_filter)) != NULL){
+            if (xml_chardata_decode(&xpath1, "%s", xpath0) < 0)
+                goto done;
+            xpath = clixon_trim2(xpath1, " \n\t");
+        }
+        if (xml_nsctx_node(xpath_filter, &nsc) < 0)
+            goto done;
+    }
+    if (datastore_compare(h, xpath, nsc, de1, de2, cbret) < 0)
+        goto done;
  ok:
     retval = 0;
  done:
-    if (vec)
-        free(vec);
-    return retval;
-}
-
-/*! Control a specific process or daemon: start/stop, etc
- *
- * @param[in]  h       Clixon handle
- * @param[in]  xe      Request: <rpc><xn></rpc>
- * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
- * @param[in]  arg     client-entry
- * @param[in]  regarg  User argument given at rpc_callback_register()
- * @retval     0       OK
- * @retval    -1       Error
- */
-static int
-from_client_process_control(clixon_handle  h,
-                            cxobj         *xe,
-                            cbuf          *cbret,
-                            void          *arg,
-                            void          *regarg)
-{
-    int      retval = -1;
-    cxobj   *x;
-    char    *name = NULL;
-    char    *opstr = NULL;
-    proc_operation op = PROC_OP_NONE;
-
-    if ((x = xml_find_type(xe, NULL, "name", CX_ELMNT)) != NULL)
-        name = xml_body(x);
-    if ((x = xml_find_type(xe, NULL, "operation", CX_ELMNT)) != NULL){
-        opstr = xml_body(x);
-        op = clixon_process_op_str2int(opstr);
-    }
-    /* Make the actual process operation (with wrap function enabled) */
-    if (op == PROC_OP_STATUS){
-        if (clixon_process_status(h, name, cbret) < 0)
-            goto done;
-    }
-    else{
-        if (clixon_process_operation(h, name, op, 1) < 0)
-            goto done;
-        cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok xmlns=\"%s\"/></rpc-reply>",
-                NETCONF_BASE_NAMESPACE, CLIXON_LIB_NS);
-    }
-    retval = 0;
- done:
+    if (id1)
+        free(id1);
+    if (id2)
+        free(id2);
+    if (xpath1)
+        free(xpath1);
+    if (nsc)
+        cvec_free(nsc);
     return retval;
 }
 
 /*! Clixon hello to check liveness
  *
  * @param[in]  h       Clixon handle
- * @param[in]  x       Incoming XML of hello request
- * @param[in]  ce      Client entry (from)
- * @param[out] cbret   Hello reply
+ * @param[in]  xe      Request: <rpc><xn></rpc>
+ * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
+ * @param[in]  arg     client-entry
+ * @param[in]  regarg  User argument given at rpc_callback_register()
  * @retval     0       OK
  * @retval    -1       Error
+ * @note hello is not an RPC but uses rpc callback structure
  */
 static int
-from_client_hello(clixon_handle       h,
-                  cxobj               *x,
-                  struct client_entry *ce,
-                  cbuf                *cbret)
+from_client_hello(clixon_handle  h,
+                  cxobj         *xe,
+                  cbuf          *cbret,
+                  void          *arg,
+                  void          *regarg)
 {
-    int      retval = -1;
-    char    *val;
+    int           retval = -1;
+    char         *val;
+    client_entry *ce = (client_entry *)arg;
 
-    if ((val = xml_find_type_value(x, "cl", "transport", CX_ATTR)) != NULL){
+    if ((val = xml_find_type_value(xe, "cl", "transport", CX_ATTR)) != NULL){
+        if (ce->ce_transport)
+            free(ce->ce_transport);
         if ((ce->ce_transport = strdup(val)) == NULL){
             clixon_err(OE_UNIX, errno, "strdup");
             goto done;
         }
     }
-    if ((val = xml_find_type_value(x, "cl", "source-host", CX_ATTR)) != NULL){
+    if ((val = xml_find_type_value(xe, "cl", "source-host", CX_ATTR)) != NULL){
+        if (ce->ce_source_host)
+            free(ce->ce_source_host);
         if ((ce->ce_source_host = strdup(val)) == NULL){
             clixon_err(OE_UNIX, errno, "strdup");
             goto done;
@@ -1629,9 +1574,9 @@ from_client_hello(clixon_handle       h,
  *                   propagated back to client.
  */
 static int
-from_client_msg(clixon_handle        h,
-                struct client_entry *ce,
-                char                *msg)
+from_client_msg(clixon_handle h,
+                client_entry *ce,
+                char         *msg)
 {
     int                  retval = -1;
     cxobj               *xt = NULL;
@@ -1640,7 +1585,6 @@ from_client_msg(clixon_handle        h,
     char                *rpc = NULL;
     char                *module = NULL;
     cbuf                *cbret = NULL; /* return message */
-    int                  ret;
     char                *username;
     yang_stmt           *yspec;
     yang_stmt           *ye;
@@ -1651,12 +1595,15 @@ from_client_msg(clixon_handle        h,
     char                *rpcname;
     char                *rpcprefix;
     char                *namespace = NULL;
+    char                *msg_id = NULL;
     int                  nr = 0;
     cbuf                *cbce = NULL;
+    int                  ix;
+    int                  ret;
 
     clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "");
     yspec = clicon_dbspec_yang(h);
-    /* Return netconf message. Should be filled in by the dispatch(sub) functions 
+    /* Return netconf message. Should be filled in by the dispatch(sub) functions
      * as wither rpc-error or by positive response.
      */
     if ((cbret = cbuf_new()) == NULL){
@@ -1672,7 +1619,7 @@ from_client_msg(clixon_handle        h,
         goto reply;
     }
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto reply;
     }
@@ -1703,11 +1650,11 @@ from_client_msg(clixon_handle        h,
      */
     if (op_id != 0 && ce->ce_id != op_id && strcmp(rpcname, "create-subscription")){
         client_entry *ce0;
-        
+
         clixon_debug(CLIXON_DBG_BACKEND, "Warning: incoming session-id:%u does not match ce_id:%u on socket: %d", op_id, ce->ce_id, ce->ce_s);
         /* Copy transport from orig client-entry */
         if (ce->ce_transport == NULL &&
-            (ce0 = ce_find_byid(backend_client_list(h), op_id)) != NULL &&
+            (ce0 = backend_client_find(h, op_id)) != NULL &&
             ce0->ce_transport){
             if ((ce->ce_transport = strdup(ce0->ce_transport)) == NULL){
                 clixon_err(OE_UNIX, errno, "strdup");
@@ -1742,8 +1689,19 @@ from_client_msg(clixon_handle        h,
     if (strcmp(rpcname, "rpc") == 0){
     }
     else if (strcmp(rpcname, "hello") == 0){
-        if ((ret = from_client_hello(h, x, ce, cbret)) <0)
-            goto done;
+        if ((ret = rpc_callback_call(h, x, ce, &nr, cbret)) < 0){
+            if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
+                goto done;
+            clixon_log(h, LOG_NOTICE, "%s Error in rpc_callback_call: hello", __func__);
+            ce->ce_out_rpc_errors++;
+            netconf_monitoring_counter_inc(h, "in-bad-hellos");
+            goto reply; /* Dont quit here on user callbacks */
+        }
+        if (ret == 0){
+            ce->ce_out_rpc_errors++;
+            netconf_monitoring_counter_inc(h, "in-bad-hellos");
+            goto reply;
+        }
         goto reply;
     }
     else{
@@ -1765,7 +1723,7 @@ from_client_msg(clixon_handle        h,
         goto done;
     }
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         ce->ce_in_bad_rpcs++;
         netconf_monitoring_counter_inc(h, "in-bad-rpcs");
@@ -1773,12 +1731,14 @@ from_client_msg(clixon_handle        h,
     }
     ce->ce_in_rpcs++; /* Track all RPCs */
     netconf_monitoring_counter_inc(h, "in-rpcs");
+    /* Message-id for replies */
+    msg_id = xml_find_value(x, "message-id");
 
-    xe = NULL;
+    /* Username may be used by callbacks, etc */
     username = xml_find_value(x, "username");
-    /* May be used by callbacks, etc */
     clicon_username_set(h, username);
-    while ((xe = xml_child_each(x, xe, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xe = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
         rpc = xml_name(xe);
         if ((ye = xml_spec(xe)) == NULL){
             if (netconf_operation_not_supported(cbret, "protocol", rpc) < 0)
@@ -1797,10 +1757,11 @@ from_client_msg(clixon_handle        h,
         /* Pre-NACM access step */
         xnacm = NULL;
 
-        /* NACM intial pre- access control enforcements. Retval:
-         * 0: nacm declaration error
-         * 1: Use NACM validation and xnacm is set.
-         * 2: Permit, skip NACM
+        /* NACM initial pre- access control enforcements. Retval:
+         *  2: Failed on reading NACM from running, cbret has error
+         *  1: OK permitted.
+         *  0: OK but not validated. Need to do NACM step using xnacm
+         * -1: Error
          * Therefore, xnacm=NULL means no NACM checks needed.
          */
         if ((ret = nacm_access_pre(h, ce->ce_username, username, &xnacm, cbret)) < 0)
@@ -1813,6 +1774,11 @@ from_client_msg(clixon_handle        h,
             goto done;
         if (ret == 0){ /* Do NACM RPC validation */
             creds = clicon_nacm_credentials(h);
+            /* Verify NACM user:
+             * 1: Verified
+             * 0: Not verified
+             */
+            clixon_debug(CLIXON_DBG_NACM, "NACM check user:%s RPC:%s", username?username:"", rpc);
             if ((ret = verify_nacm_user(h, creds, ce->ce_username, username, rpc, cbret)) < 0)
                 goto done;
             if (ret == 0){ /* credentials fail */
@@ -1831,9 +1797,10 @@ from_client_msg(clixon_handle        h,
         }
         clixon_err_reset();
         if ((ret = rpc_callback_call(h, xe, ce, &nr, cbret)) < 0){
-            if (netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+            cbuf_reset(cbret);
+            if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
                 goto done;
-            clixon_log(h, LOG_NOTICE, "%s Error in rpc_callback_call:%s", __FUNCTION__, xml_name(xe));
+            clixon_log(h, LOG_NOTICE, "%s Error in rpc_callback_call:%s", __func__, xml_name(xe));
             ce->ce_out_rpc_errors++;
             netconf_monitoring_counter_inc(h, "out-rpc-errors");
             goto reply; /* Dont quit here on user callbacks */
@@ -1859,7 +1826,7 @@ from_client_msg(clixon_handle        h,
     } /* while */
  reply:
     if (cbuf_len(cbret) == 0)
-        if (netconf_operation_failed(cbret, "application",
+        if (netconf_operation_failed(cbret, "application", "%s",
                                      clixon_err_category()?clixon_err_reason():"unknown")< 0)
             goto done;
     // XXX    clixon_debug(CLIXON_DBG_MSG, "Reply:%s", cbuf_get(cbret));
@@ -1867,6 +1834,11 @@ from_client_msg(clixon_handle        h,
        parse errors */
     if (ce_client_descr(ce, &cbce) < 0)
         goto done;
+    /* Add local rpc and msgid here */
+    if (rpc)
+        cprintf(cbce, " r:%s", rpc);
+    if (msg_id)
+        cprintf(cbce, " m:%s", msg_id);
     if (send_msg_reply(ce->ce_s, cbuf_get(cbce), cbuf_get(cbret), cbuf_len(cbret)+1) < 0){
         switch (errno){
         case EPIPE:
@@ -1904,7 +1876,7 @@ from_client_msg(clixon_handle        h,
     /* Sanity: log if clixon_err() is not called ! */
     if (retval < 0 && clixon_err_category() < 0)
         clixon_log(h, LOG_NOTICE, "%s: Internal error: No clixon_err call on RPC error (message: %s)",
-                   __FUNCTION__, rpc?rpc:"");
+                   __func__, rpc?rpc:"");
     //    clixon_debug(CLIXON_DBG_BACKEND, "retval:%d", retval);
     return retval;// -1 here terminates backend
 }
@@ -1922,12 +1894,12 @@ int
 from_client(int   s,
             void* arg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    clixon_handle        h = ce->ce_handle;
-    int                  eof = 0;
-    cbuf                *cbce = NULL;
-    cbuf                *cb = NULL;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    clixon_handle h = ce->ce_handle;
+    int           eof = 0;
+    cbuf         *cbce = NULL;
+    cbuf         *cb = NULL;
 
     clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "");
     if (s != ce->ce_s){
@@ -1936,9 +1908,11 @@ from_client(int   s,
     }
     if (ce_client_descr(ce, &cbce) < 0)
         goto done;
-    if (clixon_msg_rcv11(s, cbuf_get(cbce), 0, &cb, &eof) < 0) /* XXX why not descr here? */
+    if (clixon_msg_rcv11(s, cbuf_get(cbce), 0, &cb, &eof) < 0)
         goto done;
     if (eof){
+        release_all_dbs(h, ce, ce->ce_id);
+        stream_ss_delete_all(h, ce_event_cb, (void*)ce);
         backend_client_rm(h, ce);
         netconf_monitoring_counter_inc(h, "dropped-sessions");
     }
@@ -1960,6 +1934,8 @@ from_client(int   s,
  * @retval     0     OK
  * @retval    -1     Error (fatal)
  * @see ietf-netconf@2011-06-01.yang 
+ * @see  rpc_callback_call  where invocation is made
+ * @see  backend_clixon_lib_init  where clixon-specific rpc:s are setup
  */
 int
 backend_rpc_init(clixon_handle h)
@@ -1967,6 +1943,9 @@ backend_rpc_init(clixon_handle h)
     int retval = -1;
 
     /* In backend_client.? RFC 6241 */
+    if (rpc_callback_register(h, from_client_hello, NULL,
+                      NETCONF_BASE_NAMESPACE, "hello") < 0)
+        goto done;
     if (rpc_callback_register(h, from_client_get_config, NULL,
                       NETCONF_BASE_NAMESPACE, "get-config") < 0)
         goto done;
@@ -1997,44 +1976,21 @@ backend_rpc_init(clixon_handle h)
     if (rpc_callback_register(h, action_callback_call, NULL,
                       YANG_XML_NAMESPACE, "action") < 0)
         goto done;
-    /* In backend_commit.? */
-    if (rpc_callback_register(h, from_client_commit, NULL,
-                      NETCONF_BASE_NAMESPACE, "commit") < 0)
-        goto done;
-    if (rpc_callback_register(h, from_client_discard_changes, NULL,
-                      NETCONF_BASE_NAMESPACE, "discard-changes") < 0)
-        goto done;
     /* if-feature confirmed-commit */
     if (rpc_callback_register(h, from_client_cancel_commit, NULL,
                       NETCONF_BASE_NAMESPACE, "cancel-commit") < 0)
-        goto done;
-    /* if-feature validate */
-    if (rpc_callback_register(h, from_client_validate, NULL,
-                      NETCONF_BASE_NAMESPACE, "validate") < 0)
         goto done;
     /* In backend_client.? RPC from RFC 5277 */
     if (rpc_callback_register(h, from_client_create_subscription, NULL,
                       EVENT_RFC5277_NAMESPACE, "create-subscription") < 0)
         goto done;
-    /* RFC 6022 */
+    /* RFC 6022: Netconf monitoring */
     if (rpc_callback_register(h, from_client_get_schema, NULL,
                       NETCONF_MONITORING_NAMESPACE, "get-schema") < 0)
         goto done;
-    /* Clixon RPC */
-    if (rpc_callback_register(h, from_client_debug, NULL,
-                              CLIXON_LIB_NS, "debug") < 0)
-        goto done;
-    if (rpc_callback_register(h, from_client_ping, NULL,
-                              CLIXON_LIB_NS, "ping") < 0)
-        goto done;
-    if (rpc_callback_register(h, from_client_stats, NULL,
-                              CLIXON_LIB_NS, "stats") < 0)
-        goto done;
-    if (rpc_callback_register(h, from_client_restart_plugin, NULL,
-                              CLIXON_LIB_NS, "restart-plugin") < 0)
-        goto done;
-    if (rpc_callback_register(h, from_client_process_control, NULL,
-                              CLIXON_LIB_NS, "process-control") < 0)
+    /* RFC 9144: ietf-nmda-compare */
+    if (rpc_callback_register(h, from_client_compare, NULL,
+                      NETCONF_COMPARE_NAMESPACE, "compare") < 0)
         goto done;
     retval =0;
  done:

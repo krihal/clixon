@@ -120,7 +120,7 @@
 
 #include "clixon_queue.h"
 #include "clixon_hash.h"
-#include "clixon_handle.h"    
+#include "clixon_handle.h"
 #include "clixon_yang.h"
 #include "clixon_xml.h"
 #include "clixon_err.h"
@@ -251,27 +251,19 @@ xp_primary_function(clixon_xpath_yacc *xpy,
     }
     fn = ret;
     switch (fn){
-    case XPATHFN_RE_MATCH:  /* Group of NOT IMPLEMENTED xpath functions */
-    case XPATHFN_ENUM_VALUE:
+    case XPATHFN_ENUM_VALUE: /* Group of NOT IMPLEMENTED xpath functions */
     case XPATHFN_LAST:
     case XPATHFN_ID:
-    case XPATHFN_LOCAL_NAME:
     case XPATHFN_NAMESPACE_URI:
-    case XPATHFN_STRING:
-    case XPATHFN_CONCAT:
-    case XPATHFN_STARTS_WITH:
-    case XPATHFN_SUBSTRING_BEFORE:
-    case XPATHFN_SUBSTRING_AFTER:
-    case XPATHFN_SUBSTRING:
-    case XPATHFN_STRING_LENGTH:
     case XPATHFN_NORMALIZE_SPACE:
-    case XPATHFN_TRANSLATE:
     case XPATHFN_LANG:
-    case XPATHFN_NUMBER:
     case XPATHFN_SUM:
     case XPATHFN_FLOOR:
     case XPATHFN_CEILING:
     case XPATHFN_ROUND:
+#ifdef XPATH_FUNCTION_NYI_IGNORE
+        fn = XPATHFN_TRUE;
+#else
         if ((cb = cbuf_new()) == NULL){
             clixon_err(OE_XML, errno, "cbuf_new");
             goto done;
@@ -279,20 +271,32 @@ xp_primary_function(clixon_xpath_yacc *xpy,
         cprintf(cb, "XPath function \"%s\" is not implemented", name);
         clixon_xpath_parseerror(xpy, cbuf_get(cb));
         goto done;
+#endif
         break;
-    case XPATHFN_CURRENT:  /* Group of implemented xpath functions */
+    case XPATHFN_RE_MATCH:  /* Group of implemented xpath functions */
+    case XPATHFN_CURRENT:
     case XPATHFN_DEREF:
     case XPATHFN_DERIVED_FROM:
     case XPATHFN_BIT_IS_SET:
     case XPATHFN_DERIVED_FROM_OR_SELF:
     case XPATHFN_POSITION:
     case XPATHFN_COUNT:
+    case XPATHFN_LOCAL_NAME:
     case XPATHFN_NAME:
+    case XPATHFN_STRING:
+    case XPATHFN_CONCAT:
+    case XPATHFN_STARTS_WITH:
     case XPATHFN_CONTAINS:
+    case XPATHFN_SUBSTRING_BEFORE:
+    case XPATHFN_SUBSTRING_AFTER:
+    case XPATHFN_SUBSTRING:
+    case XPATHFN_STRING_LENGTH:
+    case XPATHFN_TRANSLATE:
     case XPATHFN_BOOLEAN:
     case XPATHFN_NOT:
     case XPATHFN_TRUE:
     case XPATHFN_FALSE:
+    case XPATHFN_NUMBER:
         break;
     default:
         if ((cb = cbuf_new()) == NULL){
@@ -567,6 +571,4 @@ string      : string CHARS  {
             | CHARS         { _PARSE_DEBUG("string-> "); }
             ;
 
-
 %%
-

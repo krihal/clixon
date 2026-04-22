@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -35,27 +35,29 @@
 
  *
  * Client-side functions for clicon_proto protocol
- * Historically this code was part of the clicon_cli application. But
- * it should (is?) be general enough to be used by other applications.
+ * Not strict delimiter between these functions and the ones in
+ * clixon_proto.[ch], but these are "higher level"
  */
 
 #ifndef _CLIXON_PROTO_CLIENT_H_
 #define _CLIXON_PROTO_CLIENT_H_
 
-int clicon_rpc_connect(clixon_handle h, int *sock0);
-int clicon_rpc_msg(clixon_handle h, struct clicon_msg *msg, cxobj **xret0);
-int clicon_rpc_msg_persistent(clixon_handle h, struct clicon_msg *msg, cxobj **xret0, int *sock0);
+/* Forward declaration: avoid including clixon_nacm.h from this header */
+struct nacm_autocli_filter;
+typedef struct nacm_autocli_filter nacm_autocli_filter_t;
+
+int clicon_rpc_msg(clixon_handle h, cbuf *cbsend, cxobj **xret0);
+int clicon_rpc_msg_persistent(clixon_handle h, cbuf *cbsend, cxobj **xret0, int *sock0);
 int clicon_rpc_netconf(clixon_handle h, char *xmlst, cxobj **xret, int *sp);
 int clicon_rpc_netconf_xml(clixon_handle h, cxobj *xml, cxobj **xret, int *sp);
-int clicon_rpc_get_config(clixon_handle h, char *username, char *db, char *xpath, cvec *nsc, char *defaults, cxobj **xret);
+int clixon_rpc_get_config1(clixon_handle h, char *username, char *db, char *xpath, cvec *nsc, char *defaults, yang_bind yb ,cxobj **xret);
 int clicon_rpc_edit_config(clixon_handle h, char *db, enum operation_type op,
                            char *xml);
 int clicon_rpc_copy_config(clixon_handle h, char *db1, char *db2);
 int clicon_rpc_delete_config(clixon_handle h, char *db);
 int clicon_rpc_lock(clixon_handle h, char *db);
 int clicon_rpc_unlock(clixon_handle h, char *db);
-int clicon_rpc_get2(clixon_handle h, char *xpath, cvec *nsc, netconf_content content, int32_t depth, char *defaults, int bind, cxobj **xret);
-int clicon_rpc_get(clixon_handle h, char *xpath, cvec *nsc, netconf_content content, int32_t depth, char *defaults, cxobj **xret);
+int clixon_rpc_get1(clixon_handle h, char *xpath, cvec *nsc, netconf_content content, int32_t depth, char *defaults, yang_bind yb, cxobj **xret);
 int clicon_rpc_get_pageable_list(clixon_handle h, char *datastore, char *xpath,
                                  cvec *nsc, netconf_content content, int32_t depth, char *defaults,
                                  uint32_t offset, uint32_t limit,
@@ -66,10 +68,45 @@ int clicon_rpc_kill_session(clixon_handle h, uint32_t session_id);
 int clicon_rpc_validate(clixon_handle h, char *db);
 int clicon_rpc_commit(clixon_handle h, int confirmed, int cancel, uint32_t timeout, char *persist, char *persist_id);
 int clicon_rpc_discard_changes(clixon_handle h);
+int clicon_rpc_update(clixon_handle h);
 int clicon_rpc_create_subscription(clixon_handle h, char *stream, char *filter, int *s);
 int clicon_rpc_debug(clixon_handle h, int level);
 int clicon_rpc_restconf_debug(clixon_handle h, int level);
 int clicon_hello_req(clixon_handle h, char *transport, char *source_host, uint32_t *id);
+int clixon_rpc_clixon_cache(clixon_handle h, const char *op, const char *type, const char *domain, const char *spec, const char *module, const char *revision, const char *keyword, const char *argument, cbuf *data);
+int clixon_rpc_nacm_autocli_filter(clixon_handle h, nacm_autocli_filter_t **nafp);
+int clixon_rpc_config_path_info(clixon_handle h, const char *api_path, int strict, const char *xpath, cvec *nsc0,
+                                int leafref_refer, const char *body, cxobj *xtop,
+                                char **api_path1, char **xpath1, cvec **nsc1,
+                                char **symbol, char **prefix, char **ns, char **module, char **filename);
+int clixon_rpc_api_path2xml(clixon_handle h, const char *api_path, const char *body, cxobj *xtop, char **xpath, cvec **nsc);
+int clixon_rpc_translate_format(clixon_handle h, enum format_enum format, const char *xpath, cvec *nsc,
+                                cxobj *xt, int pretty, int skiptop, int cli_aware, const char *prepend, cbuf *cb);
 int clicon_rpc_restart_plugin(clixon_handle h, char *plugin);
+
+/*-- Backward compatible 7.6 --*/
+static inline int
+clicon_rpc_get_config(clixon_handle h,
+                      char         *username,
+                      char         *db,
+                      char         *xpath,
+                      cvec         *nsc,
+                      char         *defaults,
+                      cxobj       **xt)
+{
+    return clixon_rpc_get_config1(h, username, db, xpath, nsc, defaults, YB_MODULE, xt);
+}
+
+static inline int
+clicon_rpc_get(clixon_handle   h,
+               char           *xpath,
+               cvec           *nsc,
+               netconf_content content,
+               int32_t         depth,
+               char           *defaults,
+               cxobj         **xt)
+{
+    return clixon_rpc_get1(h, xpath, nsc, content, depth, defaults, YB_MODULE, xt);
+}
 
 #endif  /* _CLIXON_PROTO_CLIENT_H_ */

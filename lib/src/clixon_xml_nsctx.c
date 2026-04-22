@@ -73,6 +73,39 @@
 #include "clixon_xml_sort.h"
 #include "clixon_xml_nsctx.h"
 
+/* Context for adding imports to a namespace context */
+struct nsctx_import_ctx {
+    cvec *nc;
+    yang_stmt *yspec;
+};
+
+/* Callback used by yang_imports_foreach_scope to add import prefix/ns to nsctx */
+static int
+nsctx_add_import_cb(yang_stmt *yimport,
+                    void      *arg)
+{
+    struct nsctx_import_ctx *c = arg;
+    yang_stmt *yprefix;
+    yang_stmt *ym;
+    yang_stmt *yns;
+    char *prefix;
+    char *namespace;
+
+    if ((yprefix = yang_find(yimport, Y_PREFIX, NULL)) == NULL)
+        return 0;
+    if ((prefix = yang_argument_get(yprefix)) == NULL)
+        return 0;
+    if ((ym = yang_find(c->yspec, Y_MODULE, yang_argument_get(yimport))) == NULL)
+        return 0;
+    if ((yns = yang_find(ym, Y_NAMESPACE, NULL)) == NULL)
+        return 0;
+    if ((namespace = yang_argument_get(yns)) == NULL)
+        return 0;
+    if (xml_nsctx_add(c->nc, prefix, namespace) < 0)
+        return -1;
+    return 0;
+}
+
 /* Undefine if you want to ensure strict namespace assignment on all netconf
  * and XML statements according to the standard RFC 6241.
  * If defined, top-level rpc calls need not have namespaces (eg using xmlns=<ns>) 
@@ -112,8 +145,8 @@ xml_nsctx_namespace_netconf_default(clixon_handle h)
  * @see xml_nsctx_free  Free the reutned handle
  */
 cvec *
-xml_nsctx_init(char  *prefix,
-               char  *ns)
+xml_nsctx_init(const char *prefix,
+               const char *ns)
 {
     cvec *cvv = NULL;
 
@@ -152,8 +185,8 @@ xml_nsctx_free(cvec *nsc)
  * @retval    NULL   No namespace found (not cached or not found)
  */
 char*
-xml_nsctx_get(cvec *cvv,
-              char *prefix)
+xml_nsctx_get(cvec       *cvv,
+              const char *prefix)
 {
     cg_var *cv;
 
@@ -172,9 +205,9 @@ xml_nsctx_get(cvec *cvv,
  * @note NULL is a valid prefix (default)
  */
 int
-xml_nsctx_get_prefix(cvec  *cvv,
-                     char  *ns,
-                     char **prefix)
+xml_nsctx_get_prefix(cvec       *cvv,
+                     const char *ns,
+                     char      **prefix)
 {
     cg_var *cv = NULL;
     char   *ns0 = NULL;
@@ -194,16 +227,16 @@ xml_nsctx_get_prefix(cvec  *cvv,
 
 /*! Set or replace namespace in namespace context
  *
- * @param[in] cvv       Namespace context
- * @param[in] prefix    Namespace prefix, or NULL for default
- * @param[in] ns        Cached namespace to set (assume non-null?)
- * @retval    0         OK
- * @retval   -1         Error
+ * @param[in] cvv     Namespace context
+ * @param[in] prefix  Namespace prefix, or NULL for default
+ * @param[in] ns      Cached namespace to set (assume non-null?)
+ * @retval    0       OK
+ * @retval   -1       Error
  */
 int
-xml_nsctx_add(cvec  *cvv,
-              char  *prefix,
-              char  *ns)
+xml_nsctx_add(cvec       *cvv,
+              const char *prefix,
+              const char *ns)
 {
     int     retval = -1;
     cg_var *cv;
@@ -219,7 +252,7 @@ xml_nsctx_add(cvec  *cvv,
 
 static int
 xml_nsctx_node1(cxobj *xn,
-                cvec   *nsc)
+                cvec  *nsc)
 {
     int    retval = -1;
     cxobj *xa = NULL;
@@ -227,11 +260,13 @@ xml_nsctx_node1(cxobj *xn,
     char  *nm;  /* name */
     char  *val; /* value */
     cxobj *xp;  /* parent */
+    int    ix;
 
     /* xmlns:t="<ns1>" prefix:xmlns, name:t
      * xmlns="<ns2>"   prefix:NULL   name:xmlns
      */
-    while ((xa = xml_child_each_attr(xn, xa)) != NULL){
+    ix = 0;
+    while ((xa = xml_child_iter_attr(xn, &ix)) != NULL){
         pf = xml_prefix(xa);
         nm = xml_name(xa);
         if (pf == NULL){
@@ -331,30 +366,27 @@ xml_nsctx_yang(yang_stmt *yn,
     cvec      *nc = NULL;
     yang_stmt *yspec;
     yang_stmt *ymod;  /* yang main module/submodule node */
-    yang_stmt *yp;    /* yang prefix node */
-    yang_stmt *ym;    /* yang imported module */
-    yang_stmt *yns;   /* yang namespace */
-    yang_stmt *y;
-    char      *name;
-    char      *namespace;
-    char      *prefix;
     char      *mynamespace;
     char      *myprefix;
-    int        inext;
+    yang_stmt *yscope; /* lexical origin (grouping/augment) */
+    yang_stmt *yinst;  /* instantiated node */
+    struct nsctx_import_ctx ictx;
 
     if (yang_keyword_get(yn) == Y_SPEC){
         clixon_err(OE_YANG, EINVAL, "yang spec node is invalid argument");
         goto done;
     }
+    yscope = yang_orig_get(yn) ? yang_orig_get(yn) : yn;
+    yinst = yn; /* actual instantiated node lives in this module */
     if ((nc = cvec_new(0)) == NULL){
         clixon_err(OE_XML, errno, "cvec_new");
         goto done;
     }
-    if ((myprefix = yang_find_myprefix(yn)) == NULL){
+    if ((myprefix = yang_find_myprefix(yinst)) == NULL) {
         clixon_err(OE_YANG, ENOENT, "My yang prefix not found");
         goto done;
     }
-    if ((mynamespace = yang_find_mynamespace(yn)) == NULL){
+    if ((mynamespace = yang_find_mynamespace(yinst)) == NULL) {
         clixon_err(OE_YANG, ENOENT, "My yang namespace not found");
         goto done;
     }
@@ -363,34 +395,18 @@ xml_nsctx_yang(yang_stmt *yn,
         goto done;
     if (xml_nsctx_add(nc, myprefix, mynamespace) < 0)
         goto done;
-    /* Find top-most module or sub-module and get prefixes from that */
-    if ((ymod = ys_module(yn)) == NULL){
+    /* Find lexical module or submodule (origin) and get prefixes from that */
+    if ((ymod = ys_module(yscope)) == NULL) {
         clixon_err(OE_YANG, ENOENT, "My yang module not found");
         goto done;
     }
     yspec = yang_parent_get(ymod); /* Assume yspec exists */
 
-    /* Iterate over module and register all import prefixes
-     */
-    inext = 0;
-    while ((y = yn_iter(ymod, &inext)) != NULL) {
-        if (yang_keyword_get(y) == Y_IMPORT){
-            if ((name = yang_argument_get(y)) == NULL)
-                continue; /* Just skip - shouldnt happen) */
-            if ((yp = yang_find(y, Y_PREFIX, NULL)) == NULL)
-                continue;
-            if ((prefix = yang_argument_get(yp)) == NULL)
-                continue;
-            if ((ym = yang_find(yspec, Y_MODULE, name)) == NULL)
-                continue;
-            if ((yns = yang_find(ym, Y_NAMESPACE, NULL)) == NULL)
-                continue;
-            if ((namespace = yang_argument_get(yns)) == NULL)
-                continue;
-            if (xml_nsctx_add(nc, prefix, namespace) < 0)
-                goto done;
-        }
-    }
+    /* Iterate over lexical module and its parents and register all import prefixes. */
+    ictx.nc = nc;
+    ictx.yspec = yspec;
+    if (yang_imports_foreach_scope(yscope, yspec, nsctx_add_import_cb, &ictx) < 0)
+        goto done;
     *ncp = nc;
     retval = 0;
  done:
@@ -499,9 +515,9 @@ xml_nsctx_cbuf(cbuf *cb,
  * @note, this function uses a cache.
  */
 int
-xml2ns(cxobj *x,
-       char  *prefix,
-       char **namespace)
+xml2ns(cxobj      *x,
+       const char *prefix,
+       char      **namespace)
 {
     int    retval = -1;
     char  *ns = NULL;
@@ -546,9 +562,10 @@ xml2ns(cxobj *x,
 
 /*! Recursively check prefix / namespaces (and populate ns cache)
  *
- * @retval     1          OK
- * @retval     0          (Some) prefix not found
- * @retval    -1          Error
+ * @param[in] xt  XML node
+ * @retval    1   OK
+ * @retval    0   (Some) prefix not found
+ * @retval   -1   Error
  */
 int
 xml2ns_recurse(cxobj *xt)
@@ -557,9 +574,10 @@ xml2ns_recurse(cxobj *xt)
     cxobj *x;
     char  *prefix;
     char  *namespace;
+    int    ix;
 
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((prefix = xml_prefix(x)) != NULL){
             namespace = NULL;
             if (xml2ns(x, prefix, &namespace) < 0)
@@ -588,9 +606,9 @@ xml2ns_recurse(cxobj *xt)
  * @see xml_add_attr  generic method for adding an attribute
  */
 int
-xmlns_set(cxobj *x,
-          char  *prefix,
-          char  *ns)
+xmlns_set(cxobj      *x,
+          const char *prefix,
+          const char *ns)
 {
     int    retval = -1;
     cxobj *xa;
@@ -665,9 +683,9 @@ xmlns_set_all(cxobj *x,
  * @see xml2prefixexists to check a specific pair
  */
 int
-xml2prefix(cxobj *xn,
-           char  *namespace,
-           char **prefixp)
+xml2prefix(cxobj      *xn,
+           const char *namespace,
+           char      **prefixp)
 {
     int    retval = -1;
     cxobj *xa = NULL;
@@ -675,11 +693,12 @@ xml2prefix(cxobj *xn,
     char  *prefix = NULL;
     char  *xaprefix;
     int    ret;
+    int    ix;
 
     if (nscache_get_prefix(xn, namespace, &prefix) == 1) /* found */
         goto found;
-    xa = NULL;
-    while ((xa = xml_child_each_attr(xn, xa)) != NULL) {
+    ix = 0;
+    while ((xa = xml_child_iter_attr(xn, &ix)) != NULL) {
         /* xmlns=namespace */
         if (strcmp("xmlns", xml_name(xa)) == 0){
             if (strcmp(xml_value(xa), namespace) == 0){
@@ -730,10 +749,10 @@ xml2prefix(cxobj *xn,
  * @note x and xp must be different if x is an attribute and may be different otherwise
  */
 int
-xml_add_namespace(cxobj *x,
-                  cxobj *xp,
-                  char  *prefix,
-                  char  *namespace)
+xml_add_namespace(cxobj      *x,
+                  cxobj      *xp,
+                  const char *prefix,
+                  const char *namespace)
 {
     int    retval = -1;
     cxobj *xa = NULL;
@@ -759,5 +778,51 @@ xml_add_namespace(cxobj *x,
     xml_sort(xp); /* Ensure attr is first / XXX xml_insert? */
     retval = 0;
  done:
+    return retval;
+}
+
+/*! Parse nsctx in XML form into nsctx cvv
+ *
+ * Namespace in XML form, see grouping namespace-context in clixon-lib.yang
+ * @param[in]   xnsc  Namespace context in XML form
+ * @param[out]  cvv   Namespace context as cvv
+ * retval       0     OK
+ * retval      -1     Error
+ */
+int
+xml_nsctx_parse(cxobj *xnsc,
+                cvec **nsc)
+{
+    int    retval = -1;
+    cxobj *xns;
+    cxobj *xn;
+    char  *prefix;
+    char  *ns;
+    cvec  *cvv;
+    int    ix;
+
+    if ((cvv = cvec_new(0)) == NULL){
+        clixon_err(OE_XML, errno, "cvec_new");
+        goto done;
+    }
+    if ((xns = xml_find(xnsc, "namespace-context")) != NULL){
+        ix = 0;
+        while ((xn = xml_child_iter(xns, &ix, CX_ELMNT)) != NULL) {
+            ns = xml_find_body(xn, "ns");
+            prefix = xml_find_body(xn, "prefix");
+            if (ns){
+                if (xml_nsctx_add(cvv, prefix, ns) < 0)
+                    goto done;
+            }
+        }
+    }
+    if (nsc){
+        *nsc = cvv;
+        cvv = NULL;
+    }
+    retval = 0;
+ done:
+    if (cvv)
+        cvec_free(cvv);
     return retval;
 }

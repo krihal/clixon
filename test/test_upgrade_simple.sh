@@ -15,7 +15,6 @@ cfg=$dir/conf_yang.xml
 cat <<EOF > $cfg
 <clixon-config xmlns="http://clicon.org/config">
   <CLICON_CONFIGFILE>/usr/local/etc/clixon.xml</CLICON_CONFIGFILE>
-  <CLICON_FEATURE>*:*</CLICON_FEATURE>
   <CLICON_YANG_DIR>${YANG_INSTALLDIR}</CLICON_YANG_DIR>
   <CLICON_YANG_DIR>$dir</CLICON_YANG_DIR>
   <CLICON_YANG_MODULE_MAIN>$APPNAME</CLICON_YANG_MODULE_MAIN>
@@ -61,7 +60,7 @@ if [ $BE -ne 0 ]; then
     start_backend -s init -f $cfg
 fi
 
-new "wait backend"
+new "wait backend 1"
 wait_backend
 
 new "add hello world (with modstate)"
@@ -107,13 +106,12 @@ module $APPNAME {
 EOF
 
 # Now start again from running with modstate enabled and new revision
-
 if [ $BE -ne 0 ]; then
     new "start backend -s running -f $cfg"
     start_backend -s running -f $cfg
 fi
 
-new "wait backend"
+new "wait backend 2"
 wait_backend
 
 new "netconf get config"

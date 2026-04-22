@@ -84,8 +84,7 @@
  * @param[in]  name Data name
  * @param[out] val  Data value as string
  * @retval     0    OK
- * @retval    -1    Not found (or error)
- * @see clicon_option_str  For file options
+ * @retval    -1    Error
  */
 int
 clicon_data_get(clixon_handle h,
@@ -94,10 +93,10 @@ clicon_data_get(clixon_handle h,
 {
     clicon_hash_t *cdat = clicon_data(h);
 
-    if (clicon_hash_lookup(cdat, (char*)name) == NULL)
+    if (clicon_hash_lookup(cdat, name) == NULL)
         return -1;
     if (val)
-        *val = clicon_hash_value(cdat, (char*)name, NULL);
+        *val = clicon_hash_value(cdat, name, NULL);
     return 0;
 }
 
@@ -113,11 +112,11 @@ clicon_data_get(clixon_handle h,
 int
 clicon_data_set(clixon_handle h,
                 const char   *name,
-                char         *val)
+                const char   *val)
 {
-    clicon_hash_t  *cdat = clicon_data(h);
+    clicon_hash_t *cdat = clicon_data(h);
 
-    return clicon_hash_add(cdat, (char*)name, val, strlen(val)+1)==NULL?-1:0;
+    return clicon_hash_add(cdat, name, val, strlen(val)+1)==NULL?-1:0;
 }
 
 /*! Delete generic clixon data
@@ -132,9 +131,9 @@ int
 clicon_data_del(clixon_handle h,
                 const char   *name)
 {
-    clicon_hash_t  *cdat = clicon_data(h);
+    clicon_hash_t *cdat = clicon_data(h);
 
-    return clicon_hash_del(cdat, (char*)name);
+    return clicon_hash_del(cdat, name);
 }
 
 /*! Get generic clixon data on the form <name>=<ptr> where <ptr> is void*
@@ -143,7 +142,7 @@ clicon_data_del(clixon_handle h,
  * @param[in]  name Data name
  * @param[out] ptr  Pointer
  * @retval     0    OK
- * @retval    -1    Not found (or error)
+ * @retval    -1    Not found
  * @see clicon_option_str
  */
 int
@@ -155,10 +154,10 @@ clicon_ptr_get(clixon_handle h,
     void          *p;
     size_t         vlen;
 
-    if (clicon_hash_lookup(cdat, (char*)name) == NULL)
+    if (clicon_hash_lookup(cdat, name) == NULL)
         return -1;
     if (ptr){
-        p = clicon_hash_value(cdat, (char*)name, &vlen);
+        p = clicon_hash_value(cdat, name, &vlen);
         memcpy(ptr, p, vlen);
     }
     return 0;
@@ -180,7 +179,7 @@ clicon_ptr_set(clixon_handle h,
 {
     clicon_hash_t  *cdat = clicon_data(h);
 
-    return clicon_hash_add(cdat, (char*)name, &ptr, sizeof(ptr))==NULL?-1:0;
+    return clicon_hash_add(cdat, name, &ptr, sizeof(ptr))==NULL?-1:0;
 }
 
 /*! Delete generic clixon data
@@ -197,7 +196,7 @@ clicon_ptr_del(clixon_handle h,
 {
     clicon_hash_t  *cdat = clicon_data(h);
 
-    return clicon_hash_del(cdat, (char*)name);
+    return clicon_hash_del(cdat, name);
 }
 
 /*! Get generic cligen variable vector (cvv) on the form <name>=<val> where <val> is cvv
@@ -205,7 +204,7 @@ clicon_ptr_del(clixon_handle h,
  * @param[in]  h     Clixon handle
  * @param[in]  name  Data name
  * @retval     cvv   Data value as cvv
- * @retval     NULL  Not found (or error)
+ * @retval     NULL  Not found
  * @code
  *   cvec *cvv = NULL;
  *   if (clicon_data_cvec_get(h, "mycvv", &cvv) < 0)
@@ -275,9 +274,9 @@ clicon_data_int_get(clixon_handle h,
     clicon_hash_t *cdat = clicon_data(h);
     char          *s;
 
-    if (clicon_hash_lookup(cdat, (char*)name) == NULL)
+    if (clicon_hash_lookup(cdat, name) == NULL)
         return -1;
-    s = clicon_hash_value(cdat, (char*)name, NULL);
+    s = clicon_hash_value(cdat, name, NULL);
     return atoi(s);
 }
 
@@ -299,7 +298,7 @@ clicon_data_int_set(clixon_handle h,
 
     if (snprintf(s, sizeof(s)-1, "%u", val) < 0)
         return -1;
-    return clicon_hash_add(cdat, (char*)name, s, strlen(s)+1)==NULL?-1:0;
+    return clicon_hash_add(cdat, name, s, strlen(s)+1)==NULL?-1:0;
 }
 
 /*! Delete single int data via handle 
@@ -315,7 +314,7 @@ clicon_data_int_del(clixon_handle h,
 {
     clicon_hash_t *cdat = clicon_data(h);
 
-    return clicon_hash_del(cdat, (char*)name);
+    return clicon_hash_del(cdat, name);
 }
 
 /*! Get top-level yang mounts
@@ -506,8 +505,8 @@ clicon_nacm_cache_set(clixon_handle h,
  * Must use hash functions directly since they are not strings.
  * Example: features are typically accessed directly in the config tree.
  * @code
- *   cxobj *x = NULL;
- *   while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
+ *   int ix = 0;
+ *   while ((x = xml_child_iter(clicon_conf_xml(h), &ix, CX_ELMNT)) != NULL) {
  *      if (strcmp(xml_name(x), "CLICON_YANG_DIR") != 0)
  *         break;
  *   }
@@ -738,7 +737,7 @@ clicon_modst_cache_get(clixon_handle h,
 int
 clicon_modst_cache_set(clixon_handle h,
                        int           brief,
-                        cxobj        *xms)
+                       cxobj        *xms)
 {
     clicon_hash_t  *cdat = clicon_data(h);
     cxobj          *x;
@@ -834,7 +833,7 @@ int
 clicon_argv_set(clixon_handle h,
                 char         *prgm,
                 int           argc,
-                char        **argv)
+                char *const   argv[])
 {
     int             retval = -1;
     clicon_hash_t  *cdat = clicon_data(h);
@@ -883,7 +882,8 @@ clicon_session_id_get(clixon_handle h,
 
     if ((p = clicon_hash_value(cdat, "session-id", NULL)) == NULL)
         return -1;
-    *id = *(uint32_t*)p;
+    if (id)
+        *id = *(uint32_t*)p;
     return 0;
 }
 
@@ -894,7 +894,7 @@ clicon_session_id_del(clixon_handle h)
 {
     clicon_hash_t *cdat = clicon_data(h);
 
-    return clicon_hash_del(cdat, (char*)"session-id");
+    return clicon_hash_del(cdat, "session-id");
 }
 
 /*! Set session id

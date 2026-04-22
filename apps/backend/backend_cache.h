@@ -1,8 +1,10 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
-  Copyright (C) 2009-2019 Olof Hagsand
+
+  Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
+  Copyright (C) 2017-2019 Olof Hagsand
+  Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC (Netgate)
 
   This file is part of CLIXON.
 
@@ -23,40 +25,22 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
   the terms of any one of the Apache License version 2 or the GPL.
 
   ***** END LICENSE BLOCK *****
-  *
-  * C-code corresponding to clixon-autocli.yang
  */
 
-#ifndef _CLI_AUTOCLI_H_
-#define _CLI_AUTOCLI_H_
-
-/*
- * Types
- */
-/*! Autocli operation, see clixon-autocli.yang autocli-op type
- */
-enum autocli_op{
-    AUTOCLI_OP_ENABLE,
-    AUTOCLI_OP_DISABLE,
-    AUTOCLI_OP_COMPRESS,
-};
+#ifndef _BACKEND_CACHE_H_
+#define _BACKEND_CACHE_H_
 
 /*
  * Prototypes
  */
-int autocli_module(clixon_handle h, char *modname, int *enable);
-int autocli_completion(clixon_handle h, int *completion);
-int autocli_grouping_treeref(clixon_handle h, int *grouping_treeref);
-int autocli_list_keyword(clixon_handle h, autocli_listkw_t *listkw);
-int autocli_compress(clixon_handle h, yang_stmt *ys, int *compress);
-int autocli_treeref_state(clixon_handle h, int *treeref_state);
-int autocli_edit_mode(clixon_handle h, char *keyw, int *flag);
+int backend_autocli_clear_cache(clixon_handle h);
+int backend_clixon_cache_init(clixon_handle h);
 
-#endif  /* _CLI_AUTOCLI_H_ */
+#endif  /* _BACKEND_CACHE_H_ */

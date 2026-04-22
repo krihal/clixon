@@ -117,7 +117,8 @@ changelog_rename(clixon_handle h,
     goto done;
 }
 
-/* replace target XML */
+/*! Replace target XML
+ */
 static int
 changelog_replace(clixon_handle h,
                   cxobj        *xt,
@@ -151,8 +152,8 @@ changelog_replace(clixon_handle h,
     return retval;
 }
 
-/* create a new node by parsing "new" and insert it at 
-   target */
+/*! Create a new node by parsing "new" and insert it at target
+ */
 static int
 changelog_insert(clixon_handle h,
                  cxobj        *xt,
@@ -242,10 +243,10 @@ changelog_op(clixon_handle h,
     cxobj **wvec = NULL; /* Vector of where(target) nodes */
     size_t  wlen;
     cxobj  *xw;
-    int     ret;
     xp_ctx *xctx = NULL;
     int     i;
     cvec   *nsc = NULL;
+    int     ret;
 
     /* Get namespace context from changelog item */
     if (xml_nsctx_node(xi, &nsc) < 0)
@@ -317,7 +318,7 @@ changelog_op(clixon_handle h,
     clixon_debug(CLIXON_DBG_XML, "fail op:%s", op);
     goto done;
 }
-    
+
 /*! Iterate through one changelog item
  *
  * @param[in]  h   Clixon handle
@@ -335,8 +336,8 @@ changelog_iterate(clixon_handle h,
     int        retval = -1;
     cxobj    **vec = NULL;
     size_t     veclen;
-    int        ret;
     int        i;
+    int        ret;
 
     if (xpath_vec(xch, NULL, "step", &vec, &veclen) < 0)
         goto done;
@@ -389,10 +390,10 @@ xml_changelog_upgrade(clixon_handle h,
     cxobj     *xch;
     size_t     veclen;
     char      *b;
-    int        ret;
     int        i;
     uint32_t   f;
     uint32_t   t;
+    int        ret;
 
     /* Check if changelog enabled */
     if (!clicon_option_bool(h, "CLICON_XML_CHANGELOG"))
@@ -446,9 +447,9 @@ clixon_xml_changelog_init(clixon_handle h)
     FILE      *fp = NULL;
     cxobj     *xt = NULL;
     yang_stmt *yspec;
-    int        ret;
     cxobj     *xret = NULL;
     cbuf      *cbret = NULL;
+    int        ret;
 
     yspec = clicon_dbspec_yang(h);
     if ((filename = clicon_option_str(h, "CLICON_XML_CHANGELOG_FILE")) != NULL){
@@ -460,7 +461,7 @@ clixon_xml_changelog_init(clixon_handle h)
             goto done;
         if (xml_rootchild(xt, 0, &xt) < 0)
             goto done;
-        if ((ret = xml_yang_validate_all(h, xt, &xret)) < 0)
+        if ((ret = xml_yang_validate_all(h, xt, 0, &xret)) < 0)
             goto done;
         if (ret==1 && (ret = xml_yang_validate_add(h, xt, &xret)) < 0)
             goto done;
@@ -517,6 +518,7 @@ xml_namespace_vec(clixon_handle h,
     cxobj  *xc;
     char   *ns0;
     int     i;
+    int     ix;
 
     /* Allocate upper bound on length (ie could be too large) + a NULL element
      * (event though we use veclen)
@@ -529,7 +531,8 @@ xml_namespace_vec(clixon_handle h,
     /* Iterate and find xml nodes with assoctaed namespace */
     xc = NULL;
     i = 0;
-    while ((xc = xml_child_each(xt, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if (xml2ns(xc, NULL, &ns0) < 0) /* Get namespace of XML */
             goto done;
         if (strcmp(ns, ns0))

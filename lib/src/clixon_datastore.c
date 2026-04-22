@@ -1,7 +1,7 @@
- /*
+/*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
 # Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
 # Copyright (C) 2017-2019 Olof Hagsand
 # Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -35,6 +35,7 @@
 
  * Clixon Datastore (XMLDB)
  * Saves Clixon data as clear-text XML (or JSON)
+ * Backend-specific
  */
 
 #ifdef HAVE_CONFIG_H
@@ -70,7 +71,9 @@
 #include "clixon_err.h"
 #include "clixon_log.h"
 #include "clixon_debug.h"
+#include "clixon_uid.h"
 #include "clixon_string.h"
+#include "clixon_map.h"
 #include "clixon_file.h"
 #include "clixon_yang_module.h"
 #include "clixon_plugin.h"
@@ -85,6 +88,290 @@
 #include "clixon_datastore_write.h"
 #include "clixon_datastore_read.h"
 
+/*! XML datastore including cache and and meta-data
+ *
+ * This is an internal type, not exposed in the API
+ * @see db_elmnt  The external type in clixon_datastore.h
+ */
+struct db_elmnt {
+    char                   *de_name;     /* Name of datastore */
+    uint32_t                de_id;       /* If set, locked by this client/session id */
+    struct timeval          de_tv;       /* Timevalue, set by lock/unlock */
+    cxobj                  *de_xml;      /* XML tree cache */
+    int                     de_modified; /* Dirty since loaded/copied/committed/etc
+                                          * For NETCONF lock. Set by edit-config, copy, delete,
+                                          * reset by commit, discard
+                                          */
+    int                     de_empty;    /* Empty on read from file, xmldb_readfile and xmldb_put sets it */
+    int                     de_candidate; /* Is shared/private candidate */
+    enum xmldb_cache_status de_cache_status; /* Per-datastore cache/file policy:
+                                              * INMEM: no file sync; FILE: file only; FILE_INMEM: both */
+};
+
+/* Local variables */
+/*! Map from string to int for xmldb cache status, matches YANG typedef xmldb_cache_status */
+static const map_str2int xcmap[] = {
+    {"file",       XMLDB_CACHE_FILE},
+    {"inmem",      XMLDB_CACHE_INMEM},
+    {"file-inmem", XMLDB_CACHE_FILE_INMEM},
+    {NULL, -1}
+};
+
+/* Forward declarations */
+static int xmldb_free(db_elmnt *de);
+
+/*! Map from datastore cache status starings into ints
+ *
+ * @param[in] str  String representation of xmldb cache keywords
+ * @retval    int  Integer representation of xmldb cache keywords
+ */
+static int
+xmldb_cache_str2key(const char *str)
+{
+    return clicon_str2int(xcmap, str);
+}
+
+/*! Map from datastore cache status keywords ints to strings
+ *
+ * @param[in] int  Integer representation of YANG keywords
+ * @retval    str  String representation of YANG keywords
+ */
+static const char *
+xmldb_cache_key2str(int keyword)
+{
+    return clicon_int2str(xcmap, keyword);
+}
+
+/*-------------- Access functions ----------------*/
+/*! Get datastore name
+ *
+ * @param[in] de   XMLDB element
+ * @retval    name Name of datastore
+ */
+char*
+xmldb_name_get(db_elmnt *de)
+{
+    return de->de_name;
+}
+
+/*! Get datastore session id
+ *
+ * @param[in] de   XMLDB element
+ * @retval    xml  XML cached tree or NULL
+ */
+uint32_t
+xmldb_id_get(db_elmnt *de)
+{
+    return de->de_id;
+}
+
+/*! Get datastore session id
+ *
+ * @param[in]  de    XMLDB element
+ * @param[in]  xml  XML cached tree or NULL
+ */
+int
+xmldb_id_set(db_elmnt *de,
+             uint32_t  id)
+{
+    de->de_id = id;
+    return 0;
+}
+
+/*! Get datastore XML cache
+ *
+ * @param[in]  de    XMLDB element
+ * @retval     xml  XML cached tree or NULL
+ */
+cxobj *
+xmldb_cache_get(db_elmnt *de)
+{
+    return de->de_xml;
+}
+
+/*! Set datastore XML cache
+ *
+ * @param[in]  de    XMLDB element
+ * @retval     xml  XML cached tree or NULL
+ */
+int
+xmldb_cache_set(db_elmnt *de,
+                cxobj    *xml)
+
+{
+    de->de_xml = xml;
+    return 0;
+}
+
+/*! Get modified flag from datastore
+ *
+ * @param[in]  de    XMLDB element
+ * @retval     1     Db is modified
+ * @retval     0     Db is not modified
+ * @retval    -1     Error (datastore does not exist)
+ * @note This only makes sense for "candidate", see RFC 6241 Sec 7.5
+ * @note This only works if db cache is used,...
+ */
+int
+xmldb_modified_get(db_elmnt *de)
+{
+    return de->de_modified;
+}
+
+/*! Set modified flag from datastore
+ *
+ * @param[in]  de    XMLDB element
+ * @param[in]  value 0 or 1
+ * @retval     0     OK
+ * @retval    -1     Error (datastore does not exist)
+ * @note This only makes sense for "candidate", see RFC 6241 Sec 7.5
+ */
+int
+xmldb_modified_set(db_elmnt *de,
+                   int       value)
+{
+    de->de_modified = value;
+    return 0;
+}
+
+/*! Get empty flag from datastore (the datastore was empty ON LOAD)
+ *
+ * @param[in]  de    XMLDB element
+ * @retval     1     Db was empty on load
+ * @retval     0     Db was not empty on load
+ * @retval    -1     Error (datastore does not exist)
+ */
+int
+xmldb_empty_get(db_elmnt *de)
+{
+    return de->de_empty;
+}
+
+/*! Set empty flag from datastore (the datastore was empty ON LOAD)
+ *
+ * @param[in]  de    XMLDB element
+ * @param[in]  value 0 or 1
+ * @retval     0     OK
+ * @retval    -1     Error (datastore does not exist)
+ */
+int
+xmldb_empty_set(db_elmnt *de,
+                int       value)
+{
+    de->de_empty = value;
+    return 0;
+}
+
+/*! Get candidate flag of datastore cache
+ *
+ * @param[in]  de    XMLDB element
+ * @retval     1     Candidate
+ * @retval     0     Not candidate
+ */
+int
+xmldb_candidate_get(db_elmnt *de)
+{
+    return de->de_candidate;
+}
+
+/*! Set candidate flag of datastore cache
+ *
+ * @param[in]  de    XMLDB element
+ * @param[in]  value Candidate Flag
+ * @retval     0     Ok
+ */
+int
+xmldb_candidate_set(db_elmnt *de,
+                    int       value)
+{
+    de->de_candidate = value;
+    return 0;
+}
+
+/*! Get per-datastore cache/file policy
+ *
+ * @param[in]  de   XMLDB element
+ * @retval     Cache status enum value
+ */
+enum xmldb_cache_status
+xmldb_cache_status_get(db_elmnt *de)
+{
+    return de->de_cache_status;
+}
+
+/*! Set per-datastore cache/file policy
+ *
+ * @param[in]  de      XMLDB element
+ * @param[in]  status  Cache status
+ * @retval     0       OK
+ */
+int
+xmldb_cache_status_set(db_elmnt              *de,
+                       enum xmldb_cache_status status)
+{
+    de->de_cache_status = status;
+    return 0;
+}
+
+/*! Create new xmldb object
+ *
+ * @param[in]  h   Clixon handle
+ * @param[in]  db  Database
+ * @retval     0   OK
+ * @retval    -1   Error
+ * @see xmldb_create
+ */
+db_elmnt *
+xmldb_new(clixon_handle h,
+          const char   *db)
+{
+    db_elmnt                *de = NULL;
+    db_elmnt                *de_old = NULL;
+    enum xmldb_cache_status  cache_status = XMLDB_CACHE_FILE_INMEM;
+
+    clixon_debug(CLIXON_DBG_DATASTORE, "New: %s", db);
+    /* Preserve cache_status from any existing entry (set by xmldb_connect) */
+    if ((de_old = xmldb_find(h, db)) != NULL)
+        cache_status = xmldb_cache_status_get(de_old);
+    if ((de = calloc(1, sizeof(*de))) == NULL){
+        clixon_err(OE_UNIX, errno, "calloc");
+        goto done;
+    }
+    if ((de->de_name = strdup(db)) == NULL){
+        clixon_err(OE_UNIX, errno, "strdup");
+        free(de);
+        de = NULL;
+        goto done;
+    }
+    de->de_cache_status = cache_status;
+    /* Free old entry before replacing it in the hash */
+    if (de_old != NULL)
+        xmldb_free(de_old);
+    clicon_hash_add(clicon_db_elmnt(h), de->de_name, &de, sizeof(de));
+ done:
+    return de;
+}
+
+/*! Free datastore element
+ *
+ * @param[in]  de  Database element
+ * @retval     0   OK
+ */
+static int
+xmldb_free(db_elmnt *de)
+{
+    if (de->de_name){
+        free(de->de_name);
+        de->de_name = NULL;
+    }
+    if (de->de_xml){
+        xml_free(de->de_xml);
+        de->de_xml = NULL;
+    }
+    free(de);
+    return 0;
+}
+
 /*! Get xml database element including id, xml cache, empty on startup and dirty bit
  *
  * @param[in]  h    Clixon handle
@@ -93,36 +380,19 @@
  * @retval     NULL None found
  */
 db_elmnt *
-clicon_db_elmnt_get(clixon_handle h,
-                    const char   *db)
+xmldb_find(clixon_handle h,
+           const char   *db)
 {
+    void          *ptr = NULL;
     clicon_hash_t *cdat = clicon_db_elmnt(h);
     void          *p;
+    size_t         vlen;
 
-    if ((p = clicon_hash_value(cdat, db, NULL)) != NULL)
-        return (db_elmnt *)p;
-    return NULL;
-}
-
-/*! Set xml database element including id, xml cache, empty on startup and dirty bit
- *
- * @param[in] h   Clixon handle
- * @param[in] db  Name of database
- * @param[in] de  Database element
- * @retval    0   OK
- * @retval   -1   Error
- * @see xmldb_disconnect
-*/
-int
-clicon_db_elmnt_set(clixon_handle h,
-                    const char   *db,
-                    db_elmnt     *de)
-{
-    clicon_hash_t  *cdat = clicon_db_elmnt(h);
-
-    if (clicon_hash_add(cdat, db, de, sizeof(*de))==NULL)
-        return -1;
-    return 0;
+    if (clicon_hash_lookup(cdat, db) == NULL)
+        return NULL;
+    p = clicon_hash_value(cdat, db, &vlen);
+    memcpy(&ptr, p, vlen);
+    return (db_elmnt*)ptr;
 }
 
 /*! Translate from symbolic database name to actual filename in file-system
@@ -136,10 +406,10 @@ clicon_db_elmnt_set(clixon_handle h,
  * @retval     -1        Error
  */
 static int
-xmldb_db2file1(clixon_handle  h,
-              const char    *db,
+xmldb_db2file1(clixon_handle h,
+               const char   *db,
                int           multi,
-              char         **filename)
+               char        **filename)
 {
     int   retval = -1;
     cbuf *cb = NULL;
@@ -206,10 +476,10 @@ xmldb_db2subdir(clixon_handle h,
                 const char   *db,
                 char        **subdirp)
 {
-    int         retval = -1;
-    cbuf       *cb = NULL;
-    char       *dir;
-    char       *subdir = NULL;
+    int   retval = -1;
+    cbuf *cb = NULL;
+    char *dir;
+    char *subdir = NULL;
 
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
@@ -237,6 +507,7 @@ xmldb_db2subdir(clixon_handle h,
 
 /*! Connect to a datastore plugin, allocate resources to be used in API calls
  *
+ * Reads CLICON_XMLDB_CACHE_STATUS list from config and sets per-datastore cache policy.
  * @param[in]  h    Clixon handle
  * @retval     0    OK
  * @retval    -1    Error
@@ -244,7 +515,44 @@ xmldb_db2subdir(clixon_handle h,
 int
 xmldb_connect(clixon_handle h)
 {
-    return 0;
+    int                      retval = -1;
+    cxobj                   *xconf;
+    cxobj                   *xe = NULL;
+    char                    *name;
+    char                    *statusstr;
+    db_elmnt                *de;
+    enum xmldb_cache_status  status;
+    int                      ix = 0;
+
+    if ((xconf = clicon_conf_xml(h)) == NULL)
+        goto ok;
+    /* Iterate CLICON_XMLDB_CACHE_STATUS list entries */
+    while ((xe = xml_child_iter(xconf, &ix, CX_ELMNT)) != NULL){
+        if (strcmp(xml_name(xe), "CLICON_XMLDB_CACHE_STATUS") != 0)
+            continue;
+        if ((name = xml_find_body(xe, "name")) == NULL)
+            continue;
+        if ((statusstr = xml_find_body(xe, "status")) == NULL){
+            status = XMLDB_CACHE_FILE_INMEM;
+        }
+        else {
+            if ((status = xmldb_cache_str2key(statusstr)) < 0){
+                clixon_err(OE_XML, 0, "Invalid xmldb cache status '%s'", statusstr);
+                goto done;
+            }
+        }
+        /* Create datastore entry if it does not yet exist */
+        if ((de = xmldb_find(h, name)) == NULL){
+            if ((de = xmldb_new(h, name)) == NULL)
+                goto done;
+        }
+        xmldb_cache_status_set(de, status);
+        clixon_debug(CLIXON_DBG_DATASTORE, "datastore %s cache_status=%s", name, xmldb_cache_key2str(status));
+    }
+ ok:
+    retval = 0;
+ done:
+    return retval;
 }
 
 /*! Disconnect from a datastore plugin and deallocate resources
@@ -256,21 +564,18 @@ xmldb_connect(clixon_handle h)
 int
 xmldb_disconnect(clixon_handle h)
 {
-    int       retval = -1;
-    char    **keys = NULL;
-    size_t    klen;
-    int       i;
-    db_elmnt *de;
-    
-    if (clicon_hash_keys(clicon_db_elmnt(h), &keys, &klen) < 0)
+    int            retval = -1;
+    char         **keys = NULL;
+    size_t         klen;
+    int            i;
+    db_elmnt      *de;
+    clicon_hash_t *cdat = clicon_db_elmnt(h);
+
+    if (clicon_hash_keys(cdat, &keys, &klen) < 0)
         goto done;
-    for(i = 0; i < klen; i++) 
-        if ((de = clicon_hash_value(clicon_db_elmnt(h), keys[i], NULL)) != NULL){
-            if (de->de_xml){
-                xml_free(de->de_xml);
-                de->de_xml = NULL;
-            }
-        }
+    for (i = 0; i < klen; i++)
+        if ((de = xmldb_find(h, keys[i])) != NULL)
+            xmldb_free(de);
     retval = 0;
  done:
     if (keys)
@@ -278,80 +583,79 @@ xmldb_disconnect(clixon_handle h)
     return retval;
 }
 
-/*! Copy datastore from db1 to db2, both cache and datastore
+/*! Check if subdirs for xmldb_multi exists, if not create it
  *
- * May include copying datastore directory structure
+ * @param[in]  h   Clixon handle
+ * @param[in]  db  Datastore
+ * @retval     0   OK
+ * @retval    -1   Error
+ */
+static int
+check_create_multidir(clixon_handle h,
+                      const char   *db)
+{
+    int         retval = -1;
+    char       *subdir = NULL;
+    char       *backend_user;
+    char       *backend_group;
+    uid_t       uid = -1;
+    gid_t       gid = -1;
+    struct stat st = {0,};
+
+    if (xmldb_db2subdir(h, db, &subdir) < 0)
+        goto done;
+    if (stat(subdir, &st) < 0){
+        /* User rwx, Group+other: r for ease of cd, files in dir will be rwx--- */
+        if (mkdir(subdir, S_IRWXU|S_IRGRP|S_IXGRP|S_IROTH|S_IXOTH) < 0){
+            clixon_err(OE_UNIX, errno, "mkdir(%s)", subdir);
+            goto done;
+        }
+        backend_user = clicon_backend_user(h);
+        backend_group = clicon_sock_group(h);
+        if (backend_user && name2uid(backend_user, &uid) < 0){
+            clixon_err(OE_DB, errno, "'%s' is not a valid user .\n", backend_user);
+            goto done;
+        }
+        if (backend_group && group_name2gid(backend_group, &gid) < 0){
+            clixon_err(OE_DB, errno, "'%s' is not a valid group .\n", backend_group);
+            goto done;
+        }
+        if (uid != -1 && gid != -1)
+            if (chown(subdir, uid, gid) < 0){
+                clixon_err(OE_UNIX, errno, "chown %s", subdir);
+                goto done;
+            }
+    }
+    retval = 0;
+ done:
+    if (subdir)
+        free(subdir);
+    return retval;
+}
+
+/*! Copy datastores files only
+ *
  * @param[in]  h     Clixon handle
  * @param[in]  from  Source datastore
  * @param[in]  to    Destination datastore
  * @retval     0     OK
  * @retval    -1     Error
-  */
-int 
-xmldb_copy(clixon_handle h,
-           const char   *from,
-           const char   *to)
+ */
+int
+xmldb_copy_file(clixon_handle h,
+                const char   *from,
+                const char   *to)
 {
-    int         retval = -1;
-    char       *fromfile = NULL;
-    char       *tofile = NULL;
-    db_elmnt   *de1 = NULL; /* from */
-    db_elmnt   *de2 = NULL; /* to */
-    db_elmnt    de0 = {0,};
-    cxobj      *x1 = NULL;  /* from */
-    cxobj      *x2 = NULL;  /* to */
-    char       *fromdir = NULL;
-    char       *todir = NULL;
-    char       *subdir = NULL;
-    struct stat st = {0,};
+    int   retval = -1;
+    char *fromfile = NULL;
+    char *tofile = NULL;
+    char *fromdir = NULL;
+    char *todir = NULL;
 
-    clixon_debug(CLIXON_DBG_DATASTORE, "%s %s", from, to);
-    /* XXX lock */
-    /* Copy in-memory cache */
-    /* 1. "to" xml tree in x1 */
-    if ((de1 = clicon_db_elmnt_get(h, from)) != NULL)
-        x1 = de1->de_xml;
-    if ((de2 = clicon_db_elmnt_get(h, to)) != NULL)
-        x2 = de2->de_xml;
-    if (x1 == NULL && x2 == NULL){
-        /* do nothing */
-    }
-    else if (x1 == NULL){  /* free x2 and set to NULL */
-        xml_free(x2);
-        x2 = NULL;
-    }
-    else  if (x2 == NULL){ /* create x2 and copy from x1 */
-        if ((x2 = xml_new(xml_name(x1), NULL, CX_ELMNT)) == NULL)
-            goto done;
-        xml_flag_set(x2, XML_FLAG_TOP);
-        if (xml_copy(x1, x2) < 0) 
-            goto done;
-    }
-    else{ /* copy x1 to x2 */
-        xml_free(x2);
-        if ((x2 = xml_new(xml_name(x1), NULL, CX_ELMNT)) == NULL)
-            goto done;
-        xml_flag_set(x2, XML_FLAG_TOP);
-        if (xml_copy(x1, x2) < 0) 
-            goto done;
-    }
-    /* always set cache although not strictly necessary in case 1
-     * above, but logic gets complicated due to differences with
-     * de and de->de_xml */
-    if (de2)
-        de0 = *de2;
-    de0.de_xml = x2; /* The new tree */
     if (clicon_option_bool(h, "CLICON_XMLDB_MULTI")){
-        if (xmldb_db2subdir(h, to, &subdir) < 0)
+        if (check_create_multidir(h, to) < 0)
             goto done;
-        if (stat(subdir, &st) < 0){
-            if (mkdir(subdir, S_IRWXU|S_IRGRP|S_IWGRP|S_IROTH|S_IXOTH) < 0){
-                clixon_err(OE_UNIX, errno, "mkdir(%s)", subdir);
-                goto done;
-            }
-        }
     }
-    clicon_db_elmnt_set(h, to, &de0);
     /* Copy the files themselves (above only in-memory cache)
      * Alt, dump the cache to file
      */
@@ -371,18 +675,135 @@ xmldb_copy(clixon_handle h,
     }
     retval = 0;
  done:
-    clixon_debug(CLIXON_DBG_DATASTORE, "retval:%d", retval);
-    if (subdir)
-        free(subdir);
-    if (fromdir)
-        free(fromdir);
-    if (todir)
-        free(todir);
     if (fromfile)
         free(fromfile);
     if (tofile)
         free(tofile);
+    if (fromdir)
+        free(fromdir);
+    if (todir)
+        free(todir);
     return retval;
+}
+
+static int
+xmldb_copy_de(clixon_handle h,
+              db_elmnt     *de1,
+              db_elmnt     *de2)
+{
+    int    retval = -1;
+    cxobj *x1 = NULL;  /* from */
+    cxobj *x2 = NULL;  /* to */
+    char  *from;
+    char  *to;
+    int    ret;
+
+    /* Copy in-memory cache */
+    /* 1. "to" xml tree in x1 */
+    from = xmldb_name_get(de1);
+    to = xmldb_name_get(de2);
+    x1 = xmldb_cache_get(de1);
+    x2 = xmldb_cache_get(de2);
+    if (x1 == NULL && x2 == NULL){
+        if ((ret = xmldb_get_cache(h, from, &x1, NULL)) < 0)
+            goto done;
+        if (ret == 0){
+            clixon_err(OE_XML, 0, "Error when reading cache");
+            goto done;
+        }
+        if ((x2 = xml_dup(x1)) == NULL)
+            goto done;
+        /* FILE source: x1 was freshly loaded and detached from de_xml; free it */
+        if (xmldb_cache_status_get(de1) == XMLDB_CACHE_FILE){
+            xml_free(x1);
+            x1 = NULL;
+        }
+    }
+    else if (x1 == NULL){  /* free x2 and set to NULL */
+        xml_free(x2);
+        x2 = NULL;
+        de2->de_xml = NULL;
+        if ((ret = xmldb_get_cache(h, from, &x1, NULL)) < 0)
+            goto done;
+        if (ret == 0){
+            clixon_err(OE_XML, 0, "Error when reading cache");
+            goto done;
+        }
+        if ((x2 = xml_dup(x1)) == NULL)
+            goto done;
+        /* FILE source: x1 was freshly loaded and detached from de_xml; free it */
+        if (xmldb_cache_status_get(de1) == XMLDB_CACHE_FILE){
+            xml_free(x1);
+            x1 = NULL;
+        }
+    }
+    else  if (x2 == NULL){ /* create x2 and copy from x1 */
+        if ((x2 = xml_new(xml_name(x1), NULL, CX_ELMNT)) == NULL)
+            goto done;
+        xml_flag_set(x2, XML_FLAG_TOP);
+        if (xml_copy(x1, x2) < 0)
+            goto done;
+    }
+    else{ /* copy x1 to x2 */
+        xml_free0(x2);
+        xml_type_set(x2, CX_ELMNT);
+        if (xml_name_set(x2, xml_name(x1)) < 0)
+            goto done;
+        xml_flag_set(x2, XML_FLAG_TOP);
+        if (xml_copy(x1, x2) < 0)
+            goto done;
+    }
+    de2->de_xml = x2;
+    /* File handling based on destination cache status:
+     * FILE / FILE_INMEM: write to file. INMEM: skip file write.
+     * If destination is file-only, also discard the in-mem copy afterwards.
+     */
+    if (xmldb_cache_status_get(de2) != XMLDB_CACHE_INMEM){
+        if (xmldb_cache_status_get(de1) == XMLDB_CACHE_INMEM){
+            if (xmldb_populate(h, to) < 0)
+                goto done;
+            if (xmldb_write_cache2file(h, to) < 0)
+                goto done;
+        }
+        else if (xmldb_copy_file(h, from, to) < 0)
+            goto done;
+        /* FILE-only: discard in-mem cache after writing to disk */
+        if (xmldb_cache_status_get(de2) == XMLDB_CACHE_FILE){
+            if (de2->de_xml != NULL){
+                xml_free(de2->de_xml);
+                de2->de_xml = NULL;
+            }
+        }
+    }
+    retval = 0;
+ done:
+    clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "retval:%d", retval);
+    return retval;
+}
+
+/*! Copy datastore from db1 to db2, both cache and datastore
+ *
+ * May include copying datastore directory structure
+ * @param[in]  h     Clixon handle
+ * @param[in]  from  Source datastore
+ * @param[in]  to    Destination datastore
+ * @retval     0     OK
+ * @retval    -1     Error
+  */
+int
+xmldb_copy(clixon_handle h,
+           const char   *from,
+           const char   *to)
+{
+    db_elmnt   *de1;
+    db_elmnt   *de2;
+
+    clixon_debug(CLIXON_DBG_DATASTORE, "copy %s to %s", from, to);
+    if ((de1 = xmldb_find(h, from)) == NULL)
+        de1 = xmldb_new(h, from);
+    if ((de2 = xmldb_find(h, to)) == NULL)
+        de2 = xmldb_new(h, to);
+    return xmldb_copy_de(h, de1, de2);
 }
 
 /*! Lock database
@@ -393,19 +814,19 @@ xmldb_copy(clixon_handle h,
  * @retval     0    OK
  * @retval    -1    Error
  */
-int 
-xmldb_lock(clixon_handle h, 
-           const char   *db, 
+int
+xmldb_lock(clixon_handle h,
+           const char   *db,
            uint32_t      id)
 {
-    db_elmnt  *de = NULL;
-    db_elmnt   de0 = {0,};
+    db_elmnt *de = NULL;
 
-    if ((de = clicon_db_elmnt_get(h, db)) != NULL)
-        de0 = *de;
-    de0.de_id = id;
-    gettimeofday(&de0.de_tv, NULL);
-    clicon_db_elmnt_set(h, db, &de0);
+    if ((de = xmldb_find(h, db)) == NULL){
+        if ((de = xmldb_new(h, db)) == NULL)
+            return -1;
+    }
+    de->de_id = id;
+    gettimeofday(&de->de_tv, NULL);
     clixon_debug(CLIXON_DBG_DATASTORE, "%s: locked by %u",  db, id);
     return 0;
 }
@@ -422,17 +843,16 @@ int
 xmldb_unlock(clixon_handle h,
              const char   *db)
 {
-    db_elmnt  *de = NULL;
+    db_elmnt *de = NULL;
 
-    if ((de = clicon_db_elmnt_get(h, db)) != NULL){
+    if ((de = xmldb_find(h, db)) != NULL){
         de->de_id = 0;
         memset(&de->de_tv, 0, sizeof(struct timeval));
-        clicon_db_elmnt_set(h, db, de);
     }
     return 0;
 }
 
-/*! Unlock all databases locked by session-id (eg process dies) 
+/*! Unlock all databases locked by session-id (eg process dies)
  *
  * @param[in]  h   Clixon handle
  * @param[in]  id  Session id
@@ -454,11 +874,10 @@ xmldb_unlock_all(clixon_handle h,
         goto done;
     /* Identify the ones locked by client id */
     for (i = 0; i < klen; i++) {
-        if ((de = clicon_db_elmnt_get(h, keys[i])) != NULL &&
+        if ((de = xmldb_find(h, keys[i])) != NULL &&
             de->de_id == id){
             de->de_id = 0;
             memset(&de->de_tv, 0, sizeof(struct timeval));
-            clicon_db_elmnt_set(h, keys[i], de);
         }
     }
     retval = 0;
@@ -472,7 +891,7 @@ xmldb_unlock_all(clixon_handle h,
  *
  * @param[in] h   Clixon handle
  * @param[in] db  Database
- * @retval    >0  Session id of locker
+ * @retval   >0   Session id of locker
  * @retval    0   Not locked
  * @retval   -1   Error
  */
@@ -482,9 +901,9 @@ xmldb_islocked(clixon_handle h,
 {
     db_elmnt  *de;
 
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL)
+    if ((de = xmldb_find(h, db)) == NULL)
         return 0;
-    return de->de_id;
+    return xmldb_id_get(de);
 }
 
 /*! Get timestamp of when database was locked
@@ -502,7 +921,7 @@ xmldb_lock_timestamp(clixon_handle   h,
 {
     db_elmnt  *de;
 
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL)
+    if ((de = xmldb_find(h, db)) == NULL)
         return -1;
     memcpy(tv, &de->de_tv, sizeof(*tv));
     return 0;
@@ -521,11 +940,18 @@ int
 xmldb_exists(clixon_handle h,
              const char   *db)
 {
-    int                 retval = -1;
-    char               *filename = NULL;
-    struct stat         sb;
+    int         retval = -1;
+    char       *filename = NULL;
+    struct stat sb;
+    db_elmnt   *de;
 
     clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "%s", db);
+    /* INMEM datastores have no file; treat as existing if entry is registered */
+    if ((de = xmldb_find(h, db)) != NULL &&
+        xmldb_cache_status_get(de) == XMLDB_CACHE_INMEM){
+        retval = 1;
+        goto done;
+    }
     if (xmldb_db2file(h, db, &filename) < 0)
         goto done;
     if (lstat(filename, &sb) < 0)
@@ -557,11 +983,14 @@ xmldb_clear(clixon_handle h,
     cxobj    *xt = NULL;
     db_elmnt *de = NULL;
 
-    if ((de = clicon_db_elmnt_get(h, db)) != NULL){
+    if ((de = xmldb_find(h, db)) != NULL){
         if ((xt = de->de_xml) != NULL){
             xml_free(xt);
             de->de_xml = NULL;
         }
+        de->de_modified = 0;
+        de->de_id = 0;
+        memset(&de->de_tv, 0, sizeof(struct timeval));
     }
     return 0;
 }
@@ -572,8 +1001,12 @@ xmldb_clear(clixon_handle h,
  * @param[in]  db  Database
  * @retval     0   OK
  * @retval    -1   Error
-
- * @note  Datastore is not actually deleted so that a backend after dropping priviliges can re-create it
+ * @note Datastores / dirs are not actually deleted so that a backend after dropping priviliges
+ *       can re-create them. It is not possible to drop priviliges when private candidate option
+ *       is enabled because candidate datastores are created dynamically for each session.
+ *       However, privcand deletes and creates candidates continuously and are teherefore deleted.
+ *       This also means you cannot run privcand and drop-privs.
+ *       This needs a redesign, possibly a chroot of XMLDB_DIR under clicon usage
  */
 int
 xmldb_delete(clixon_handle h,
@@ -584,52 +1017,52 @@ xmldb_delete(clixon_handle h,
     struct stat    st = {0,};
     cbuf          *cb = NULL;
     char          *subdir = NULL;
-    struct dirent *dp = NULL;
-    int            ndp;
-    int            i;
-    char          *regexp = NULL;
+    db_elmnt      *de;
+    int            del = 0;
 
     clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "%s", db);
     if (xmldb_clear(h, db) < 0)
         goto done;
-    if (xmldb_db2file(h, db, &filename) < 0)
-        goto done;
-    if (lstat(filename, &st) == 0)
-        if (truncate(filename, 0) < 0){
-            clixon_err(OE_DB, errno, "truncate %s", filename);
-            goto done;
-        }
     if (clicon_option_bool(h, "CLICON_XMLDB_MULTI")){
         if (xmldb_db2subdir(h, db, &subdir) < 0)
             goto done;
         if (stat(subdir, &st) == 0){
-            if ((ndp = clicon_file_dirent(subdir, &dp, regexp, S_IFREG)) < 0)
+            if (clixon_dir_remove_files(subdir, NULL, NULL) < 0)
                 goto done;
-            if ((cb = cbuf_new()) == NULL){
-                clixon_err(OE_XML, errno, "cbuf_new");
+            clixon_debug(CLIXON_DBG_DATASTORE, "rmdir %s", subdir);
+            if (rmdir(subdir) < 0){
+                clixon_err(OE_DB, errno, "rmdir %s", subdir);
                 goto done;
             }
-            for (i = 0; i < ndp; i++){
-                cbuf_reset(cb);
-                cprintf(cb, "%s/%s", subdir, dp[i].d_name);
-                if (unlink(cbuf_get(cb)) < 0){
-                    clixon_err(OE_DB, errno, "unlink(%s)", cbuf_get(cb));
+        }
+    }
+    else {
+        if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")) {
+            if ((de = xmldb_find(h, db)) != NULL)
+                del = xmldb_candidate_get(de);
+        }
+        if (xmldb_db2file(h, db, &filename) < 0)
+            goto done;
+        if (lstat(filename, &st) == 0) {
+            if (del) {
+                clixon_debug(CLIXON_DBG_DATASTORE, "unlink %s", filename);
+                if (unlink(filename) < 0) {
+                    clixon_err(OE_DB, errno, "unlink %s", filename);
                     goto done;
                 }
             }
-            if (rmdir(subdir) < 0){
-#if 0 /* Ignore this for now, there are some cornercases where this is problamatic, see confirmed-commit */
-                clixon_err(OE_DB, errno, "rmdir(%s)", subdir);
-                goto done;
-#endif
+            else {
+                clixon_debug(CLIXON_DBG_DATASTORE, "truncate %s", filename);
+                if (truncate(filename, 0) < 0){
+                    clixon_err(OE_DB, errno, "truncate %s", filename);
+                    goto done;
+                }
             }
         }
     }
     retval = 0;
  done:
     clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "retval:%d", retval);
-    if (dp)
-        free(dp);
     if (cb)
         cbuf_free(cb);
     if (subdir)
@@ -639,12 +1072,67 @@ xmldb_delete(clixon_handle h,
     return retval;
 }
 
+/*! Clear datastores matching pattern, clear cache if any. Remove file and dir
+ *
+ * @param[in] h       Clixon handle
+ * @param[in] pattern regexp
+ * @retval    0       OK
+ * @retval   -1       Error
+ */
+int
+xmldb_delete_pattern(clixon_handle h,
+                     const char   *pattern)
+{
+    int            retval = -1;
+    char          *dir;
+    struct dirent *dp = NULL;
+    int            ndp;
+    cbuf          *cb = NULL;
+    char          *subdir;
+    int            i;
+
+    if ((dir = clicon_xmldb_dir(h)) == NULL){
+        clixon_err(OE_FATAL, 0, "CLICON_XMLDB_DIR not set");
+        goto done;
+    }
+    /* shared is candidate_db; privcand is candidate.56_db and candidate-orig.56_db */
+    if (clixon_dir_remove_files(dir, NULL, pattern) < 0)
+        goto done;
+    /* multi is candidate.d/0.xml and candidate.56.d/0.xml */
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    if ((ndp = clicon_file_dirent(dir, &dp, pattern, S_IFDIR)) < 0)
+        goto done;
+    for (i = 0; i < ndp; i++) {
+        if (clixon_dir_remove_files(dir, dp[i].d_name, "\\.xml") < 0)
+            goto done;
+        cbuf_reset(cb);
+        cprintf(cb, "%s/%s", dir, dp[i].d_name);
+        subdir = cbuf_get(cb);
+        clixon_debug(CLIXON_DBG_DATASTORE, "rmdir %s", subdir);
+        if (rmdir(subdir) < 0){
+            clixon_err(OE_DB, errno, "rmdir %s", subdir);
+            goto done;
+        }
+    }
+    retval = 0;
+done:
+    if (dp)
+        free(dp);
+    if (cb)
+        cbuf_free(cb);
+    return retval;
+}
+
 /*! Create a database. Open database for writing.
  *
  * @param[in]  h   Clixon handle
  * @param[in]  db  Database
  * @retval     0   OK
  * @retval    -1   Error
+ * @see xmldb_new
  */
 int
 xmldb_create(clixon_handle h,
@@ -655,25 +1143,22 @@ xmldb_create(clixon_handle h,
     int         fd = -1;
     db_elmnt   *de = NULL;
     cxobj      *xt = NULL;
-    char       *subdir = NULL;
-    struct stat st = {0,};
 
     clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "%s", db);
-    if ((de = clicon_db_elmnt_get(h, db)) != NULL){
+    if ((de = xmldb_find(h, db)) != NULL){
         if ((xt = de->de_xml) != NULL){
             xml_free(xt);
             de->de_xml = NULL;
         }
     }
+    /* INMEM datastores have no backing file */
+    if (de != NULL && xmldb_cache_status_get(de) == XMLDB_CACHE_INMEM){
+        retval = 0;
+        goto done;
+    }
     if (clicon_option_bool(h, "CLICON_XMLDB_MULTI")){
-        if (xmldb_db2subdir(h, db, &subdir) < 0)
+        if (check_create_multidir(h, db) < 0)
             goto done;
-        if (stat(subdir, &st) < 0){
-            if (mkdir(subdir, S_IRWXU|S_IRGRP|S_IWGRP|S_IXGRP|S_IROTH|S_IXOTH) < 0){
-                clixon_err(OE_UNIX, errno, "mkdir(%s)", subdir);
-                goto done;
-            }
-        }
     }
     if (xmldb_db2file(h, db, &filename) < 0)
         goto done;
@@ -684,8 +1169,6 @@ xmldb_create(clixon_handle h,
     retval = 0;
  done:
     clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "retval:%d", retval);
-    if (subdir)
-        free(subdir);
     if (filename)
         free(filename);
     if (fd != -1)
@@ -714,160 +1197,6 @@ xmldb_db_reset(clixon_handle h,
     return 0;
 }
 
-/*! Get datastore XML cache
- *
- * @param[in]  h    Clixon handle
- * @param[in]  db   Database name
- * @retval     xml  XML cached tree or NULL
- */
-cxobj *
-xmldb_cache_get(clixon_handle h,
-                const char   *db)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL)
-        return NULL;
-    return de->de_xml;
-}
-
-/*! Get modified flag from datastore
- *
- * @param[in]  h     Clixon handle
- * @param[in]  db    Database name
- * @retval     1     Db is modified
- * @retval     0     Db is not modified
- * @retval    -1     Error (datastore does not exist)
- * @note This only makes sense for "candidate", see RFC 6241 Sec 7.5
- * @note This only works if db cache is used,...
- */
-int
-xmldb_modified_get(clixon_handle h,
-                   const char   *db)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL){
-        clixon_err(OE_CFG, EFAULT, "datastore %s does not exist", db);
-        return -1;
-    }
-    return de->de_modified;
-}
-
-/*! Set modified flag from datastore
- *
- * @param[in]  h     Clixon handle
- * @param[in]  db    Database name
- * @param[in]  value 0 or 1
- * @retval     0     OK
- * @retval    -1     Error (datastore does not exist)
- * @note This only makes sense for "candidate", see RFC 6241 Sec 7.5
- */
-int
-xmldb_modified_set(clixon_handle h,
-                   const char   *db,
-                   int           value)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL){
-        clixon_err(OE_CFG, EFAULT, "datastore %s does not exist", db);
-        return -1;
-    }
-    de->de_modified = value;
-    return 0;
-}
-
-/*! Get empty flag from datastore (the datastore was empty ON LOAD)
- *
- * @param[in]  h     Clixon handle
- * @param[in]  db    Database name
- * @retval     1     Db was empty on load
- * @retval     0     Db was not empty on load
- * @retval    -1     Error (datastore does not exist)
- */
-int
-xmldb_empty_get(clixon_handle h,
-                const char   *db)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL){
-        clixon_err(OE_CFG, EFAULT, "datastore %s does not exist", db);
-        return -1;
-    }
-    return de->de_empty;
-}
-
-/*! Set empty flag from datastore (the datastore was empty ON LOAD)
- *
- * @param[in]  h     Clixon handle
- * @param[in]  db    Database name
- * @param[in]  value 0 or 1
- * @retval     0     OK
- * @retval    -1     Error (datastore does not exist)
- */
-int
-xmldb_empty_set(clixon_handle h,
-                const char   *db,
-                int           value)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL){
-        clixon_err(OE_CFG, EFAULT, "datastore %s does not exist", db);
-        return -1;
-    }
-    de->de_empty = value;
-    return 0;
-}
-
-/*! Get volatile flag of datastore cache
- *
- * Whether to sync cache to disk on every update (ie xmldb_put)
- * @param[in]  h     Clixon handle
- * @param[in]  db    Database name
- * @retval     1     Db was empty on load
- * @retval     0     Db was not empty on load
- * @retval    -1     Error (datastore does not exist)
- */
-int
-xmldb_volatile_get(clixon_handle h,
-                   const char   *db)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL){
-        clixon_err(OE_CFG, EFAULT, "datastore %s does not exist", db);
-        return -1;
-    }
-    return de->de_volatile;
-}
-
-/*! Set datastore status of datastore cache
- *
- * Whether to sync cache to disk on every update (ie xmldb_put)
- * @param[in]  h     Clixon handle
- * @param[in]  db    Database name
- * @param[in]  value 0 or 1
- * @retval     0     OK
- * @retval    -1     Error (datastore does not exist)
- */
-int
-xmldb_volatile_set(clixon_handle h,
-                   const char   *db,
-                   int           value)
-{
-    db_elmnt *de;
-
-    if ((de = clicon_db_elmnt_get(h, db)) == NULL){
-        clixon_err(OE_CFG, EFAULT, "datastore %s does not exist", db);
-        return -1;
-    }
-    de->de_volatile = value;
-    return 0;
-}
-
 /* Print the datastore meta-info to file
  */
 int
@@ -884,7 +1213,7 @@ xmldb_print(clixon_handle h,
         goto done;
     for (i = 0; i < klen; i++){
         /* XXX name */
-        if ((de = clicon_db_elmnt_get(h, keys[i])) == NULL)
+        if ((de = xmldb_find(h, keys[i])) == NULL)
             continue;
         fprintf(f, "Datastore:  %s\n", keys[i]);
         fprintf(f, "  Session:  %u\n", de->de_id);
@@ -952,22 +1281,25 @@ xmldb_rename(clixon_handle h,
  * @retval     1      OK
  * @retval     0      YANG assigment and default assignment not made
  * @retval    -1      General error, check specific clicon_errno, clicon_suberrno
+ * @see xmldb_get_cache  Consider using this instead
  */
 int
 xmldb_populate(clixon_handle h,
                const char   *db)
 {
     int        retval = -1;
-    cxobj     *x;
+    cxobj     *x = NULL;
     yang_stmt *yspec;
+    db_elmnt  *de;
     int        ret;
 
-    if ((x = xmldb_cache_get(h, db)) == NULL){
+    if ((de = xmldb_find(h, db)) == NULL ||
+        (x = xmldb_cache_get(de)) == NULL){
         clixon_err(OE_XML, 0, "XML cache not found");
         goto done;
     }
     yspec = clicon_dbspec_yang(h);
-    if ((ret = xml_bind_yang(h, x, YB_MODULE, yspec, NULL)) < 0)
+    if ((ret = xml_bind_yang(h, x, YB_MODULE, yspec, 0, NULL)) < 0)
         goto done;
     if (ret == 1){
         /* Add default global values (to make xpath below include defaults) */
@@ -1019,5 +1351,145 @@ xmldb_multi_upgrade(clixon_handle h,
         free(fromfile);
     if (tofile)
         free(tofile);
+    return retval;
+}
+
+/*! Change owner of datastore file to given uid and gid
+ *
+ * @param[in]  h    Clixon handle
+ * @param[in]  db   Datastore
+ * @param[in]  uid  User id
+ * @param[in]  gid  Group id
+ * @retval     0    OK
+ * @retval    -1    Error
+ */
+int
+xmldb_drop_priv(clixon_handle h,
+                const char   *db,
+                uid_t         uid,
+                gid_t         gid)
+{
+    int         retval = -1;
+    char       *filename = NULL;
+
+    if (xmldb_db2file(h, db, &filename) < 0)
+        goto done;
+    if (chown(filename, uid, gid) < 0){
+        clixon_err(OE_UNIX, errno, "chown %s", filename);
+        goto done;
+    }
+    retval = 0;
+ done:
+    if (filename)
+        free(filename);
+    return retval;
+}
+
+/*! Get system-only config data by calling user callback
+ *
+ * @param[in]     h       Clixon handle
+ * @param[in]     xpath   XPath selection, may be used to filter early
+ * @param[in]     nsc     XML Namespace context for xpath
+ * @param[in,out] xret    Existing XML tree, merge x into this, or rpc-error
+ * @retval        1       OK
+ * @retval        0       Statedata callback failed (error in xret)
+ * @retval       -1       Error (fatal)
+ */
+int
+xmldb_system_only_config(clixon_handle h,
+                         const char   *xpath,
+                         cvec         *nsc,
+                         cxobj       **xret)
+{
+    int        retval = -1;
+    yang_stmt *yspec;
+    int        ret;
+
+    clixon_debug(CLIXON_DBG_BACKEND, "");
+    if ((yspec = clicon_dbspec_yang(h)) == NULL){
+        clixon_err(OE_YANG, ENOENT, "No yang spec");
+        goto done;
+    }
+    if ((ret = clixon_plugin_system_only_all(h, yspec, nsc, (char*)xpath, xret)) < 0)
+        goto done;
+    if (ret == 0)
+        goto fail;
+    retval = 1; /* OK */
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Get candidate datastore, if privcand return private, otherwise shared
+ *
+ * @param[in]  h     Clixon handle
+ * @param[in]  name  Name, typically "candidate"
+ * @param[in]  ceid  Client/session id
+ * @param[out] dep   Datastore element if given
+ * @param[out] db    Datastore name if given, pointer into de
+ * @retval     0     OK element
+ * @retval    -1     Error
+ */
+int
+xmldb_candidate_find(clixon_handle h,
+                     const char   *name,
+                     uint32_t      ceid,
+                     db_elmnt    **dep,
+                     char        **db)
+{
+    int       retval = -1;
+    cbuf     *cb = NULL;
+    db_elmnt *de = NULL;
+    int       privcand;
+
+    privcand = clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE");
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "%s", name);
+    if (privcand){
+        cprintf(cb, ".%u", ceid);
+    }
+    if ((de = xmldb_find(h, cbuf_get(cb))) != NULL){
+        if (dep)
+            *dep = de;
+        if (db)
+            *db = xmldb_name_get(de);
+    }
+    retval = 0;
+ done:
+    if (cb)
+        cbuf_free(cb);
+    return retval;
+}
+
+/*! Do post-commit stuff, typically privcand
+ */
+int
+xmldb_post_commit(clixon_handle h,
+                  uint32_t      ceid)
+{
+    int   retval = -1;
+    char *db0 = NULL;
+    char *db1 = NULL;
+
+    if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        if (xmldb_candidate_find(h, "candidate", ceid, NULL, &db0) < 0)
+            goto done;
+        /* Remove candidate and candidate-orig*/
+        if (xmldb_delete(h, db0) < 0)
+            goto done;
+        if (xmldb_candidate_find(h, "candidate-orig", ceid, NULL, &db1) < 0)
+            goto done;
+        if (db1 != NULL){
+            if (xmldb_delete(h, db1) < 0)
+                goto done;
+        }
+    }
+    retval = 0;
+ done:
     return retval;
 }

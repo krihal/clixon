@@ -34,9 +34,7 @@
   *
   * Return errors
   * @see RFC 7231 Hypertext Transfer Protocol (HTTP/1.1): Semantics and Content
-
-
- * "api-path" is "URI-encoded path expression" definition in RFC8040 3.5.3
+  * "api-path" is "URI-encoded path expression" definition in RFC8040 3.5.3
 */
 
 #ifdef HAVE_CONFIG_H
@@ -128,6 +126,8 @@ restconf_not_acceptable(clixon_handle  h,
         goto done;
     retval = 0;
  done:
+    if (xerr)
+        xml_free(xerr);
     return retval;
 }
 
@@ -306,14 +306,14 @@ api_return_err(clixon_handle  h,
         clixon_debug(CLIXON_DBG_RESTCONF, "code:%d", code);
         if (pretty){
             cprintf(cb, "{\n\"ietf-restconf:errors\" : ");
-            if (clixon_json2cbuf(cb, xerr, pretty, 0, 0) < 0)
+            if (clixon_json2cbuf(cb, xerr, pretty, 0, 0, 0) < 0)
                 goto done;
             cprintf(cb, "\n}\r\n");
         }
         else{
             cprintf(cb, "{");
             cprintf(cb, "\"ietf-restconf:errors\":");
-            if (clixon_json2cbuf(cb, xerr, pretty, 0, 0) < 0)
+            if (clixon_json2cbuf(cb, xerr, pretty, 0, 0, 0) < 0)
                 goto done;
             cprintf(cb, "}\r\n");
         }

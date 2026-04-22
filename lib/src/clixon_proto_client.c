@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -33,10 +33,10 @@
 
   ***** END LICENSE BLOCK *****
 
- * 
+ *
  * Client-side functions for clicon_proto protocol
- * Historically this code was part of the clicon_cli application. But
- * it should (is?) be general enough to be used by other applications.
+ * Not strict delimiter between these functions and the ones in
+ * clixon_proto.[ch], but these are "higher level"
  */
 
 #ifdef HAVE_CONFIG_H
@@ -83,258 +83,317 @@
 #include "clixon_xml_sort.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_xml_io.h"
+#include "clixon_nacm.h"
 #include "clixon_proto_client.h"
 
 #define PERSIST_ID_XML_FMT "<persist-id>%s</persist-id>"
 #define PERSIST_XML_FMT "<persist>%s</persist>"
 #define TIMEOUT_XML_FMT "<confirm-timeout>%u</confirm-timeout>"
 
-/*! Connect to internal netconf socket
+/*! Create hello NETCONF message
  *
- * @param[in]  h     Clixon handle
- * @param[out] sockp Socket
- * @retval     0     OK
- * @retval    -1     Error
+ * @param[in]     h            Clixon handle
+ * @param[in,out] cb           Write hello msg in this buffer, assumed created on entry
+ * @param[in]     transport0   Input transport, if NULL will be retreived from session data
+ * @param[in]     source_host0 Input host, if NULL will be retreived from session data
+ * @retval        0            OK
  */
-int
-clicon_rpc_connect(clixon_handle h,
-                   int          *sockp)
+static int
+create_hello(clixon_handle h,
+             cbuf         *cb,
+             char         *transport,
+             char         *source_host)
+{
+    char  *username;
+    int    clixon_lib = 0;
+    char  *ns = NULL;
+    char  *prefix = NULL;
+
+    cprintf(cb, "<hello xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    if ((username = clicon_username_get(h)) != NULL){
+        cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, username);
+        clixon_lib++;
+    }
+    /* RFC 6022 session parameters transport and source-host */
+    clicon_data_get(h, "session-namespace", &ns);
+    clicon_data_get(h, "session-namespace-prefix", &prefix);
+    if (transport == NULL)
+        clicon_data_get(h, "session-transport", &transport);
+    if (transport){
+        cprintf(cb, " %s:transport=\"%s\"", CLIXON_LIB_PREFIX, transport);
+        clixon_lib++;
+    }
+    if (source_host == NULL)
+        clicon_data_get(h, "session-source-host", &source_host);
+    if (source_host){
+        cprintf(cb, " %s:source-host=\"%s\"", CLIXON_LIB_PREFIX, source_host);
+        clixon_lib++;
+    }
+    if (clixon_lib)
+        cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    cprintf(cb, ">");
+    cprintf(cb, "<capabilities><capability>%s</capability></capabilities>",
+            NETCONF_BASE_CAPABILITY_1_1);
+    cprintf(cb, "</hello>");
+    return 0;
+}
+
+static int
+parse_hello(clixon_handle h,
+            cxobj        *xret,
+            uint32_t     *id)
 {
     int    retval = -1;
-    char  *sockstr = NULL;
-    int    port;
+    cxobj *xerr;
+    cxobj *x;
+    char  *b;
+    int    ret;
 
-    if ((sockstr = clicon_sock_str(h)) == NULL){
-        clixon_err(OE_FATAL, 0, "CLICON_SOCK option not set");
+    if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Hello");
         goto done;
     }
-    /* What to do if inet socket? */
-    switch (clicon_sock_family(h)){
-    case AF_UNIX:
-        if (clicon_rpc_connect_unix(h, sockstr, sockp) < 0){
-#if 0
-            if (errno == ESHUTDOWN)
-                /* Maybe could reconnect on a higher layer, but lets fail
-                   loud and proud */
-                cligen_exiting_set(cli_cligen(h), 1);
-#endif
-            goto done;
-        }
-        break;
-    case AF_INET:
-        if ((port = clicon_sock_port(h)) < 0){
-            clixon_err(OE_FATAL, 0, "CLICON_SOCK option not set");
-            goto done;
-        }
-        if (port < 0){
-            clixon_err(OE_FATAL, 0, "CLICON_SOCK_PORT not set");
-            goto done;
-        }
-        if (clicon_rpc_connect_inet(h, sockstr, port, sockp) < 0)
-            goto done;
-        break;
+    if ((x = xpath_first(xret, NULL, "hello/session-id")) == NULL){
+        clixon_err(OE_XML, 0, "hello session-id");
+        goto done;
+    }
+    b = xml_body(x);
+    if (id && (ret = parse_uint32(b, id, NULL)) <= 0){
+        clixon_err(OE_XML, errno, "parse_uint32");
+        goto done;
     }
     retval = 0;
  done:
     return retval;
 }
 
-/*! Connect to backend or use cached socket and send RPC
+/*! Send internal netconf rpc from client to backend, opt return new socket
  *
- * @param[in]  h        Clixon handle
- * @param[in]  msg      Encoded message
- * @param[in]  cache    Use cached (client) socket, otherwise generate new socket
- * @param[out] retdate  Returned data as string
- * @param[out] eof      Set if eof encountered
- * @param[out] sp       Returned socket
- * @retval     0        OK
- * @retval    -1        Error
+ * Some complexity in trying to restart socket if (cached) returns eof
+ * This is if backend has restarted. The restart is nice if you want
+ * client to survive backen restarts.
+ * This is not done for notification (sock0!=0) since if backend is restarted,
+ * event streams are gone
+ * @param[in]   h      Clixon handle
+ * @param[in]   cbsend NETCONF Message buffer
+ * @param[in]   s0     Socket to use
+ * @param[out]  xret0  Return value from backend as xml tree. Free w xml_free
+ * @param[out]  sock0  If pointer exists, dont close socket to backend onsuccess
+ *                     and return it here. For keeping notify socket open.
+ * @retval      1      OK
+ * @retval      0      EOF
+ * @retval     -1      Error
  */
 static int
-clicon_rpc_msg_once(clixon_handle      h,
-                    struct clicon_msg *msg,
-                    int                cache,
-                    char             **retdata,
-                    int               *eof,
-                    int               *sp)
+clixon_rpc_msg2(clixon_handle h,
+                cbuf         *cbsend,
+                int           s,
+                cxobj       **xret0)
 {
-    int retval = -1;
-    int s;
+    int    retval = -1;
+    cbuf  *cbrcv = NULL;
+    cxobj *xret = NULL;
+    int    eof = 0;
 
-    if (cache){
-        if ((s = clicon_client_socket_get(h)) < 0){
-            if (clicon_rpc_connect(h, &s) < 0)
-                goto done;
-            clicon_client_socket_set(h, s);
-        }
-    }
-    else if (clicon_rpc_connect(h, &s) < 0)
+    clixon_debug(CLIXON_DBG_DEFAULT | CLIXON_DBG_DETAIL, "");
+    if (s < 0){
+        clixon_err(OE_NETCONF, EINVAL, "s is < 0");
         goto done;
-    if (clicon_rpc(s, clicon_sock_str(h), msg, retdata, eof) < 0){
+    }
+    if (clixon_rpc11(s, clicon_sock_str(h), cbsend, &cbrcv, &eof) < 0){
         /* 2. check socket shutdown AFTER rpc */
-        close(s);
-        s = -1;
-        clicon_client_socket_set(h, -1);
         goto done;
     }
-    if (sp)
-        *sp = s;
-    retval = 0;
+    if (eof)
+        goto eof;
+    if (cbrcv && cbuf_get(cbrcv)){
+        /* NONE: Cannot bind yang, need to know RPC name (eg "lock") */
+        if (clixon_xml_parse_string(cbuf_get(cbrcv), YB_NONE, NULL, &xret, NULL) < 0)
+            goto done;
+    }
+    if (xret0){
+        *xret0 = xret;
+        xret = NULL;
+    }
+    retval = 1;
  done:
+    clixon_debug(CLIXON_DBG_DEFAULT | CLIXON_DBG_DETAIL, "retval:%d", retval);
+    if (cbrcv)
+        cbuf_free(cbrcv);
+    if (xret)
+        xml_free(xret);
     return retval;
+ eof:
+    retval = 0;
+    goto done;
 }
 
 /*! Send internal netconf rpc from client to backend
  *
  * @param[in]    h      Clixon handle
- * @param[in]    msg    Encoded message. Deallocate with free
+ * @param[in]    cbsend NETCONF Message buffer
  * @param[out]   xret0  Return value from backend as xml tree. Free w xml_free
  * @retval       0      OK
  * @retval      -1      Error
- * @note xret is populated with yangspec according to standard handle yangspec
- * @note side-effect, a socket created here is cached
+ * @note side-effect, a socket created here is cached in clicon_client_socket
  * @see clicon_rpc_msg_persistent
- * @see clicon_rpc_close_session
  */
 int
-clicon_rpc_msg(clixon_handle      h,
-               struct clicon_msg *msg,
-               cxobj            **xret0)
+clicon_rpc_msg(clixon_handle h,
+               cbuf         *cbsend,
+               cxobj       **xret0)
 {
-    int     retval = -1;
-    char   *retdata = NULL;
-    cxobj  *xret = NULL;
-    int     s = -1;
-    int     eof = 0;
+    int      retval = -1;
+    int      s = -1;
+    cbuf    *cb = NULL;
+    cbuf    *cbrcv = NULL;
+    cxobj   *xret = NULL;
+    uint32_t id;
+    int      cached = 1;
+    int      ret;
 
-    clixon_debug(CLIXON_DBG_DEFAULT | CLIXON_DBG_DETAIL, "");
-#ifdef RPC_USERNAME_ASSERT
-    assert(strstr(msg->op_body, "username")!=NULL); /* XXX */
-#endif
-    /* Create a socket and connect to it, either UNIX, IPv4 or IPv6 per config options */
-    if (clicon_rpc_msg_once(h, msg, 1, &retdata, &eof, &s) < 0)
+    if ((s = clicon_client_socket_get(h)) < 0){
+        cached = 0;
+        if (clixon_rpc_connect(h, &s) < 0)
+            goto done;
+        if ((cb = cbuf_new()) == NULL){
+            clixon_err(OE_XML, errno, "cbuf_new");
+            goto done;
+        }
+        if (create_hello(h, cb, NULL, NULL) < 0)
+            goto done;
+        if ((ret = clixon_rpc_msg2(h, cb, s, &xret)) < 0){
+            close(s); s = -1;
+            goto done;
+        }
+        if (ret == 0){
+            clixon_err(OE_PROTO, ESHUTDOWN, "NETCONF Hello to backend failed with EOF.");
+            close(s); s = -1;
+            goto done;
+        }
+        if (parse_hello(h, xret, &id) < 0)
+            goto done;
+    }
+    if ((ret = clixon_rpc_msg2(h, cbsend, s, xret0)) < 0){
+        close(s); s = -1;
         goto done;
-    if (eof){
-        /* 2. check socket shutdown AFTER rpc */
-        close(s);
-        s = -1;
-        clicon_client_socket_set(h, -1);
+    }
+    if (ret == 0){
+        close(s); s = -1;
 #ifdef PROTO_RESTART_RECONNECT
-        if (!clixon_exit_get()) { /* May be part of termination */
-            if (clicon_rpc_msg_once(h, msg, 1, &retdata, &eof, NULL) < 0)
+        if (cached && !clixon_exit_get()){ /* try again */
+            int eof = 0;
+
+            if (clixon_rpc_connect(h, &s) < 0) /* Create socket */
                 goto done;
-            if (eof){
-                close(s);
-                s = -1;
-                clicon_client_socket_set(h, -1);
+            /* Second time do not encapsulate by not calling the 11 fn */
+            if (clixon_msg_send(s, clicon_sock_str(h), cbsend) < 0){
+                close(s); s = -1;
+                goto done;
+            }
+            if (clixon_msg_rcv11(s, clicon_sock_str(h), 0, &cbrcv, &eof) < 0){
+                close(s); s = -1;
+                goto done;
+            }
+            if (eof == 1){
+                clixon_err(OE_PROTO, ESHUTDOWN, "Unexpected close of CLICON_SOCK. Clixon backend daemon may have crashed.");
+                close(s); s = -1;
+                goto done;
+            }
+            if (cbrcv && cbuf_get(cbrcv)){
+                /* NONE: Cannot bind yang, need to know RPC name (eg "lock") */
+                if (clixon_xml_parse_string(cbuf_get(cbrcv), YB_NONE, NULL, xret0, NULL) < 0)
+                    goto done;
+            }
+        }
+        else
+#endif
+            {
                 clixon_err(OE_PROTO, ESHUTDOWN, "Unexpected close of CLICON_SOCK. Clixon backend daemon may have crashed.");
                 goto done;
             }
-            /* To disable this restart, unset PROTO_RESTART_RECONNECT */
-            clicon_session_id_del(h);
-            clixon_log(h, LOG_WARNING, "The backend was probably restarted and the client has reconnected to the backend. Any locks or candidate edits are lost.");
-
-        }
-#else
-        clixon_err(OE_PROTO, ESHUTDOWN, "Unexpected close of CLICON_SOCK. Clixon backend daemon may have crashed.");
-        goto done;
-#endif
-    }
-
-    if (retdata){
-        /* Cannot populate xret here because need to know RPC name (eg "lock") in order to associate yang
-         * to reply.
-         */
-        if (clixon_xml_parse_string(retdata, YB_NONE, NULL, &xret, NULL) < 0)
-            goto done;
-    }
-    if (xret0){
-        *xret0 = xret;
-        xret = NULL;
     }
     retval = 0;
  done:
-    clixon_debug(CLIXON_DBG_DEFAULT | CLIXON_DBG_DETAIL, "retval:%d", retval);
-    if (retdata)
-        free(retdata);
+    clicon_client_socket_set(h, s);
     if (xret)
         xml_free(xret);
+    if (cb)
+        cbuf_free(cb);
+    if (cbrcv)
+        cbuf_free(cbrcv);
     return retval;
 }
 
-/*! Send internal netconf rpc from client to backend and return a persistent socket
+/*! Send netconf rpc from client to backend and return a persistent socket
  *
  * @param[in]   h      Clixon handle
- * @param[in]   msg    Encoded message. Deallocate with free
+ * @param[in]   cbsend NETCONF Message buffer
  * @param[out]  xret0  Return value from backend as xml tree. Free w xml_free
- * @param[out]  sock0  If pointer exists, do not close socket to backend on success 
+ * @param[out]  sock0  If pointer exists, do not close socket to backend on success
  *                     and return it here. For keeping a notify socket open
  * @retval      0      OK
  * @retval     -1      Error
- * @note xret is populated with yangspec according to standard handle yangspec
+ * @see clicon_rpc_msg
  */
 int
-clicon_rpc_msg_persistent(clixon_handle      h,
-                          struct clicon_msg *msg,
-                          cxobj            **xret0,
-                          int               *sock0)
+clicon_rpc_msg_persistent(clixon_handle h,
+                          cbuf         *cbsend,
+                          cxobj       **xret0,
+                          int          *sock0)
 {
-    int     retval = -1;
-    char   *retdata = NULL;
-    cxobj  *xret = NULL;
-    int     s = -1;
-    int     eof = 0;
+    int      retval = -1;
+    int      s = -1;
+    cbuf    *cb = NULL;
+    cxobj   *xret = NULL;
+    uint32_t id;
+    int      ret;
 
     if (sock0 == NULL){
         clixon_err(OE_NETCONF, EINVAL, "Missing socket pointer");
         goto done;
     }
-#ifdef RPC_USERNAME_ASSERT
-    assert(strstr(msg->op_body, "username")!=NULL); /* XXX */
-#endif
-    clixon_debug(CLIXON_DBG_DEFAULT, "request:%s", msg->op_body);
-    /* Create a socket and connect to it, either UNIX, IPv4 or IPv6 per config options */
-    if (clicon_rpc_msg_once(h, msg, 0, &retdata, &eof, &s) < 0)
+    if (clixon_rpc_connect(h, &s) < 0) /* Create socket */
         goto done;
-    if (eof){
-        /* 2. check socket shutdown AFTER rpc */
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    if (create_hello(h, cb, NULL, NULL) < 0)
+        goto done;
+    if ((ret = clixon_rpc_msg2(h, cb, s, &xret)) < 0 ||
+        ret == 0){
         close(s);
-        s = -1;
-        clicon_client_socket_set(h, -1);
-        /* Note here one could try a restart as done in clicon_rpc_msg, but seems not 
-         * right since if backend is restarted, the notification stream is gone.
-         */
-        clixon_err(OE_PROTO, ESHUTDOWN, "Unexpected close of CLICON_SOCK. Clixon backend daemon may have crashed.");
         goto done;
     }
-    clixon_debug(CLIXON_DBG_DEFAULT, "retdata:%s", retdata);
-
-    if (retdata){
-        /* Cannot populate xret here because need to know RPC name (eg "lock") in order to associate yang
-         * to reply.
-         */
-        if (clixon_xml_parse_string(retdata, YB_NONE, NULL, &xret, NULL) < 0)
-            goto done;
+    if (ret == 0){
+        clixon_err(OE_PROTO, ESHUTDOWN, "NETCONF Hello to backend failed with EOF.");
+        close(s);
+        goto done;
     }
-    if (xret0){
-        *xret0 = xret;
-        xret = NULL;
+    if (parse_hello(h, xret, &id) < 0)
+        goto done;
+    if ((ret = clixon_rpc_msg2(h, cbsend, s, xret0)) < 0){
+        close(s);
+        goto done;
     }
-    /* If returned, keep socket open, otherwise close it below */
-    *sock0 = s;
-    s = -1;
+    if (ret == 0){
+        clixon_err(OE_PROTO, ESHUTDOWN, "Unexpected close of CLICON_SOCK. Clixon backend daemon may have crashed.");
+        close(s);
+        goto done;
+    }
+    if (sock0)
+        *sock0 = s;
     retval = 0;
  done:
-    if (s >= 0)
-        close(s);
-    if (retdata)
-        free(retdata);
     if (xret)
         xml_free(xret);
+    if (cb)
+        cbuf_free(cb);
     return retval;
 }
 
-/*! Check if there is a valid (cached) session-id. If not, send a hello request to backend 
+/*! Check if there is a valid (cached) session-id. If not, send a hello request to backend
  *
  * Session-ids survive TCP sessions that are created for each message sent to the backend.
  * Clients use two approaches, either:
@@ -353,13 +412,15 @@ session_id_check(clixon_handle h,
     int      retval = -1;
     uint32_t id;
 
-    if (clicon_session_id_get(h, &id) < 0){ /* Not set yet */
+    /* Check if main session exist, or force new */
+    if (clicon_session_id_get(h, &id) < 0){
         if (clicon_hello_req(h, NULL, NULL, &id) < 0)
             goto done;
         clicon_session_id_set(h, id);
     }
     retval = 0;
-    *session_id = id;
+    if (session_id)
+        *session_id = id;
  done:
     return retval;
 }
@@ -383,45 +444,51 @@ session_id_check(clixon_handle h,
  * @see clicon_rpc_netconf_xml xml as tree instead of string
  */
 int
-clicon_rpc_netconf(clixon_handle  h,
-                   char          *xmlstr,
-                   cxobj        **xret,
-                   int           *sp)
+clicon_rpc_netconf(clixon_handle h,
+                   char         *xmlstr,
+                   cxobj       **xret,
+                   int          *sp)
 {
-    int                retval = -1;
-    uint32_t           session_id;
-    struct clicon_msg *msg = NULL;
+    int      retval = -1;
+    uint32_t session_id;
+    cbuf    *cbsend = NULL;
 
+#if 1
+    if (sp == NULL)
+#endif
     if (session_id_check(h, &session_id) < 0)
         goto done;
-    if ((msg = clicon_msg_encode(session_id, "%s", xmlstr)) < 0)
+    if ((cbsend = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
+    }
+    cprintf(cbsend, "%s", xmlstr);
     if (sp){
-        if (clicon_rpc_msg_persistent(h, msg, xret, sp) < 0)
+        if (clicon_rpc_msg_persistent(h, cbsend, xret, sp) < 0)
             goto done;
     }
-    else
-        if (clicon_rpc_msg(h, msg, xret) < 0)
+    else{
+        if (clicon_rpc_msg(h, cbsend, xret) < 0)
             goto done;
+    }
     retval = 0;
  done:
-    if (msg)
-        free(msg);
+    if (cbsend)
+        cbuf_free(cbsend);
     return retval;
 }
 
 /*! Generic xml netconf clicon rpc
  *
- * Want to go over to use netconf directly between client and server,...
  * @param[in]  h       clicon handle
- * @param[in]  xml     XML netconf tree 
+ * @param[in]  xml     XML netconf tree
  * @param[out] xret    Return XML netconf tree, error or OK
  * @param[out] sp      Socket pointer for notification, otherwise NULL
  * @retval     0       OK
  * @retval    -1       Error
  * @code
  *   cxobj *xret = NULL;
- *   int    s; 
+ *   int    s;
  *   if (clicon_rpc_netconf_xml(h, x, &xret, &s) < 0)
  *      err;
  *   xml_free(xret);
@@ -452,7 +519,7 @@ clicon_rpc_netconf_xml(clixon_handle  h,
         goto done;
     }
     rpcname = xml_name(xname); /* Store rpc name and use in yang binding after reply */
-    if (clixon_xml2cbuf(cb, xml, 0, 0, NULL, -1, 0) < 0)
+    if (clixon_xml2cbuf1(cb, xml, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
         goto done;
     if (clicon_rpc_netconf(h, cbuf_get(cb), xret, sp) < 0)
         goto done;
@@ -492,8 +559,9 @@ clicon_rpc_netconf_xml(clixon_handle  h,
  * @param[in]  xpath    XPath (or "")
  * @param[in]  nsc      Namespace context for filter
  * @param[in]  defaults Value of the with-defaults mode, rfc6243, or NULL
- * @param[out] xt       XML tree. Free with xml_free. 
- *                      Either <config> or <rpc-error>. 
+ * @param[in]  yb       Automatic yang bind: YB_MODULE or none: YB_NONE
+ * @param[out] xt       XML tree. Free with xml_free.
+ *                      Either <config> or <rpc-reply><rpc-error>
  * @retval     0        OK
  * @retval    -1        Error, fatal or xml
  * @code
@@ -509,28 +577,29 @@ clicon_rpc_netconf_xml(clixon_handle  h,
  *  if (nsc)
  *     xml_nsctx_free(nsc);
  * @endcode
- * @see clicon_rpc_get
+ * @see clixon_rpc_get1
  * @note the netconf return message is yang populated, as well as the return data
+ * XXX: why is this only rpc call with username parameter?
  */
 int
-clicon_rpc_get_config(clixon_handle h,
-                      char         *username, // XXX: why is this only rpc call with username parameter?
-                      char         *db,
-                      char         *xpath,
-                      cvec         *nsc,
-                      char         *defaults,
-                      cxobj       **xt)
+clixon_rpc_get_config1(clixon_handle h,
+                       char         *username,
+                       char         *db,
+                       char         *xpath,
+                       cvec         *nsc,
+                       char         *defaults,
+                       yang_bind     yb,
+                       cxobj       **xt)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cbuf              *cb = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr = NULL;
-    cxobj             *xd = NULL;
-    uint32_t           session_id;
-    int                ret;
-    yang_stmt         *yspec;
-    cvec              *nscd = NULL;
+    int        retval = -1;
+    cbuf      *cb = NULL;
+    cxobj     *xret = NULL;
+    cxobj     *xerr = NULL;
+    cxobj     *xd = NULL;
+    uint32_t   session_id;
+    yang_stmt *yspec;
+    cvec      *nscd = NULL;
+    int        ret;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -564,9 +633,7 @@ clicon_rpc_get_config(clixon_handle h,
                 IETF_NETCONF_WITH_DEFAULTS_YANG_NAMESPACE,
                 defaults);
     cprintf(cb, "</get-config></rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     yspec = clicon_dbspec_yang(h);
     /* Send xml error back: first check error, then ok */
@@ -581,16 +648,20 @@ clicon_rpc_get_config(clixon_handle h,
     else{
         if (xml_bind_special(xd, yspec, "/nc:get-config/output/data") < 0)
             goto done;
-        if ((ret = xml_bind_yang(h, xd, YB_MODULE, yspec, &xerr)) < 0)
-            goto done;
-        if (ret == 0){
-            if (clixon_netconf_internal_error(xerr,
-                                              ". Internal error, backend returned invalid XML.",
-                                              NULL) < 0)
+        if (yb != YB_NONE){
+            if ((ret = xml_bind_yang(h, xd, yb, yspec, 0, &xerr)) < 0)
                 goto done;
-            if ((xd = xpath_first(xerr, NULL, "rpc-error")) == NULL){
-                clixon_err(OE_XML, ENOENT, "Expected rpc-error tag but none found(internal)");
-                goto done;
+            if (ret == 0){
+                if (clixon_netconf_internal_error(xerr,
+                                                  ". Internal error, backend returned invalid XML.",
+                                                  NULL) < 0)
+                    goto done;
+                xd = xerr;
+                xerr = NULL;
+                if ((xd = xpath_first(xerr, NULL, "rpc-error")) == NULL){
+                    clixon_err(OE_XML, ENOENT, "Expected rpc-error tag but none found(internal)");
+                    goto done;
+                }
             }
         }
     }
@@ -616,8 +687,6 @@ clicon_rpc_get_config(clixon_handle h,
         xml_free(xerr);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     if (xd)
         xml_free(xd);
     return retval;
@@ -644,13 +713,12 @@ clicon_rpc_edit_config(clixon_handle       h,
                        enum operation_type op,
                        char               *xmlstr)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cbuf              *cb = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
+    int      retval = -1;
+    cbuf    *cb = NULL;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -671,9 +739,7 @@ clicon_rpc_edit_config(clixon_handle       h,
     if (xmlstr)
         cprintf(cb, "%s", xmlstr);
     cprintf(cb, "</edit-config></rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Editing configuration");
@@ -685,12 +751,10 @@ clicon_rpc_edit_config(clixon_handle       h,
         xml_free(xret);
     if (cb)
         cbuf_free(cb);
-    if (msg)
-        free(msg);
     return retval;
 }
 
-/*! Send a request to backend to copy a file from one location to another 
+/*! Send a request to backend to copy a file from one location to another
  *
  * Note this assumes the backend can access these files and (usually) assumes
  * clients and servers have the access to the same filesystem.
@@ -709,13 +773,12 @@ clicon_rpc_copy_config(clixon_handle h,
                        char         *db1,
                        char         *db2)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -733,9 +796,7 @@ clicon_rpc_copy_config(clixon_handle h,
     cprintf(cb, ">");
     cprintf(cb, "<copy-config><source><%s/></source><target><%s/></target></copy-config></rpc>",
             db1, db2);
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Copying configuration");
@@ -747,8 +808,6 @@ clicon_rpc_copy_config(clixon_handle h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
 }
 
@@ -767,13 +826,12 @@ int
 clicon_rpc_delete_config(clixon_handle h,
                          char         *db)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -791,9 +849,7 @@ clicon_rpc_delete_config(clixon_handle h,
     cprintf(cb, ">");
     cprintf(cb,  "<edit-config><target><%s/></target><default-operation>none</default-operation><config operation=\"delete\"/></edit-config>", db);
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Deleting configuration");
@@ -805,8 +861,6 @@ clicon_rpc_delete_config(clixon_handle h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
 }
 
@@ -821,13 +875,12 @@ int
 clicon_rpc_lock(clixon_handle h,
                 char         *db)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -845,9 +898,7 @@ clicon_rpc_lock(clixon_handle h,
     cprintf(cb, ">");
     cprintf(cb, "<lock><target><%s/></target></lock>", db);
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Locking configuration");
@@ -859,8 +910,6 @@ clicon_rpc_lock(clixon_handle h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
 }
 
@@ -875,13 +924,12 @@ int
 clicon_rpc_unlock(clixon_handle h,
                   char         *db)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -899,9 +947,7 @@ clicon_rpc_unlock(clixon_handle h,
     cprintf(cb, ">");
     cprintf(cb, "<unlock><target><%s/></target></unlock>", db);
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Unlocking configuration");
@@ -913,57 +959,7 @@ clicon_rpc_unlock(clixon_handle h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
-}
-
-/*! Get database configuration and state data
- *
- * @param[in]  h         Clixon handle
- * @param[in]  xpath     XPath in a filter stmt (or NULL/"" for no filter)
- * @param[in]  namespace Namespace associated w xpath
- * @param[in]  nsc       Namespace context for filter
- * @param[in]  content   Clixon extension: all, config, noconfig. -1 means all
- * @param[in]  depth     Nr of XML levels to get, -1 is all, 0 is none
- * @param[in]  defaults  Value of the with-defaults mode, rfc6243, or NULL
- * @param[out] xt        XML tree. Free with xml_free. 
- *                       Either <config> or <rpc-error>. 
- * @retval     0         OK
- * @retval    -1         Error, fatal or xml
- * @note if xpath is set but namespace is NULL, the default, netconf base 
- *       namespace will be used which is most probably wrong.
- * @code
- *  cxobj *xt = NULL;
- *  cvec *nsc = NULL;
- *
- *  if ((nsc = xml_nsctx_init(NULL, "urn:example:hello")) == NULL)
- *     err;
- *  if (clicon_rpc_get(h, "/hello/world", nsc, CONTENT_ALL, -1, &xt) < 0)
- *     err;
- *  if ((xerr = xpath_first(xt, NULL, "/rpc-error")) != NULL){
- *     clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Get configuration");
- *     err;
- *  }
- *  if (xt)
- *     xml_free(xt);
- *  if (nsc)
- *     xml_nsctx_free(nsc);
- * @endcode
- * @see clicon_rpc_get_config which is almost the same as with content=config, but you can also select dbname
- * @see clixon_err_netconf
- * @note the netconf return message is yang populated, as well as the return data
- */
-int
-clicon_rpc_get(clixon_handle   h,
-               char           *xpath,
-               cvec           *nsc, /* namespace context for filter */
-               netconf_content content,
-               int32_t         depth,
-               char           *defaults,
-               cxobj         **xt)
-{
-    return clicon_rpc_get2(h, xpath, nsc, content, depth, defaults, 1, xt);
 }
 
 /*! Get database configuration and state data (please use instead of clicon_rpc_get)
@@ -975,11 +971,12 @@ clicon_rpc_get(clixon_handle   h,
  * @param[in]  content   Clixon extension: all, config, noconfig. -1 means all
  * @param[in]  depth     Nr of XML levels to get, -1 is all, 0 is none
  * @param[in]  defaults  Value of the with-defaults mode, rfc6243, or NULL
- * @param[out] xt        XML tree. Free with xml_free. 
- *                       Either <config> or <rpc-error>. 
+ * @param[in]  yb        Automatic yang bind: YB_MODULE or none: YB_NONE
+ * @param[out] xt        XML tree. Free with xml_free.
+ *                       Either <config> or <rpc-reply><rpc-error>.
  * @retval     0         OK
  * @retval    -1         Error, fatal or xml
- * @note if xpath is set but namespace is NULL, the default, netconf base 
+ * @note if xpath is set but namespace is NULL, the default, netconf base
  *       namespace will be used which is most probably wrong.
  * @code
  *  cxobj *xt = NULL;
@@ -998,31 +995,31 @@ clicon_rpc_get(clixon_handle   h,
  *  if (nsc)
  *     xml_nsctx_free(nsc);
  * @endcode
- * @see clicon_rpc_get_config which is almost the same as with content=config, but you can also select dbname
+ * @see clixon_rpc_get_config1 which is almost the same as with content=config, but you can also select dbname
  * @see clixon_err_netconf
  * @note the netconf return message is yang populated, as well as the return data
  */
 int
-clicon_rpc_get2(clixon_handle   h,
+clixon_rpc_get1(clixon_handle   h,
                 char           *xpath,
                 cvec           *nsc, /* namespace context for filter */
                 netconf_content content,
                 int32_t         depth,
                 char           *defaults,
-                int             bind,
+                yang_bind       yb,
                 cxobj         **xt)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cbuf              *cb = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr = NULL;
-    cxobj             *xd = NULL;
-    char              *username;
-    uint32_t           session_id;
-    int                ret;
-    yang_stmt         *yspec;
-    cvec              *nscd = NULL;
+    int        retval = -1;
+    cbuf      *cb = NULL;
+    cxobj     *xret = NULL;
+    cxobj     *xerr = NULL;
+    cxobj     *xd = NULL;
+    char      *username;
+    uint32_t   session_id;
+    yang_stmt *yspec;
+    cvec      *nscd = NULL;
+    int        xdnew = 0;
+    int        ret;
 
     clixon_debug(CLIXON_DBG_DEFAULT | CLIXON_DBG_DETAIL, "");
     if (session_id_check(h, &session_id) < 0)
@@ -1068,16 +1065,14 @@ clicon_rpc_get2(clixon_handle   h,
                 IETF_NETCONF_WITH_DEFAULTS_YANG_NAMESPACE,
                 defaults);
     cprintf(cb, "</get></rpc>");
-    if ((msg = clicon_msg_encode(session_id,
-                                 "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     yspec = clicon_dbspec_yang(h);
     /* Send xml error back: first check error, then ok */
     if ((xd = xpath_first(xret, NULL, "/rpc-reply/rpc-error")) != NULL)
         xd = xml_parent(xd); /* point to rpc-reply */
     else if ((xd = xpath_first(xret, NULL, "/rpc-reply/data")) == NULL){
+        xdnew++;
         if ((xd = xml_new(NETCONF_OUTPUT_DATA, NULL, CX_ELMNT)) == NULL)
             goto done;
         if (xml_bind_special(xd, yspec, "/nc:get/output/data") < 0)
@@ -1086,8 +1081,8 @@ clicon_rpc_get2(clixon_handle   h,
     else{
         if (xml_bind_special(xd, yspec, "/nc:get/output/data") < 0)
             goto done;
-        if (bind){
-            if ((ret = xml_bind_yang(h, xd, YB_MODULE, yspec, &xerr)) < 0)
+        if (yb != YB_NONE){
+            if ((ret = xml_bind_yang(h, xd, yb, yspec, 0, &xerr)) < 0)
                 goto done;
             if (ret == 0){
                 if (clixon_netconf_internal_error(xerr,
@@ -1122,9 +1117,7 @@ clicon_rpc_get2(clixon_handle   h,
         xml_free(xerr);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
-    if (xd)
+    if (xdnew && xd)
         xml_free(xd);
     return retval;
 }
@@ -1143,8 +1136,8 @@ clicon_rpc_get2(clixon_handle   h,
  * @param[in]  direction Collection/clixon extension
  * @param[in]  sort      Collection/clixon extension
  * @param[in]  where     Collection/clixon extension
- * @param[out] xt        XML tree. Free with xml_free. 
- *                       Either <config> or <rpc-error>. 
+ * @param[out] xt        XML tree. Free with xml_free.
+ *                       Either <config> or <rpc-error>.
  * @retval     0         OK
  * @retval    -1         Error, fatal or xml
  * @see clicon_rpc_get
@@ -1166,17 +1159,16 @@ clicon_rpc_get_pageable_list(clixon_handle   h,
                              char           *where,
                              cxobj         **xt)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cbuf              *cb = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr = NULL;
-    cxobj             *xd = NULL; /* return data */
-    char              *username;
-    uint32_t           session_id;
-    int                ret;
-    yang_stmt         *yspec;
-    cvec              *nscd = NULL;
+    int        retval = -1;
+    cbuf      *cb = NULL;
+    cxobj     *xret = NULL;
+    cxobj     *xerr = NULL;
+    cxobj     *xd = NULL; /* return data */
+    char      *username;
+    uint32_t   session_id;
+    yang_stmt *yspec;
+    cvec      *nscd = NULL;
+    int        ret;
 
     if (datastore == NULL){
         clixon_err(OE_XML, EINVAL, "datastore not given");
@@ -1241,9 +1233,7 @@ clicon_rpc_get_pageable_list(clixon_handle   h,
     cprintf(cb, "</list-pagination>");
     cprintf(cb, "</get>");
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     yspec = clicon_dbspec_yang(h);
     /* Send xml error back: first check error, then ok */
@@ -1258,7 +1248,7 @@ clicon_rpc_get_pageable_list(clixon_handle   h,
     else{
         if (xml_bind_special(xd, yspec, "/nc:get/output/data") < 0)
             goto done;
-        if ((ret = xml_bind_yang(h, xd, YB_MODULE, yspec, &xerr)) < 0)
+        if ((ret = xml_bind_yang(h, xd, YB_MODULE, yspec, 0, &xerr)) < 0)
             goto done;
         if (ret == 0){
             if (clixon_netconf_internal_error(xerr,
@@ -1293,8 +1283,6 @@ clicon_rpc_get_pageable_list(clixon_handle   h,
         xml_free(xerr);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     if (xd)
         xml_free(xd);
     return retval;
@@ -1311,15 +1299,17 @@ clicon_rpc_get_pageable_list(clixon_handle   h,
 int
 clicon_rpc_close_session(clixon_handle h)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    int                s;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    int       s;
+    cbuf     *cb = NULL;
 
+    /* Special handling: do not send close if there is no ongoing session */
+    if (clicon_session_id_get(h, NULL) < 0)
+        goto ok;
     if (session_id_check(h, &session_id) < 0)
         goto done;
     if ((cb = cbuf_new()) == NULL){
@@ -1336,9 +1326,7 @@ clicon_rpc_close_session(clixon_handle h)
     cprintf(cb, ">");
     cprintf(cb, "<close-session/>");
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((s = clicon_client_socket_get(h)) >= 0){
         close(s);
@@ -1348,14 +1336,13 @@ clicon_rpc_close_session(clixon_handle h)
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Close session");
         goto done;
     }
+ ok:
     retval = 0;
  done:
     if (cb)
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
 }
 
@@ -1370,13 +1357,12 @@ int
 clicon_rpc_kill_session(clixon_handle h,
                         uint32_t      session_id)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           my_session_id; /* Not the one to kill */
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t my_session_id; /* Not the one to kill */
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &my_session_id) < 0)
         goto done;
@@ -1394,9 +1380,7 @@ clicon_rpc_kill_session(clixon_handle h,
     cprintf(cb, ">");
     cprintf(cb, "<kill-session><session-id>%u</session-id></kill-session>", session_id);
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(my_session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Kill session");
@@ -1408,8 +1392,6 @@ clicon_rpc_kill_session(clixon_handle h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
 }
 
@@ -1426,13 +1408,12 @@ int
 clicon_rpc_validate(clixon_handle h,
                     char         *db)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -1450,9 +1431,7 @@ clicon_rpc_validate(clixon_handle h,
     cprintf(cb, ">");
     cprintf(cb, "<validate><source><%s/></source></validate>", db);
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "rpc-reply/rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, CLIXON_ERRSTR_VALIDATE_FAILED);
@@ -1463,8 +1442,6 @@ clicon_rpc_validate(clixon_handle h,
  done:
     if (cb)
         cbuf_free(cb);
-    if (msg)
-        free(msg);
     if (xret)
         xml_free(xret);
     return retval;
@@ -1492,20 +1469,20 @@ clicon_rpc_commit(clixon_handle h,
                   char         *persist,
                   char         *persist_id)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    char              *persist_id_xml = NULL;
-    char              *persist_xml = NULL;
-    char              *timeout_xml = NULL;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    char    *persist_id_xml = NULL;
+    char    *persist_xml = NULL;
+    char    *timeout_xml = NULL;
+    cbuf    *cb = NULL;
 
     if (persist_id) {
         if ((persist_id_xml = malloc(strlen(persist_id) + strlen(PERSIST_ID_XML_FMT) + 1)) == NULL) {
             clixon_err(OE_UNIX, 0, "malloc: %s", strerror(errno));
+            goto done;
         }
         sprintf(persist_id_xml, PERSIST_ID_XML_FMT, persist_id);
     }
@@ -1513,7 +1490,8 @@ clicon_rpc_commit(clixon_handle h,
     if (persist) {
         if ((persist_xml = malloc(strlen(persist) + strlen(PERSIST_XML_FMT) + 1)) == NULL) {
             clixon_err(OE_UNIX, 0, "malloc: %s", strerror(errno));
-        };
+            goto done;
+        }
         sprintf(persist_xml, PERSIST_XML_FMT, persist);
     }
 
@@ -1525,6 +1503,7 @@ clicon_rpc_commit(clixon_handle h,
 
         if ((timeout_xml = malloc(10 + 1 + strlen(TIMEOUT_XML_FMT))) == NULL) {
             clixon_err(OE_UNIX, 0, "malloc: %s", strerror(errno));
+            goto done;
         };
         sprintf(timeout_xml, TIMEOUT_XML_FMT, timeout);
     }
@@ -1557,9 +1536,7 @@ clicon_rpc_commit(clixon_handle h,
                 persist ? persist_xml : "");
     }
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, CLIXON_ERRSTR_COMMIT_FAILED);
@@ -1572,8 +1549,6 @@ clicon_rpc_commit(clixon_handle h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     if (persist_id_xml)
         free(persist_id_xml);
     if (persist_xml)
@@ -1592,13 +1567,12 @@ clicon_rpc_commit(clixon_handle h,
 int
 clicon_rpc_discard_changes(clixon_handle h)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -1616,9 +1590,7 @@ clicon_rpc_discard_changes(clixon_handle h)
     cprintf(cb, ">");
     cprintf(cb, "<discard-changes/>");
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Discard changes");
@@ -1630,8 +1602,6 @@ clicon_rpc_discard_changes(clixon_handle h)
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
     return retval;
 }
 
@@ -1646,18 +1616,17 @@ clicon_rpc_discard_changes(clixon_handle h)
  * @note When using netconf create-subsrciption,status and format is not supported
  */
 int
-clicon_rpc_create_subscription(clixon_handle    h,
-                               char            *stream,
-                               char            *filter,
-                               int             *s0)
+clicon_rpc_create_subscription(clixon_handle h,
+                               char         *stream,
+                               char         *filter,
+                               int          *s0)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -1684,9 +1653,7 @@ clicon_rpc_create_subscription(clixon_handle    h,
     }
     cprintf(cb, "\" />" "</create-subscription>");
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg_persistent(h, msg, &xret, s0) < 0)
+    if (clicon_rpc_msg_persistent(h, cb, &xret, s0) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Create subscription");
@@ -1698,8 +1665,57 @@ clicon_rpc_create_subscription(clixon_handle    h,
         cbuf_free(cb);
     if (xret)
         xml_free(xret);
-    if (msg)
-        free(msg);
+    return retval;
+}
+
+/*! Send private candidate update
+ *
+ * @param[in] h        Clixon handle
+ * @retval    1        OK
+ * @retval    0        Invalid, netconf error return, and logged to syslog
+ * @retval   -1        Error and logged to syslog
+ * @note error returns are logged but not returned
+ */
+int
+clicon_rpc_update(clixon_handle h)
+{
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
+
+    if (session_id_check(h, &session_id) < 0)
+        goto done;
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    cprintf(cb, " xmlns:%s=\"%s\"", NETCONF_BASE_PREFIX, NETCONF_BASE_NAMESPACE);
+    if ((username = clicon_username_get(h)) != NULL){
+        cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, username);
+        cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    }
+    cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR);  /* XXX: use incrementing sequence */
+    cprintf(cb, ">");
+    cprintf(cb, "<update xmlns=\"%s\">", NETCONF_PRIVCAND_NAMESPACE);
+    cprintf(cb, "<resolution-mode>revert-on-conflict</resolution-mode>");
+    cprintf(cb, "</update>");
+    cprintf(cb, "</rpc>");
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
+        goto done;
+    if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Deleting configuration");
+        goto done;
+    }
+    retval = 0;
+ done:
+    if (cb)
+        cbuf_free(cb);
+    if (xret)
+        xml_free(xret);
     return retval;
 }
 
@@ -1712,15 +1728,14 @@ clicon_rpc_create_subscription(clixon_handle    h,
  */
 int
 clicon_rpc_debug(clixon_handle h,
-                int           level)
+                 int           level)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -1739,9 +1754,7 @@ clicon_rpc_debug(clixon_handle h,
     cprintf(cb, "<debug xmlns=\"%s\"><level>%d</level></debug>", CLIXON_LIB_NS, level);
     cprintf(cb, "</rpc>");
 
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Debug");
@@ -1755,8 +1768,6 @@ clicon_rpc_debug(clixon_handle h,
  done:
     if (cb)
         cbuf_free(cb);
-    if (msg)
-        free(msg);
     if (xret)
         xml_free(xret);
     return retval;
@@ -1777,13 +1788,12 @@ int
 clicon_rpc_restconf_debug(clixon_handle h,
                           int           level)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -1805,9 +1815,7 @@ clicon_rpc_restconf_debug(clixon_handle h,
             level);
     cprintf(cb, "</config></edit-config>");
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Debug");
@@ -1822,8 +1830,6 @@ clicon_rpc_restconf_debug(clixon_handle h,
  done:
     if (cb)
         cbuf_free(cb);
-    if (msg)
-        free(msg);
     if (xret)
         xml_free(xret);
     return retval;
@@ -1841,7 +1847,7 @@ clicon_rpc_restconf_debug(clixon_handle h,
  * @note this deviates from RFC6241 slightly in that it waits for a reply, the RFC does not
  *       stipulate that.
  * @note transport is an identity defined in RFC6022 with added values in clixon-lib.yang for clixon,
- *       and should in those cases be prefixed with the localname "cl:", 
+ *       and should in those cases be prefixed with the localname "cl:",
  *       Example: cl:cli, cl:restconf, cl:netconf
  */
 int
@@ -1850,75 +1856,517 @@ clicon_hello_req(clixon_handle h,
                  char         *source_host,
                  uint32_t     *id)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    cxobj             *x;
-    char              *username;
-    char              *b;
-    int                ret;
-    cbuf              *cb = NULL;
-    int                clixon_lib = 0;
-    char              *ns = NULL;
-    char              *prefix = NULL;
+    int    retval = -1;
+    cxobj *xret = NULL;
+    cbuf  *cb = NULL;
 
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
     }
-    cprintf(cb, "<hello xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    if (create_hello(h, cb, transport, source_host) < 0)
+        goto done;
+    if (clicon_rpc_msg(h, cb, &xret) < 0) // In turn sends on main socket
+        goto done;
+    if (parse_hello(h, xret, id) < 0)
+        goto done;
+    retval = 0;
+ done:
+    if (cb)
+        cbuf_free(cb);
+    if (xret)
+        xml_free(xret);
+    return retval;
+}
+
+/*! Make a clixon cache rpc call from client to backend server
+ *
+ * @param[in]     h        Clixon handle
+ * @param[in]     op       Operation: read, write, clear
+ * @param[in]     type     Cache type: autocli, yang-domain, xmldb
+ * @param[in]     domain   Domain string
+ * @param[in]     spec     Spec name
+ * @param[in]     module   Yang module
+ * @param[in]     revision Yang module revision
+ * @param[in]     keyword  Yang node keyword
+ * @param[in]     argument Yang argument name
+ * @param[out]    data     Cache data
+ * @retval        0        OK
+ * @retval       -1        Error and logged to syslog
+ * @see rpc clixon-cache in clixon-lib.yang
+ */
+int
+clixon_rpc_clixon_cache(clixon_handle h,
+                        const char   *op,
+                        const char   *type,
+                        const char   *domain,
+                        const char   *spec,
+                        const char   *module,
+                        const char   *revision,
+                        const char   *keyword,
+                        const char   *argument,
+                        cbuf         *cbdata)
+{
+    int        retval = -1;
+    cxobj     *xrpc = NULL;
+    cxobj     *xret = NULL;
+    cxobj     *xerr;
+    cxobj     *xreply;
+    char      *username;
+    uint32_t   session_id;
+    cbuf      *cb = NULL;
+    yang_stmt *yspec;
+    char      *str;
+    int        ret;
+
+    if (op == NULL || type == NULL){
+        clixon_err(OE_XML, EINVAL, "op or type not given");
+        goto done;
+    }
+    yspec = clicon_dbspec_yang(h);
+    if (session_id_check(h, &session_id) < 0)
+        goto done;
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    cprintf(cb, " xmlns:%s=\"%s\"", NETCONF_BASE_PREFIX, NETCONF_BASE_NAMESPACE);
     if ((username = clicon_username_get(h)) != NULL){
         cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, username);
-        clixon_lib++;
-    }
-    /* RFC 6022 session parameters transport and source-host */
-    clicon_data_get(h, "session-namespace", &ns);
-    clicon_data_get(h, "session-namespace-prefix", &prefix);
-    if (transport == NULL)
-        clicon_data_get(h, "session-transport", &transport);
-    if (transport){
-        cprintf(cb, " %s:transport=\"%s\"", CLIXON_LIB_PREFIX, transport);
-        clixon_lib++;
-    }
-    if (source_host == NULL)
-        clicon_data_get(h, "session-source-host", &source_host);
-    if (source_host){
-        cprintf(cb, " %s:source-host=\"%s\"", CLIXON_LIB_PREFIX, source_host);
-        clixon_lib++;
-    }
-    if (clixon_lib)
         cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    }
+    cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR); /* XXX: use incrementing sequence */
     cprintf(cb, ">");
-    cprintf(cb, "<capabilities><capability>%s</capability></capabilities>",
-            NETCONF_BASE_CAPABILITY_1_1);
-    cprintf(cb, "</hello>");
-
-    if ((msg = clicon_msg_encode(0, "%s", cbuf_get(cb))) == NULL)
+    cprintf(cb, "<clixon-cache xmlns=\"%s\">", CLIXON_LIB_NS);
+    cprintf(cb, "<operation>%s</operation>", op);
+    cprintf(cb, "<type>%s</type>", type);
+    if (domain)
+        cprintf(cb, "<domain>%s</domain>", domain);
+    if (spec)
+        cprintf(cb, "<spec>%s</spec>", spec);
+    if (module)
+        cprintf(cb, "<module>%s</module>", module);
+    if (revision)
+        cprintf(cb, "<revision>%s</revision>", revision);
+    if (keyword)
+        cprintf(cb, "<keyword>%s</keyword>", keyword);
+    if (argument)
+        cprintf(cb, "<argument>%s</argument>", argument);
+    cprintf(cb, "</clixon-cache>");
+    cprintf(cb, "</rpc>");
+    /* Create XML from cbuf */
+    if ((ret = clixon_xml_parse_string1(h, cbuf_get(cb), YB_NONE, yspec, &xrpc, &xerr)) < 0)
         goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (ret == 0)
+        goto done; // XXX
+    if (xml_rootchild(xrpc, 0, &xrpc) < 0)
+        goto done;
+    if (clicon_rpc_netconf_xml(h, xrpc, &xret, NULL) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
-        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Hello");
+        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Debug");
         goto done;
     }
-    if ((x = xpath_first(xret, NULL, "hello/session-id")) == NULL){
-        clixon_err(OE_XML, 0, "hello session-id");
-        goto done;
-    }
-    b = xml_body(x);
-    if ((ret = parse_uint32(b, id, NULL)) <= 0){
-        clixon_err(OE_XML, errno, "parse_uint32");
-        goto done;
+    if ((xreply = xml_find_type(xret, NULL, "rpc-reply", CX_ELMNT)) != NULL){
+        if ((ret = xml_bind_yang_rpc_reply(h, xreply, "clixon-cache", yspec, &xerr)) < 0)
+            goto done;
+        if (ret == 0){ // XXX?
+            if (xret) {             /* Replace reply with error */
+                cxobj *xc;
+                if ((xc = xml_child_i(xret, 0)) != NULL)
+                    xml_purge(xc);
+                if (xml_addsub(xret, xerr) < 0)
+                    goto done;
+                xerr = NULL;
+            }
+        }
+        else{
+            if ((str = xml_find_body(xreply, "data")) != NULL)
+                cbuf_append_str(cbdata, str);
+        }
     }
     retval = 0;
  done:
     if (cb)
         cbuf_free(cb);
-    if (msg)
-        free(msg);
+    if (xrpc)
+        xml_free(xrpc);
     if (xret)
         xml_free(xret);
+    return retval;
+}
+
+/*! Make a clixon config-path-info rpc call from client to backend server
+ *
+ * Note only one of xpath and api-path should be given
+ * @param[in]     h             Clixon handle
+ * @param[in]     api_path0     API path
+ * @param[in]     strict        Do not accept incomplete api-paths
+ * @param[in]     xpath0        XPath
+ * @param[in]     nsc0          Namespace-context of xpath
+ * @param[in]     leafref_refer XPath is extended by appending the path of the leafref to the original XPath.
+ * @param[in]     body          If innermost XML is leaf, add body
+ * @param[out]    xtop          XML data
+ * @param[out]    api_path1     API path output
+ * @param[out]    xpath1        XPath output
+ * @param[out]    nsc1          Namespace context of XPath1
+ * @param[out]    symbol        Yang statement of innermost XML symbol";
+ * @param[out]    prefix        Local prefix of symbol
+ * @param[out]    ns            Namespace of symbol
+ * @param[out]    module        Yang module of symbol
+ * @param[out]    file          File path of module
+ * @retval        0             OK
+ * @retval       -1             Error and logged to syslog
+ * @see clixon_rpc_api_path2xml  Simplified signature for api-path only
+ */
+int
+clixon_rpc_config_path_info(clixon_handle h,
+                            const char   *api_path0,
+                            int           strict,
+                            const char   *xpath0,
+                            cvec         *nsc0,
+                            int           leafref_refer,
+                            const char   *body,
+                            cxobj        *xtop,
+                            char        **api_path1,
+                            char        **xpath1,
+                            cvec        **nsc1,
+                            char        **symbol,
+                            char        **prefix,
+                            char        **ns,
+                            char        **module,
+                            char        **filename)
+{
+    int        retval = -1;
+    yang_stmt *yspec0;
+    uint32_t   session_id;
+    char      *username;
+    cxobj     *xrpc = NULL;
+    cxobj     *xret = NULL;
+    cxobj     *xe;
+    cxobj     *xerr = NULL;
+    cxobj     *xreply;
+    cxobj     *x;
+    cxobj     *x0;
+    cbuf      *cb = NULL;
+    cg_var    *cv;
+    char      *str;
+    int        ret;
+
+    if ((api_path0 == NULL && xpath0 == NULL) ||
+        (api_path0 != NULL && xpath0 != NULL)){
+        clixon_err(OE_XML, EINVAL, "Exactly one of xpath and api-path should be set");
+        goto done;
+    }
+    if (api_path0 && (strlen(api_path0)==0 || *api_path0 != '/')){
+        clixon_err(OE_XML, 0, "Invalid api-path: \"%s\" (must start with '/')", api_path0);
+        goto done;
+    }
+    yspec0 = clicon_dbspec_yang(h);
+    if (session_id_check(h, &session_id) < 0)
+        goto done;
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    cprintf(cb, " xmlns:%s=\"%s\"", NETCONF_BASE_PREFIX, NETCONF_BASE_NAMESPACE);
+    if ((username = clicon_username_get(h)) != NULL){
+        cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, username);
+        cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    }
+    cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR); /* XXX: use incrementing sequence */
+    cprintf(cb, ">");
+    cprintf(cb, "<config-path-info xmlns=\"%s\">", CLIXON_LIB_NS);
+    if (api_path0){
+        cprintf(cb, "<api-path>%s</api-path>", api_path0);
+        cprintf(cb, "<strict>%s</strict>", strict?"true":"false");
+    }
+    else if (xpath0){
+        cprintf(cb, "<xpath>%s</xpath>", xpath0);
+        if (nsc0){
+            cprintf(cb, "<namespace-context xmlns=\"%s\">", CLIXON_LIB_NS);
+            cv = NULL;
+            while ((cv = cvec_each(nsc0, cv)) != NULL) {
+                cprintf(cb, "<namespace>");
+                cprintf(cb, "<prefix>%s</prefix>", cv_name_get(cv)?cv_name_get(cv):"");
+                cprintf(cb, "<ns>%s</ns>", cv_string_get(cv));
+                cprintf(cb, "</namespace>");
+            }
+            cprintf(cb, "</namespace-context>");
+        }
+    }
+    cprintf(cb, "<leafref-refer>%s</leafref-refer>", leafref_refer?"true":"false");
+    if (body){
+        cprintf(cb, "<body>");
+        xml_chardata_cbuf_append(cb, 0, body);
+        cprintf(cb, "</body>");
+    }
+    cprintf(cb, "</config-path-info>");
+    cprintf(cb, "</rpc>");
+    /* Create XML from cbuf */
+    if ((ret = clixon_xml_parse_string1(h, cbuf_get(cb), YB_NONE, yspec0, &xrpc, &xerr)) < 0)
+        goto done;
+    if (ret == 0)
+        goto done;
+    if (xml_rootchild(xrpc, 0, &xrpc) < 0)
+        goto done;
+    if (clicon_rpc_netconf_xml(h, xrpc, &xret, NULL) < 0)
+        goto done;
+    if ((xe = xpath_first(xret, NULL, "//rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xe, "Debug");
+        goto done;
+    }
+    if ((xreply = xml_find_type(xret, NULL, "rpc-reply", CX_ELMNT)) != NULL){
+        if ((ret = xml_bind_yang_rpc_reply(h, xreply, "config-path-info", yspec0, &xerr)) < 0)
+            goto done;
+        if (ret == 0){
+            if (xret) {             /* Replace reply with error */
+                cxobj *xc;
+                if ((xc = xml_child_i(xret, 0)) != NULL)
+                    xml_purge(xc);
+                if (xml_addsub(xret, xerr) < 0)
+                    goto done;
+                xerr = NULL;
+            }
+        }
+        else{
+            if (xtop){
+                if ((x = xml_find(xreply, "xml")) != NULL &&
+                    (x0 = xml_child_i_type(x, 0, CX_ELMNT)) != NULL){
+                    xml_rm(x0);
+                    if (xml_addsub(xtop, x0) < 0)
+                        goto done;
+                }
+            }
+            if (api_path1 && (str = xml_find_body(xreply, "api_path")) != NULL){
+                if ((*api_path1 = strdup(str)) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+            if (xpath1 && (str = xml_find_body(xreply, "xpath")) != NULL){
+                if ((*xpath1 = strdup(str)) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+            if (nsc1)
+                if (xml_nsctx_parse(xreply, nsc1) < 0)
+                    goto done;
+            if (symbol && (str = xml_find_body(xreply, "symbol")) != NULL) {
+                if ((*symbol = strdup(str)) == NULL) {
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+            if (prefix && (str = xml_find_body(xreply, "prefix")) != NULL){
+                if ((*prefix = strdup(str)) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+            if (ns && (str = xml_find_body(xreply, "ns")) != NULL){
+                if ((*ns = strdup(str)) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+            if (module && (str = xml_find_body(xreply, "module")) != NULL){
+                if ((*module = strdup(str)) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+            if (filename && (str = xml_find_body(xreply, "filename")) != NULL){
+                if ((*filename = strdup(str)) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+            }
+        }
+    }
+    retval = 0;
+ done:
+    if (cb)
+        cbuf_free(cb);
+    if (xrpc)
+        xml_free(xrpc);
+    if (xret)
+        xml_free(xret);
+    if (xerr)
+        xml_free(xerr);
+    return retval;
+}
+
+/*! Shorthand of clixon_rpc_config_path_info for xpath and xml
+ *
+ * @param[in]     h          Clixon handle
+ * @param[in]     api_path   API path
+ * @param[in]     body       If innermost XML is leaf, add body
+ * @param[out]    xtop       XML data
+ * @param[out]    xpath      XPath output
+ * @param[out]    nsc        Namespace context of XPath1
+ * @retval        0          OK
+ * @retval       -1          Error and logged to syslog
+ * @see xpath2xpath  Local versions
+ * @see xpath2xml
+ */
+int
+clixon_rpc_api_path2xml(clixon_handle h,
+                        const char   *api_path,
+                        const char   *body,
+                        cxobj        *xtop,
+                        char        **xpath,
+                        cvec        **nsc)
+{
+    return clixon_rpc_config_path_info(h, api_path, 1, NULL, NULL, 0, body, xtop, NULL, xpath, nsc,
+                                       NULL, NULL, NULL, NULL, NULL);
+}
+
+/*! Make a clixon yang-api-path rpc call from client to backend server
+ *
+ * @param[in]   h        Clixon handle
+ * @param[in]   format   Output data format
+ * @param[in]   xpath    XPath to xml
+ * @param[in]   nsc      Namespace context for xpath
+ * @param[in]   xt       XML top-level object
+ * @param[in]   pretty   Set if output is pretty-printed
+ * @param[in]   skiptop  Skip top-object, only children
+ * @param[in]   cli_aware Autocli extensions awareness. False: ignore true: follow.
+ * @param[in]   prepend  CLI prefix to prepend cli syntax, eg "set "
+ * @param[out]  cbret    Formatted data
+ * @retval      0        OK
+ * @retval     -1        Error and logged to syslog
+ */
+int
+clixon_rpc_translate_format(clixon_handle    h,
+                            enum format_enum format,
+                            const char      *xpath,
+                            cvec            *nsc,
+                            cxobj           *xt,
+                            int              pretty,
+                            int              skiptop,
+                            int              cli_aware,
+                            const char      *prepend,
+                            cbuf            *cbret)
+{
+    int        retval = -1;
+    yang_stmt *yspec0;
+    uint32_t   session_id;
+    char      *username;
+    cbuf      *cb = NULL;
+    cxobj     *xrpc = NULL;
+    cxobj     *xret = NULL;
+    cxobj     *xe;
+    cxobj     *xn;
+    cxobj     *xerr = NULL;
+    cxobj     *xreply;
+    char      *str;
+    char      *strdec = NULL;
+    cg_var    *cv;
+    int        ix;
+    int        ret;
+
+    yspec0 = clicon_dbspec_yang(h);
+    if (session_id_check(h, &session_id) < 0)
+        goto done;
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    cprintf(cb, " xmlns:%s=\"%s\"", NETCONF_BASE_PREFIX, NETCONF_BASE_NAMESPACE);
+    if ((username = clicon_username_get(h)) != NULL){
+        cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, username);
+        cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    }
+    cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR); /* XXX: use incrementing sequence */
+    cprintf(cb, ">");
+    cprintf(cb, "<translate-format xmlns=\"%s\">", CLIXON_LIB_NS);
+    cprintf(cb, "<format>%s</format>", format_int2str(format));
+    cprintf(cb, "<pretty>%s</pretty>", pretty?"true":"false");
+    cprintf(cb, "<skiptop>%s</skiptop>", skiptop?"true":"false");
+    cprintf(cb, "<cli-aware>%s</cli-aware>", cli_aware?"true":"false");
+    if (prepend)
+        cprintf(cb, "<prepend>%s</prepend>", prepend);
+    if (xpath)
+        cprintf(cb, "<xpath>%s</xpath>", xpath);
+    if (nsc && cvec_len(nsc)){
+        cprintf(cb, "<namespace-context>");
+        cv = NULL;
+        while ((cv = cvec_each(nsc, cv)) != NULL) {
+            cprintf(cb, "<namespace>");
+            cprintf(cb, "<ns>%s</ns>", cv_string_get(cv));
+            cprintf(cb, "<prefix>%s</prefix>", cv_name_get(cv)?cv_name_get(cv):"");
+            cprintf(cb, "</namespace>");
+        }
+        cprintf(cb, "</namespace-context>");
+    }
+    cprintf(cb, "<xml>");
+    ix = 0;
+    while ((xn = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
+            goto done;
+    }
+    cprintf(cb, "</xml>");
+    cprintf(cb, "</translate-format>");
+    cprintf(cb, "</rpc>");
+    if ((ret = clixon_xml_parse_string1(h, cbuf_get(cb), YB_NONE, yspec0, &xrpc, &xerr)) < 0)
+        goto done;
+    if (ret == 0)
+        goto done;
+    if (xml_rootchild(xrpc, 0, &xrpc) < 0)
+        goto done;
+    if (clicon_rpc_netconf_xml(h, xrpc, &xret, NULL) < 0)
+        goto done;
+    if ((xe = xpath_first(xret, NULL, "//rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xe, "Debug");
+        goto done;
+    }
+    if ((xreply = xml_find_type(xret, NULL, "rpc-reply", CX_ELMNT)) != NULL){
+        if ((ret = xml_bind_yang_rpc_reply(h, xreply, "translate-format", yspec0, &xerr)) < 0)
+            goto done;
+        if (ret == 0){
+            if (xret) {             /* Replace reply with error */
+                cxobj *xc;
+                if ((xc = xml_child_i(xret, 0)) != NULL)
+                    xml_purge(xc);
+                if (xml_addsub(xret, xerr) < 0)
+                    goto done;
+                xerr = NULL;
+            }
+        }
+        else if ((str = xml_find_body(xreply, "data")) != NULL){
+            if (strncmp(str, "<![CDATA[", strlen("<![CDATA[")) == 0){
+                if (strncmp(&str[strlen(str)-strlen("]]>")], "]]>", strlen("]]>")) != 0){
+                    clixon_err(OE_XML, 0, "CDATA encoding but not CDATA trailer");
+                    goto done;
+                }
+                if ((strdec = strdup(str + strlen("<![CDATA["))) == NULL){
+                    clixon_err(OE_UNIX, errno, "strdup");
+                    goto done;
+                }
+                strdec[strlen(strdec)-strlen("]]>")] = '\0';
+            }
+            else if (xml_chardata_decode(&strdec, "%s", str) < 0)
+                goto done;
+            cbuf_append_str(cbret, strdec); // XXX double copy
+        }
+    }
+    retval = 0;
+ done:
+    if (cb)
+        cbuf_free(cb);
+    if (xrpc)
+        xml_free(xrpc);
+    if (xret)
+        xml_free(xret);
+    if (xerr)
+        xml_free(xerr);
+    if (strdec)
+        free(strdec);
     return retval;
 }
 
@@ -1933,13 +2381,12 @@ int
 clicon_rpc_restart_plugin(clixon_handle h,
                           char         *plugin)
 {
-    int                retval = -1;
-    struct clicon_msg *msg = NULL;
-    cxobj             *xret = NULL;
-    cxobj             *xerr;
-    char              *username;
-    uint32_t           session_id;
-    cbuf              *cb = NULL;
+    int      retval = -1;
+    cxobj   *xret = NULL;
+    cxobj   *xerr;
+    char    *username;
+    uint32_t session_id;
+    cbuf    *cb = NULL;
 
     if (session_id_check(h, &session_id) < 0)
         goto done;
@@ -1958,9 +2405,7 @@ clicon_rpc_restart_plugin(clixon_handle h,
     cprintf(cb, "<restart-plugin xmlns=\"%s\"><plugin>%s</plugin></restart-plugin>",
             CLIXON_LIB_NS, plugin);
     cprintf(cb, "</rpc>");
-    if ((msg = clicon_msg_encode(session_id, "%s", cbuf_get(cb))) == NULL)
-        goto done;
-    if (clicon_rpc_msg(h, msg, &xret) < 0)
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
         goto done;
     if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
         clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Debug");
@@ -1974,8 +2419,101 @@ clicon_rpc_restart_plugin(clixon_handle h,
  done:
     if (cb)
         cbuf_free(cb);
-    if (msg)
-        free(msg);
+    if (xret)
+        xml_free(xret);
+    return retval;
+}
+
+/*! Fetch NACM autocli filter from backend for the current session user
+ *
+ * Sends a nacm-autocli-filter-get RPC to the backend and deserializes the
+ * result into a nacm_autocli_filter_t.  Returns NULL filter (nafp=NULL) if
+ * no restrictions apply for this user.
+ * @param[in]  h     Clixon handle
+ * @param[out] nafp  Malloced filter, or NULL if no filtering needed.
+ *                   Caller must free with nacm_autocli_filter_free()
+ * @retval     0     OK
+ * @retval    -1     Error
+ */
+int
+clixon_rpc_nacm_autocli_filter(clixon_handle          h,
+                                nacm_autocli_filter_t **nafp)
+{
+    int                    retval = -1;
+    cbuf                  *cb = NULL;
+    cxobj                 *xrpc = NULL;
+    cxobj                 *xret = NULL;
+    cxobj                 *xerr;
+    cxobj                 *xreply;
+    cxobj                 *xnaf;
+    cxobj                 *xchild;
+    char                  *username;
+    char                  *str;
+    nacm_autocli_filter_t *naf = NULL;
+    cg_var                *cv;
+    int                    ix;
+
+    *nafp = NULL;
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+    cprintf(cb, " xmlns:%s=\"%s\"", NETCONF_BASE_PREFIX, NETCONF_BASE_NAMESPACE);
+    if ((username = clicon_username_get(h)) != NULL){
+        cprintf(cb, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, username);
+        cprintf(cb, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+    }
+    cprintf(cb, " %s", NETCONF_MESSAGE_ID_ATTR);
+    cprintf(cb, ">");
+    cprintf(cb, "<nacm-autocli-filter-get xmlns=\"%s\"/>", CLIXON_LIB_NS);
+    cprintf(cb, "</rpc>");
+    if (clicon_rpc_msg(h, cb, &xret) < 0)
+        goto done;
+    if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "nacm-autocli-filter-get");
+        goto done;
+    }
+    if ((xreply = xml_find_type(xret, NULL, "rpc-reply", CX_ELMNT)) == NULL)
+        goto ok;
+    if ((xnaf = xml_find_type(xreply, NULL, "nacm-autocli-filter", CX_ELMNT)) == NULL)
+        goto ok;
+    /* Empty container means no filtering */
+    if (xml_child_nr_type(xnaf, CX_ELMNT) == 0)
+        goto ok;
+    if ((naf = calloc(1, sizeof(*naf))) == NULL){
+        clixon_err(OE_UNIX, errno, "calloc");
+        goto done;
+    }
+    if ((naf->naf_paths = cvec_new(0)) == NULL){
+        clixon_err(OE_UNIX, errno, "cvec_new");
+        goto done;
+    }
+    if ((str = xml_find_body(xnaf, "deny-default")) != NULL)
+        naf->naf_deny_default = atoi(str);
+    ix = 0;
+    while ((xchild = xml_child_iter(xnaf, &ix, CX_ELMNT)) != NULL){
+        if (strcmp(xml_name(xchild), "path") != 0)
+            continue;
+        if ((str = xml_body(xchild)) == NULL)
+            continue;
+        if ((cv = cvec_add(naf->naf_paths, CGV_STRING)) == NULL){
+            clixon_err(OE_UNIX, errno, "cvec_add");
+            goto done;
+        }
+        cv_string_set(cv, str);
+    }
+    *nafp = naf;
+    naf = NULL;
+ ok:
+    retval = 0;
+ done:
+    if (naf)
+        nacm_autocli_filter_free(naf);
+    if (cb)
+        cbuf_free(cb);
+    if (xrpc)
+        xml_free(xrpc);
     if (xret)
         xml_free(xret);
     return retval;

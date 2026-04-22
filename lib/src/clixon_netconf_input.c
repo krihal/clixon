@@ -95,9 +95,9 @@
  * @endcode
  */
 int
-detect_endtag(char *tag,
-              char  ch,
-              int  *state)
+detect_endtag(const char *tag,
+              char        ch,
+              int        *state)
 {
     int retval = 0;
 
@@ -116,7 +116,7 @@ detect_endtag(char *tag,
 /*! Read from socket and append to cbuf
  *
  * @param[in]   s       Socket where input arrives. Read from this.
- * @param[in]   buf     Packet buffer
+ * @param[out]  buf     Packet buffer
  * @param[in]   buflen  Length of packet buffer
  * @param[out]  eof     Socket closed / eof?
  * @retval      n       length
@@ -139,7 +139,7 @@ netconf_input_read2(int            s,
         case EINTR:
         case EAGAIN:
             if (restarts++ >= maxrestarts){
-                clixon_log(NULL, LOG_ERR, "%s: read: %s", __FUNCTION__, strerror(errno));
+                clixon_log(NULL, LOG_ERR, "%s: read: %s", __func__, strerror(errno));
                 goto done;
             }
             break;       /* Try again */
@@ -149,7 +149,7 @@ netconf_input_read2(int            s,
             len = 0;     /* Emulate EOF */
             break;
         default:
-            clixon_log(NULL, LOG_ERR, "%s: read: %s", __FUNCTION__, strerror(errno));
+            clixon_log(NULL, LOG_ERR, "%s: read: %s", __func__, strerror(errno));
             goto done;
         }
         if (len == 0)
@@ -194,10 +194,10 @@ netconf_input_msg2(unsigned char      **bufp,
 {
     int       retval = -1;
     int       i;
-    int       ret;
     int       found = 0;
     size_t    len;
     char      ch;
+    int       ret;
 
     clixon_debug(CLIXON_DBG_DEFAULT | CLIXON_DBG_DETAIL, "");
     len = *lenp;

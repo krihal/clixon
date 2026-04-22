@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -34,7 +34,7 @@
   ***** END LICENSE BLOCK *****
 
  *
- * Access functions for clixon data. 
+ * Access functions for clixon data.
  * Free-typed values for runtime getting and setting.
  *            Accessed with clicon_data(h).
  * @see clixon_option.[ch] for clixon options from Clixon configuration file
@@ -48,7 +48,7 @@
  */
 /* Generic clixon data API the form <name>=<val> where <val> is string */
 int clicon_data_get(clixon_handle h, const char *name, char **val);
-int clicon_data_set(clixon_handle h, const char *name, char *val);
+int clicon_data_set(clixon_handle h, const char *name, const char *val);
 int clicon_data_del(clixon_handle h, const char *name);
 
 /* Get generic clixon data on the form <name>=<ptr> where <ptr> is void* */
@@ -116,7 +116,7 @@ int clicon_xml_changelog_set(clixon_handle h, cxobj *xchlog);
 
 /* Set and get user command-line options (after --) */
 int clicon_argv_get(clixon_handle h, int *argc, char ***argv);
-int clicon_argv_set(clixon_handle h, char *argv0, int argc, char **argv);
+int clicon_argv_set(clixon_handle h, char *argv0, int argc, char *const argv[]);
 
 /* Set and get (client/backend) session id */
 int clicon_session_id_set(clixon_handle h, uint32_t id);

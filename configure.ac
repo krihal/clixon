@@ -67,19 +67,24 @@ AC_ARG_ENABLE(debug, AS_HELP_STRING([--enable-debug],[Build with debug symbols, 
 
 AC_MSG_RESULT(debug is $ac_enable_debug)
 if test "$ac_enable_debug" = "yes"; then
-   : ${CFLAGS="-g -Wall"}
+   : ${CFLAGS="-g -Wall -Werror"}
    INSTALLFLAGS=""
 else
-   : ${CFLAGS="-O2 -Wall"}
+   : ${CFLAGS="-O2 -Wall -Werror"}
 fi
+
+AC_MSG_RESULT(CFLAGS is $CFLAGS)
+
+# AC macros themselves should not get strange CFLAGS, (eg AC_PROG_LEX) they are for Makefiles
+# therefore push/hide CFLAGS here into tmp variable and pop them later
+TMPCFLAGS=${CFLAGS}
+unset CFLAGS
 
 AC_CONFIG_HEADERS([include/clixon_config.h lib/clixon/clixon.h])
 
 AC_DEFINE_UNQUOTED(CLIXON_VERSION_MAJOR, $CLIXON_VERSION_MAJOR, [Clixon major release])
 AC_DEFINE_UNQUOTED(CLIXON_VERSION_MINOR, $CLIXON_VERSION_MINOR, [Clixon minor release])
 AC_DEFINE_UNQUOTED(CLIXON_VERSION_PATCH, $CLIXON_VERSION_PATCH, [Clixon path version])
-
-AC_CHECK_LIB(m, main)
 
 # defines: target_cpu, target_vendor, and target_os.
 AC_CANONICAL_TARGET
@@ -142,7 +147,6 @@ CPPFLAGS="-DHAVE_CONFIG_H ${CPPFLAGS}"
 AC_MSG_RESULT(compiler is $CC)
 
 AC_MSG_RESULT(CPPFLAGS is $CPPFLAGS)
-AC_MSG_RESULT(CFLAGS is $CFLAGS)
 AC_MSG_RESULT(LDFLAGS is $LDFLAGS)
 AC_MSG_RESULT(INSTALLFLAGS is $INSTALLFLAGS)
 
@@ -325,7 +329,7 @@ AC_ARG_WITH([restconf],
 AC_ARG_WITH([restconf],
 	    AS_HELP_STRING([--without-restconf],[Disable restconf altogether]))
 
-# This is for net-snmp
+# This is for net-snmp (should be "with" since it is an external project)
 AC_ARG_ENABLE(netsnmp, AS_HELP_STRING([--enable-netsnmp],[Enable net-snmp Clixon YANG mapping]),[
    if test "$enableval" = no; then
       enable_netsnmp=no
@@ -355,6 +359,26 @@ if test "$enable_netsnmp" = "yes"; then
     AC_MSG_RESULT(Generated YANGs from MIB files are expected to be in ${MIB_GENERATED_YANG_DIR})
 fi
 
+# In 7.8 native xml_child_each_wrapper is disabled by default which wastes one ptr in the xml struct
+# but makes calls to xml_child_each keep their pre-7.8 performance
+# This can be enabled by --enable-xml-child-each-wrapper in which xml_child_each uses a wrapper to xml_child_iter
+# for memory footprint optimization, but make calls to xml_child_each slower
+# This variable should eventually be permanently enabled
+AC_ARG_ENABLE(xml-child-each-wrapper, AS_HELP_STRING([--enable-xml-child-each-wrapper],[Enable xml_child_each wrapper]),[
+   if test "$enableval" = no; then
+      enable_xml_child_each_wrapper=no
+   else
+      enable_xml_child_each_wrapper=yes
+   fi
+  ],
+  [ enable_xml_child_each_wrapper=no])
+AC_MSG_RESULT(xml-child-each-wrapper is: ${enable_xml_child_each_wrapper})
+
+if test "${enable_xml_child_each_wrapper}" = "yes"; then
+   XML_CHILD_EACH_WRAPPER=1
+   AC_DEFINE_UNQUOTED(XML_CHILD_EACH_WRAPPER, ${XML_CHILD_EACH_WRAPPER}, [Enable xml-child-each-wrapper])
+fi
+
 # Set default config file location
 CLIXON_DEFAULT_CONFIG=${SYSCONFDIR}/clixon.xml
 AC_ARG_WITH([configfile],
@@ -363,7 +387,6 @@ AC_ARG_WITH([configfile],
 
 # Default location for config file
 AC_DEFINE_UNQUOTED(CLIXON_DEFAULT_CONFIG,"${CLIXON_DEFAULT_CONFIG}",[Location for apps to find default config file])
-
 AC_DEFINE_UNQUOTED(CLIXON_CONFIG_BINDIR, "${BINDIR}", [Pass-through $bindir])
 AC_DEFINE_UNQUOTED(CLIXON_CONFIG_LOCALSTATEDIR, "${LOCALSTATEDIR}", [Pass-through $localstatedir])
 AC_DEFINE_UNQUOTED(CLIXON_CONFIG_SBINDIR, "${SBINDIR}", [Pass-through $sbindir])
@@ -458,9 +481,15 @@ fi
 # Dummy to disable native language support (nls) to remove warnings in buildroot
 AC_ARG_ENABLE(nls)
 
+# Check to use freebsd:s qsort_s instead of linux qsort_r
+AC_CHECK_FUNCS(qsort_s)
+
 AH_BOTTOM([#include <clixon_custom.h>])
 
 test "x$prefix" = xNONE && prefix=$ac_default_prefix
+
+# Pop CFLAGS for Makefiles
+CFLAGS=${TMPCFLAGS}
 
 AC_CONFIG_FILES([Makefile
 	  lib/Makefile

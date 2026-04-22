@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,14 +25,14 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
   the terms of any one of the Apache License version 2 or the GPL.
 
   ***** END LICENSE BLOCK *****
- * 
+ *
  */
 
 #ifdef HAVE_CONFIG_H
@@ -47,9 +47,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <ctype.h>
-
 #include <unistd.h>
-#include <dirent.h>
 #include <syslog.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -83,6 +81,7 @@
  * @retval    0       OK
  * @retval   -1       Error
  * @note this calls cligen_regfd which may callback on cli command interpretator
+ * @note  NYI: On stop, should call close_session on event socket, see https://github.com/clicon/clixon/issues/578
  */
 int
 cli_notification_register(clixon_handle    h,
@@ -93,13 +92,13 @@ cli_notification_register(clixon_handle    h,
                           int            (*fn)(int, void*),
                           void            *arg)
 {
-    int              retval = -1;
-    char            *logname = NULL;
-    void            *p;
-    int              s;
-    clicon_hash_t   *cdat = clicon_data(h);
-    size_t           len;
-    int              s_exist = -1;
+    int            retval = -1;
+    char          *logname = NULL;
+    void          *p;
+    int            s;
+    clicon_hash_t *cdat = clicon_data(h);
+    size_t         len;
+    int            s_exist = -1;
 
     len = strlen("log_socket_") + strlen(stream) + 1;
     if ((logname = malloc(len)) == NULL){
@@ -127,8 +126,8 @@ cli_notification_register(clixon_handle    h,
             cligen_unregfd(s_exist);
         }
         clicon_hash_del(cdat, logname);
-#if 0 /* cant turn off */
-        if (clicon_rpc_create_subscription(h, status, stream, format, filter, NULL) < 0)
+#ifdef NYI
+        if (clicon_rpc_close_session(h) < 0)
             goto done;
 #endif
     }
@@ -161,15 +160,18 @@ cli_signal_unblock(clixon_handle h)
     clicon_signal_unblock (SIGINT);
 }
 
-/*
- * Flush pending signals for a given signal type
+/*! Flush pending signals for a given signal type
+ *
+ * @param[in]  h   Clixon handle
+ * XXX A bit rough. Use sigpending() and more clever logic ??
  */
 void
 cli_signal_flush(clixon_handle h)
 {
-    /* XXX A bit rough. Use sigpending() and more clever logic ?? */
-
-    sigfn_t   h1, h2, h3, h4;
+    sigfn_t h1;
+    sigfn_t h2;
+    sigfn_t h3;
+    sigfn_t h4;
 
     set_signal(SIGTSTP, SIG_IGN, &h1);
     set_signal(SIGQUIT, SIG_IGN, &h2);
@@ -192,12 +194,12 @@ cli_signal_flush(clixon_handle h)
  * @param[in]  cvv
  * @retval     0    OK
  * @retval    -1    Error
- * Create and add an XML body as child of XML node xbot. Set its value to the last 
- * CLI variable vector element. 
+ * Create and add an XML body as child of XML node xbot. Set its value to the last
+ * CLI variable vector element.
  */
 int
-dbxml_body(cxobj     *xbot,
-           cvec      *cvv)
+dbxml_body(cxobj *xbot,
+           cvec  *cvv)
 {
     int     retval = -1;
     char   *str = NULL;
@@ -222,58 +224,6 @@ dbxml_body(cxobj     *xbot,
     return retval;
 }
 
-/*! Special handling of identityref:s whose body may be: <namespace prefix>:<id>
- *
- * Ensure the namespace is declared if it exists in YANG
- * @param[in]  x
- * @param[in]  arg
- * @retval     0    OK
- * @retval    -1    Error
-*/
-int
-identityref_add_ns(cxobj *x,
-                   void  *arg)
-{
-    int        retval = -1;
-    yang_stmt *yspec = (yang_stmt *)arg;
-    yang_stmt *y;
-    yang_stmt *yrestype;        /* resolved type */
-    char      *restype;         /* resolved type */
-    char      *origtype = NULL; /* original type */
-    char      *pf = NULL;
-    yang_stmt *yns;
-    char      *ns = NULL;
-
-    if ((y = xml_spec(x)) != NULL &&
-        yang_keyword_get(y) == Y_LEAF){
-        if (yang_type_get(y, &origtype, &yrestype, NULL, NULL, NULL, NULL, NULL) < 0)
-            goto done;
-        restype = yrestype?yang_argument_get(yrestype):NULL;
-        if (strcmp(restype, "identityref") == 0){
-            if (nodeid_split(xml_body(x), &pf, NULL) < 0)
-                goto done;
-            // search if already defined
-            if (pf != NULL){
-                if (xml2ns(x, pf, &ns) < 0)
-                    goto done;
-                if (ns == NULL &&
-                    (yns = yang_find_module_by_prefix_yspec(yspec, pf)) != NULL){
-                    if ((ns = yang_find_mynamespace(yns)) != NULL)
-                        if (xmlns_set(x, pf, ns) < 0)
-                            goto done;
-                }
-            }
-        }
-    }
-    retval = 0;
- done:
-    if (origtype)
-        free(origtype);
-    if (pf)
-        free(pf);
-    return retval;
-}
-
 /*! Given a top-level yspec and mountpoint xpath compute api-path
  *
  * Manipulate top-level and a mountpoint:
@@ -284,28 +234,30 @@ identityref_add_ns(cxobj *x,
  * The result computed from the top-level yspec and mountpoint xpath are:
  * - api_pathfmt10 Combined api-path for both trees
  * @param[in]  yspec0         Top-level yang-spec
- * @param[in]  mtpoint        Mount-point, generic: if there are several with same yang, any will do
+ * @param[in]  mtpoint        Mount-point, on the form: <domain>:<spec>
  * @param[in]  api_path_fmt1  Second part of api-path-fmt
  * @param[out] api_path_fmt01 Combined api-path-fmt
  * @retval     0    OK
  * @retval    -1    Error
  */
 int
-mtpoint_paths(yang_stmt *yspec0,
-              char      *mtpoint,
-              char      *api_path_fmt1,
-              char     **api_path_fmt01)
+mtpoint_paths(clixon_handle h,
+              yang_stmt    *yspec0,
+              const char   *domain,
+              const char   *spec,
+              const char   *api_path_fmt1,
+              char        **api_path_fmt01)
 {
     int        retval = -1;
     yang_stmt *yu = NULL;
     yang_stmt *ybot0 = NULL;
     cvec      *nsc0 = NULL;
-    int        ret;
     char      *api_path_fmt0 = NULL;
     cbuf      *cb = NULL;
     cxobj     *xbot0 = NULL;
     cxobj     *xtop0 = NULL;
-    yang_stmt *yspec1;
+    char      *xpath;
+    int        ret;
 
     if (api_path_fmt01 == NULL){
         clixon_err(OE_FATAL, EINVAL, "arg is NULL");
@@ -317,22 +269,22 @@ mtpoint_paths(yang_stmt *yspec0,
         clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
     }
-    if (yang_path_arg(yspec0, mtpoint, &yu) < 0)
+    if (yang_mount_get_xpath(h, domain, spec, NULL, &xpath) < 0)
+        goto done;
+    if (xpath == NULL){
+        clixon_err(OE_FATAL, 0, "No mountpoint xpath found in yspec %s", spec);
+        goto done;
+    }
+    if (yang_path_arg(yspec0, xpath, &yu) < 0)
         goto done;
     if (yu == NULL){
         clixon_err(OE_FATAL, 0, "yu not found");
         goto done;
     }
-    if (yang_mount_get(yu, mtpoint, &yspec1) < 0)
-        goto done;
-    if (yspec1 == NULL){
-        clixon_err(OE_FATAL, 0, "yspec1 not found");
-        goto done;
-    }
     xbot0 = xtop0;
     if (xml_nsctx_yangspec(yspec0, &nsc0) < 0)
         goto done;
-    if ((ret = xpath2xml(mtpoint, nsc0, xtop0, yspec0, &xbot0, &ybot0, NULL)) < 0)
+    if ((ret = xpath2xml(xpath, nsc0, xtop0, yspec0, 0, &xbot0, &ybot0, NULL)) < 0)
         goto done;
     if (xbot0 == NULL){
         clixon_err(OE_YANG, 0, "No xbot");
@@ -365,8 +317,8 @@ mtpoint_paths(yang_stmt *yspec0,
 /*! Modify xml datastore from a callback using xml key format strings
  *
  * @param[in]  h     Clixon handle
- * @param[in]  cvv   Vector of cli string and instantiated variables 
- * @param[in]  argv  Arguments given at the callback: 
+ * @param[in]  cvv   Vector of cli string and instantiated variables
+ * @param[in]  argv  Arguments given at the callback:
  *   <api_path_fmt>  Generated API PATH (this is added implicitly, not actually given in the cvv)
  *   <api_path_fmt>* Added by merge in treeref_merge_co
  *   [<mt-point>]    Optional YANG path-arg/xpath from mount-point
@@ -384,8 +336,8 @@ mtpoint_paths(yang_stmt *yspec0,
  * argv[0] = "/interfaces/interface/%s/type"
  * op: OP_MERGE
  * @see cli_callback_generate where arg is generated
- * @note The last value may require namespace binding present in nsctx. Note that the nsctx 
- *   cannot normally be supplied by the clispec functions, such as cli_set, but need to be 
+ * @note The last value may require namespace binding present in nsctx. Note that the nsctx
+ *   cannot normally be supplied by the clispec functions, such as cli_set, but need to be
  *   generated by a function such as clixon_instance_id_bind() or other programmatically.
  */
 int
@@ -402,14 +354,11 @@ cli_dbxml(clixon_handle       h,
     char      *api_path = NULL;
     cbuf      *cb = NULL;
     cxobj     *xbot = NULL;     /* xpath, NULL if datastore */
-    yang_stmt *y = NULL;        /* yang spec of xpath */
     cxobj     *xtop = NULL;     /* xpath root */
-    cxobj     *xerr = NULL;
-    int        ret;
     cg_var    *cv;
-    char      *str;
     int        cvvi = 0;
-    char      *mtpoint = NULL;
+    char      *mtdomain = NULL;
+    char      *mtspec = NULL;
     yang_stmt *yspec0 = NULL;
     int        argc = 0;
 
@@ -422,6 +371,9 @@ cli_dbxml(clixon_handle       h,
         clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
     }
+    /* Remove all keywords */
+    if (cvec_exclude_keys(cvv) < 0)
+        goto done;
     /* Concatenate all argv strings to a single string */
     if (cvec_concat_cb(argv, api_path_fmt_cb) < 0)
         goto done;
@@ -429,26 +381,22 @@ cli_dbxml(clixon_handle       h,
     if (cvec_len(argv) > 0){
         argc = cvec_len(argv) - 1;
         cv = cvec_i(argv, argc++);
-        str = cv_string_get(cv);
-        if (str && strncmp(str, "mtpoint:", strlen("mtpoint:")) == 0)
-            mtpoint = str + strlen("mtpoint:");
-    }
-    /* Remove all keywords */
-    if (cvec_exclude_keys(cvv) < 0)
-        goto done;
-    if (mtpoint){
-        /* Get and combined api-path01 */
-        if (mtpoint_paths(yspec0, mtpoint, api_path_fmt, &api_path_fmt01) < 0)
+        if (mtpoint_decode(cv_string_get(cv), ":", &mtdomain, &mtspec) < 0)
             goto done;
-        /* Transform template format string + cvv to actual api-path 
+    }
+    if (mtdomain){
+        /* Get and combined api-path01 */
+        if (mtpoint_paths(h, yspec0, mtdomain, mtspec, api_path_fmt, &api_path_fmt01) < 0)
+            goto done;
+        /* Transform template format string + cvv to actual api-path
          * cvvi indicates if all cvv entries were used
          */
         if (api_path_fmt2api_path(api_path_fmt01, cvv, yspec0, &api_path, &cvvi) < 0)
             goto done;
     }
-    else {
+    else{
         /* Only top-level tree */
-        /* Transform template format string + cvv to actual api-path 
+        /* Transform template format string + cvv to actual api-path
          * cvvi indicates if all cvv entries were used
          */
         if (api_path_fmt2api_path(api_path_fmt, cvv, yspec0, &api_path, &cvvi) < 0)
@@ -459,43 +407,32 @@ cli_dbxml(clixon_handle       h,
         goto done;
     xbot = xtop;
     if (api_path){
-        clixon_debug(CLIXON_DBG_XPATH, "api_path:%s", api_path);
-        if ((ret = api_path2xml(api_path, yspec0, xtop, YC_DATANODE, 1, &xbot, &y, &xerr)) < 0)
+        size_t len;
+        char  *body = NULL;
+        char  *xpath = NULL;
+        cvec  *nsc = NULL;
+
+        if ((len = cvec_len(cvv)) > 1 && cvvi != len){
+            cv = cvec_i(cvv, len-1);
+            if ((body = cv2str_dup(cv)) == NULL){
+                clixon_err(OE_UNIX, errno, "cv2str_dup");
+                goto done;
+            }
+        }
+        if (clixon_rpc_api_path2xml(h, api_path, body, xtop, &xpath, &nsc) < 0)
             goto done;
-        if (ret == 0){
-            clixon_err_netconf(h, OE_CFG, EINVAL, xerr, "api-path syntax error \"%s\"", api_path_fmt);
+        if ((xbot = xpath_first(xtop, nsc, "%s", xpath)) == NULL){
+            clixon_err(OE_XML, 0, "No XML from XPath %s", xpath);
             goto done;
         }
+        if (xpath)
+            free(xpath);
+        if (nsc)
+            cvec_free(nsc);
+        if (body)
+            free(body);
     }
     if (xml_add_attr(xbot, "operation", xml_operation2str(op), NETCONF_BASE_PREFIX, NULL) == NULL)
-        goto done;
-    /* Add body last in case of leaf */
-    if (cvec_len(cvv) > 1 &&
-        (yang_keyword_get(y) == Y_LEAF)){
-        /* Add the body last if there is remaining element that was not used in the
-         * earlier api-path transformation.
-         * This is to handle differences between:
-         * DELETE <foo>bar</foo> and DELETE <foo/>
-         * i.e., (1) deletion of a specific leaf entry vs (2) deletion of any entry
-         * Discussion: one can claim (1) is "bad" usage but one could see cases where
-         * you would want to delete a value if it has a specific value but not otherwise
-         */
-        if (cvvi != cvec_len(cvv))
-            if (dbxml_body(xbot, cvv) < 0)
-                goto done;
-        /* Loop over namespace context and add them to this leaf node */
-        cv = NULL;
-        while ((cv = cvec_each(nsctx, cv)) != NULL){
-            char *ns = cv_string_get(cv);
-            char *pf = cv_name_get(cv);
-            if (ns && pf && xmlns_set(xbot, pf, ns) < 0)
-                goto done;
-        }
-    }
-    /* Special handling of identityref:s whose body may be: <namespace prefix>:<id>
-     * Ensure the namespace is declared if it exists in YANG
-     */
-    if ((ret = xml_apply0(xbot, CX_ELMNT, identityref_add_ns, yspec0)) < 0)
         goto done;
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
@@ -507,12 +444,14 @@ cli_dbxml(clixon_handle       h,
         goto done;
     retval = 0;
  done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
     if (api_path_fmt_cb)
         cbuf_free(api_path_fmt_cb);
     if (api_path_fmt01)
         free(api_path_fmt01);
-    if (xerr)
-        xml_free(xerr);
     if (cb)
         cbuf_free(cb);
     if (api_path)
@@ -525,7 +464,7 @@ cli_dbxml(clixon_handle       h,
 /*! Set datastore xml entry
  *
  * @param[in]  h    Clixon handle
- * @param[in]  cvv  Vector of cli string and instantiated variables 
+ * @param[in]  cvv  Vector of cli string and instantiated variables
  * @param[in]  argv Vector. First element xml key format string, eg "/aaa/%s"
  * @retval     0    OK
  * @retval    -1    Error
@@ -547,7 +486,7 @@ cli_set(clixon_handle h,
 /*! Merge datastore xml entry
  *
  * @param[in]  h    Clixon handle
- * @param[in]  cvv  Vector of cli string and instantiated variables 
+ * @param[in]  cvv  Vector of cli string and instantiated variables
  * @param[in]  argv Vector. First element xml key format string, eg "/aaa/%s"
  * @retval     0    OK
  * @retval    -1    Error
@@ -569,7 +508,7 @@ cli_merge(clixon_handle h,
 /*! Create datastore xml entry
  *
  * @param[in]  h    Clixon handle
- * @param[in]  cvv  Vector of cli string and instantiated variables 
+ * @param[in]  cvv  Vector of cli string and instantiated variables
  * @param[in]  argv Vector. First element xml key format string, eg "/aaa/%s"
  * @retval     0    OK
  * @retval    -1    Error
@@ -591,7 +530,7 @@ cli_create(clixon_handle h,
 /*! Remove datastore xml entry
  *
  * @param[in]  h    Clixon handle
- * @param[in]  cvv  Vector of cli string and instantiated variables 
+ * @param[in]  cvv  Vector of cli string and instantiated variables
  * @param[in]  argv Vector. First element xml key format string, eg "/aaa/%s"
  * @retval     0    OK
  * @retval    -1    Error
@@ -614,7 +553,7 @@ cli_remove(clixon_handle h,
 /*! Delete datastore xml
  *
  * @param[in]  h    Clixon handle
- * @param[in]  cvv  Vector of cli string and instantiated variables 
+ * @param[in]  cvv  Vector of cli string and instantiated variables
  * @param[in]  argv Vector. First element xml key format string, eg "/aaa/%s"
  * @retval     0    OK
  * @retval    -1    Error
@@ -637,31 +576,36 @@ cli_del(clixon_handle h,
  */
 int
 cli_debug_show(clixon_handle h,
-               cvec        *cvv,
-               cvec        *argv)
+               cvec         *cvv,
+               cvec         *argv)
 {
     cligen_output(stdout, "CLI debug:0x%x\n", clixon_debug_get());
     return 0;
 }
 
-/*! Set debug level on CLI client (not backend daemon)
+/*! Help function to setting debug levels from CLI using int, hex or symbolic value
  *
  * @param[in] h     Clixon handle
  * @param[in] cvv   If variable "level" exists, its integer value is used
- * @param[in] arg   Else use the integer value of argument
+ * @param[in] arg   debug nodeid
  * @retval    0     OK
- * @retval   -1     Error
- * @note The level is either what is specified in arg as int argument.
- *       _or_ if a 'level' variable is present in cvv use that value instead.
+ * @note multiple symbolic debug levels can nly be set via hex/numeric mask
  */
-int
-cli_debug_cli(clixon_handle h,
-              cvec        *cvv,
-              cvec        *argv)
+static int
+cli_debug_level(clixon_handle h,
+                cvec         *cvv,
+                cvec         *argv,
+                int          *levelp)
 {
-    int     retval = -1;
-    cg_var *cv;
-    int     level;
+    int        retval = -1;
+    cg_var    *cv;
+    uint32_t   u32;
+    int        level = 0;
+    yang_stmt *yspec0;
+    yang_stmt *yn;
+    yang_stmt *ytype = NULL;
+    yang_stmt *yrestype = NULL;
+    char      *nodeid;
 
     if ((cv = cvec_find_var(cvv, "level")) == NULL){
         if (cvec_len(argv) != 1){
@@ -670,8 +614,61 @@ cli_debug_cli(clixon_handle h,
         }
         cv = cvec_i(argv, 0);
     }
-    level = cv_int32_get(cv);
-    /* cli */
+    switch (cv_type_get(cv)){
+    case CGV_INT32:
+        level = cv_int32_get(cv);
+        break;
+    case CGV_UINT32:
+        level = cv_uint32_get(cv);
+        break;
+    case CGV_STRING:
+        if (argv == NULL)
+            break;
+        nodeid = cv_string_get(cvec_i(argv, 0));
+        yspec0 = clicon_config_yang(h); // Alt: clicon_dbspec_yang(h)
+        if (yang_abs_schema_nodeid(yspec0, nodeid, &yn) < 0)
+            goto done;
+        if (yang_type_get(yn, NULL, &ytype, NULL, NULL, NULL, NULL, NULL) < 0)
+            goto done;
+        if (yang_type_resolve_bits(yn, ytype, &yrestype) < 0)
+            goto done;
+        u32 = 0;
+        if (yang_bitsstr2flags(yrestype, cv_string_get(cv), &u32) <= 0)
+            goto done;
+        level = u32;
+        break;
+    default:
+        clixon_err(OE_PLUGIN, EINVAL, "Level is not string or int");
+        goto done;
+        break;
+    }
+    if (levelp)
+        *levelp = level;
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Set debug level on CLI client (not backend daemon)
+ *
+ * @param[in] h     Clixon handle
+ * @param[in] cvv   If variable "level" exists, its integer value is used
+ * @param[in] arg   debug nodeid
+ * @retval    0     OK
+ * @retval   -1     Error
+ * @note The level is either what is specified in arg as int argument.
+ *       _or_ if a 'level' variable is present in cvv use that value instead.
+ */
+int
+cli_debug_cli(clixon_handle h,
+              cvec         *cvv,
+              cvec         *argv)
+{
+    int retval = -1;
+    int level;
+
+    if (cli_debug_level(h, cvv, argv, &level) < 0)
+        goto done;
     clixon_debug_init(h, level); /* 0: dont debug, 1:debug */
     retval = 0;
  done:
@@ -694,17 +691,10 @@ cli_debug_backend(clixon_handle h,
                   cvec         *argv)
 {
     int     retval = -1;
-    cg_var *cv;
     int     level;
 
-    if ((cv = cvec_find_var(cvv, "level")) == NULL){
-        if (cvec_len(argv) != 1){
-            clixon_err(OE_PLUGIN, EINVAL, "Requires either label var or single arg: 0|1");
-            goto done;
-        }
-        cv = cvec_i(argv, 0);
-    }
-    level = cv_int32_get(cv);
+    if (cli_debug_level(h, cvv, argv, &level) < 0)
+        goto done;
     /* config daemon */
     retval = clicon_rpc_debug(h, level);
  done:
@@ -731,17 +721,10 @@ cli_debug_restconf(clixon_handle h,
                    cvec         *argv)
 {
     int     retval = -1;
-    cg_var *cv;
     int     level;
 
-    if ((cv = cvec_find_var(cvv, "level")) == NULL){
-        if (cvec_len(argv) != 1){
-            clixon_err(OE_PLUGIN, EINVAL, "Requires either label var or single arg: 0|1");
-            goto done;
-        }
-        cv = cvec_i(argv, 0);
-    }
-    level = cv_int32_get(cv);
+    if (cli_debug_level(h, cvv, argv, &level) < 0)
+        goto done;
     /* restconf daemon */
     retval = clicon_rpc_restconf_debug(h, level);
  done:
@@ -775,228 +758,6 @@ cli_set_mode(clixon_handle h,
     return retval;
 }
 
-/*!
- * @brief Spawns a new process and runs the specified program within it
- *
- * The function creates a new child process and runs the specified program within it.
- * Before launching the program in the child process, environment variables taken from cvv are set.
- *
- * The function checks the parameters passed to it. Situations where at least one function argument
- * is missing, or when two arguments are present in both the function and the cvv vector are considered invalid.
- *
- * Example usage:
- * @code
- *   python3_args("Run program"), cli_start_program("python3"); {
- *       <argument:string>("Single shell command"), cli_start_program("python3", "/tmp/test.py");
- *   }
- *
- *   python3_single("Run program"), cli_start_program("python3"); {
- *       <source:rest>("Single shell command"), cli_start_program("python3");
- *   }
- *
- *   python3_script("Run program") <source:rest>("Path program"), cli_start_program("python3");
- * @endcode
- *
- * @warning Please note that the usage of this function consists of executing an arbitrary command given to
- * the function as an argument. It may pose a serious security risk if the function is used improperly.
- * Developers should take necessary precautions to ensure safety, such as using `chroot` to limit the
- * space of accessible scripts for execution.
- *
- * @param[in] h Clixon handle
- * @param[in] cvv Vector of command variables
- * @param[in] argv Function arguments
- * @retval   0 OK, returns the exit code of the program
- * @retval  -1 Error
- *
- */
-int
-cli_start_program(clixon_handle h,
-		  cvec         *cvv,
-		  cvec         *argv)
-{
-    int      pid = 0;
-    int      retval = -1;
-    int      s = 0;
-    int      arg_count = 0;
-    int      cvv_count = 0;
-    int      i = 0;
-    int      status = 0;
-    char     *script_path = NULL;
-    char     *runner = NULL;
-    char     *buf = NULL;
-    char     *work_dir = NULL;
-    char     *reserve_path = NULL;
-    char     **args = NULL;
-    size_t   bufsize = 0;
-    struct passwd pw, *pwresult = NULL;
-
-
-    /* Check parameters */
-    if (cvec_len(argv) == 0){
-	clixon_err(OE_PLUGIN, EINVAL, "Can not find argument");
-	goto done;
-    }
-
-    /* get data */
-    arg_count = cvec_len(argv);
-    cvv_count = cvec_len(cvv);
-
-    runner = cv_string_get(cvec_i(argv, 0));
-
-    if (arg_count > 1) {
-	script_path = cv_string_get(cvec_i(argv, 1));
-    }
-
-    if (script_path){
-	reserve_path = strdup(script_path);
-	work_dir = dirname(reserve_path);
-    }
-
-    bufsize = sysconf(_SC_GETPW_R_SIZE_MAX);
-    if (bufsize == -1){
-	bufsize = 16384;
-    }
-    buf = malloc(bufsize);
-    if (buf == NULL) {
-	perror("malloc");
-	goto done;
-    }
-    s = getpwuid_r(getuid(), &pw, buf, bufsize, &pwresult);
-    if (pwresult == NULL) {
-	if (s == 0)
-	    clixon_err(OE_PLUGIN, errno, "getpwuid_r");
-	else
-	    perror("getpwuid_r");
-	goto done;
-    }
-
-    /* Prepare arguments for execlp */
-    args = malloc((arg_count + cvv_count) * sizeof(char *));
-    if (args == NULL) {
-	perror("malloc");
-	goto done;
-    }
-
-    for (i = 0; i < arg_count; i++) {
-	args[i] = cv_string_get(cvec_i(argv, i));
-    }
-
-    for (i = 0; i < cvv_count; i++) {
-	args[arg_count + i] = cv_string_get(cvec_i(cvv, i + 1));
-    }
-
-    /* main run */
-    if ((pid = fork()) == 0) {
-	/* child process */
-	if ((work_dir ? chdir(work_dir) : chdir(pw.pw_dir)) < 0) {
-	    clixon_err(OE_PLUGIN, errno, "chdir");
-	}
-	execvp(runner, args);
-	clixon_err(OE_PLUGIN, errno, "Error running script");
-	goto done;
-    }
-    else if(pid == -1){
-	clixon_err(OE_PLUGIN, errno, "fork");
-    }
-    else{
-	/* parent process */
-	if (waitpid(pid, &status, 0) != pid ){
-	    clixon_err(OE_PLUGIN, errno, "waitpid error");
-	    goto done;
-	}
-	else {
-	    retval = WEXITSTATUS(status);
-	    goto done;
-	}
-    }
-
-done:
-    if(buf)
-	free(buf);
-    if(reserve_path)
-	free(reserve_path);
-    if(args)
-	free(args);
-    return retval;
-}
-
-/*! Start bash from cli callback
- *
- * Typical usage: shell("System Bash") <source:rest>, cli_start_shell();
- * @param[in]   h     Clixon handle
- * @param[in]   cvv   Vector of command variables
- * @param[in]   argv  [<shell>], defaults to "sh"
- * @retval      0     OK
- * @retval     -1     Error
- */
-int
-cli_start_shell(clixon_handle h,
-                cvec         *cvv,
-                cvec         *argv)
-{
-    int            retval = -1;
-    char          *cmd;
-    char          *shcmd = "sh";
-    struct passwd *pw;
-    char           bcmd[128];
-    cg_var        *cv1 = cvec_i(cvv, 1);
-    sigset_t       oldsigset;
-    struct sigaction oldsigaction[32] = {{{0,},},};
-
-    if (cvec_len(argv) > 1){
-        clixon_err(OE_PLUGIN, EINVAL, "Received %d arguments. Expected: [<shell>]",
-                   cvec_len(argv));
-        goto done;
-    }
-    if (cvec_len(argv) == 1){
-        shcmd = cv_string_get(cvec_i(argv, 0));
-    }
-    cmd = (cvec_len(cvv)>1 ? cv_string_get(cv1) : NULL);
-    if ((pw = getpwuid(getuid())) == NULL){
-        clixon_err(OE_UNIX, errno, "getpwuid");
-        goto done;
-    }
-    if (chdir(pw->pw_dir) < 0){
-        clixon_err(OE_UNIX, errno, "chdir");
-        endpwent();
-        goto done;
-    }
-    endpwent();
-
-    if (clixon_signal_save(&oldsigset, oldsigaction) < 0)
-        goto done;
-    cli_signal_flush(h);
-    cli_signal_unblock(h);
-    if (cmd){
-        snprintf(bcmd, 128, "%s -c \"%s\"", shcmd, cmd);
-        if (system(bcmd) < 0){
-            cli_signal_block(h);
-            clixon_err(OE_UNIX, errno, "system(bash -c)");
-            goto done;
-        }
-    }
-    else{
-        snprintf(bcmd, 128, "%s ", shcmd); /* -l (login shell) but is applicable to bash only */
-        if (system(bcmd) < 0){
-            cli_signal_block(h);
-            clixon_err(OE_UNIX, errno, "system(bash)");
-            goto done;
-        }
-    }
-    cli_signal_block(h);
-#if 0 /* Allow errcodes from bash */
-    if (retval != 0){
-        clixon_err(OE_UNIX, errno, "system(%s) %d", cmd, retval);
-        goto done;
-    }
-#endif
-    if (clixon_signal_restore(&oldsigset, oldsigaction) < 0)
-        goto done;
-    retval = 0;
- done:
-    return retval;
-}
-
 /*! Generic quit callback
  *
  * @param[in] h      Clixon handle
@@ -1007,8 +768,8 @@ cli_start_shell(clixon_handle h,
  */
 int
 cli_quit(clixon_handle h,
-          cvec         *cvv,
-          cvec         *argv)
+         cvec         *cvv,
+         cvec         *argv)
 {
     cligen_exiting_set(cli_cligen(h), 1);
     return 0;
@@ -1053,14 +814,14 @@ cli_commit(clixon_handle h,
 /*! Generic validate callback
  * @param[in]  h     Clixon handle
  * @param[in]  cvv   Vector of command variables
- * @param[in]  argv  
+ * @param[in]  argv
  * @retval     0     OK
  * @retval    -1     Error
  */
 int
 cli_validate(clixon_handle h,
-              cvec         *cvv,
-              cvec         *argv)
+             cvec         *cvv,
+             cvec         *argv)
 {
     int     retval = -1;
 
@@ -1087,11 +848,11 @@ compare_db_names(clixon_handle    h,
                  char            *db1,
                  char            *db2)
 {
-    int              retval = -1;
-    cxobj           *xc1 = NULL;
-    cxobj           *xc2 = NULL;
-    cxobj           *xerr = NULL;
-    cbuf            *cb = NULL;
+    int    retval = -1;
+    cxobj *xc1 = NULL;
+    cxobj *xc2 = NULL;
+    cxobj *xerr = NULL;
+    cbuf  *cb = NULL;
 
     if (clicon_rpc_get_config(h, NULL, db1, "/", NULL, NULL, &xc1) < 0)
         goto done;
@@ -1107,7 +868,7 @@ compare_db_names(clixon_handle    h,
             goto done;
         goto done;
     }
-    /* Note that XML and TEXT uses a (new) structured in-mem algorithm while 
+    /* Note that XML and TEXT uses a (new) structured in-mem algorithm while
      * JSON and CLI uses (old) UNIX file diff.
      */
     switch (format){
@@ -1150,7 +911,7 @@ compare_db_names(clixon_handle    h,
 /*! Compare two dbs using XML. Write to file and run diff
  *
  * @param[in]   h     Clixon handle
- * @param[in]   cvv  
+ * @param[in]   cvv
  * @param[in]   argv  <db1> <db2> <format>
  * @retval      0     OK
  * @retval     -1     Error
@@ -1165,6 +926,7 @@ compare_dbs(clixon_handle h,
     char            *db1;
     char            *db2;
     char            *formatstr;
+    int              ret;
 
     if (cvec_len(argv) != 3){
         clixon_err(OE_PLUGIN, EINVAL, "Expected arguments: <db1> <db2> <format>");
@@ -1173,17 +935,19 @@ compare_dbs(clixon_handle h,
     db1 = cv_string_get(cvec_i(argv, 0));
     db2 = cv_string_get(cvec_i(argv, 1));
     formatstr = cv_string_get(cvec_i(argv, 2));
-    if ((format = format_str2int(formatstr)) < 0){
+    if ((ret = format_str2int(formatstr)) < 0){
         clixon_err(OE_XML, 0, "format not found %s", formatstr);
         goto done;
     }
+    format = ret;
     /* Special default format handling */
     if (format == FORMAT_DEFAULT){
         formatstr = clicon_option_str(h, "CLICON_CLI_OUTPUT_FORMAT");
-        if ((int)(format = format_str2int(formatstr)) < 0){
+        if ((ret = format_str2int(formatstr)) < 0){
             clixon_err(OE_PLUGIN, 0, "Not valid format: %s", formatstr);
             goto done;
         }
+        format = ret;
     }
     if (compare_db_names(h, format, db1, db2) < 0)
         goto done;
@@ -1204,8 +968,8 @@ compare_dbs(clixon_handle h,
  *   <format>  "text"|"xml"|"json"|"cli"|"netconf" (see format_enum)
  * @retval    0     OK
  * @retval   -1     Error
- * 
- * @note that "filename" is local on client filesystem not backend. 
+ *
+ * @note that "filename" is local on client filesystem not backend.
  * @note file is assumed to have a dummy top-tag, eg <clicon></clicon>
  * @code
  *   # cligen spec
@@ -1218,7 +982,7 @@ load_config_file(clixon_handle h,
                  cvec         *cvv,
                  cvec         *argv)
 {
-    int              ret = -1;
+    int              retval = -1;
     struct stat      st;
     char            *filename = NULL;
     int              replace;
@@ -1234,6 +998,8 @@ load_config_file(clixon_handle h,
     yang_stmt       *yspec;
     cxobj           *xerr = NULL;
     char            *lineptr = NULL;
+    int              ix;
+    int              ret;
 
     if (cvec_len(argv) < 2 || cvec_len(argv) > 4){
         clixon_err(OE_PLUGIN, EINVAL, "Received %d arguments. Expected: <dbname>,<varname>[,<format>]",
@@ -1246,10 +1012,11 @@ load_config_file(clixon_handle h,
     }
     if (cvec_len(argv) > 2){
         formatstr = cv_string_get(cvec_i(argv, 2));
-        if ((int)(format = format_str2int(formatstr)) < 0){
+        if ((ret = format_str2int(formatstr)) < 0){
             clixon_err(OE_PLUGIN, 0, "Not valid format: %s", formatstr);
             goto done;
         }
+        format = ret;
     }
     varstr = cv_string_get(cvec_i(argv, 0));
     opstr  = cv_string_get(cvec_i(argv, 1));
@@ -1277,18 +1044,18 @@ load_config_file(clixon_handle h,
     }
     switch (format){
     case FORMAT_XML:
-        if ((ret = clixon_xml_parse_file(fp, YB_NONE, yspec, &xt, &xerr)) < 0)
+        if ((retval = clixon_xml_parse_file(fp, YB_NONE, yspec, &xt, &xerr)) < 0)
             goto done;
-        if (ret == 0){
+        if (retval == 0){
             if (clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Loading %s", filename) < 0)
                 goto done;
             goto done;
         }
         break;
     case FORMAT_JSON:
-        if ((ret = clixon_json_parse_file(fp, 1, YB_NONE, yspec, &xt, &xerr)) < 0)
+        if ((retval = clixon_json_parse_file(fp, 1, YB_NONE, yspec, &xt, &xerr)) < 0)
             goto done;
-        if (ret == 0){
+        if (retval == 0){
             if (clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Loading %s", filename) < 0)
                 goto done;
             goto done;
@@ -1298,9 +1065,9 @@ load_config_file(clixon_handle h,
         /* text parser requires YANG and since load/save files have a "config" top-level
          * the yang-bind parameter must be YB_MODULE_NEXT
          */
-        if ((ret = clixon_text_syntax_parse_file(fp, YB_MODULE_NEXT, yspec, &xt, &xerr)) < 0)
+        if ((retval = clixon_text_syntax_parse_file(fp, YB_MODULE_NEXT, yspec, &xt, &xerr)) < 0)
             goto done;
-        if (ret == 0){
+        if (retval == 0){
             if (clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Loading %s", filename) < 0)
                 goto done;
             goto done;
@@ -1346,8 +1113,8 @@ load_config_file(clixon_handle h,
         clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
     }
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         /* Read as datastore-top but transformed into an edit-config "config" */
         xml_name_set(x, NETCONF_INPUT_CONFIG);
     }
@@ -1358,7 +1125,7 @@ load_config_file(clixon_handle h,
                                cbuf_get(cbxml)) < 0)
         goto done;
  ok:
-    ret = 0;
+    retval = 0;
  done:
     if (cbxml)
         cbuf_free(cbxml);
@@ -1370,7 +1137,7 @@ load_config_file(clixon_handle h,
         xml_free(xt);
     if (fp)
         fclose(fp);
-    return ret;
+    return retval;
 }
 
 /*! Copy database to local file as XMLn
@@ -1378,7 +1145,7 @@ load_config_file(clixon_handle h,
  * Utility function used by cligen spec file
  * @param[in] h     Clixon handle
  * @param[in] cvv   Variable vector (containing <varname>)
- * @param[in] argv  A string: "<dbname> <varname> [<format>]" 
+ * @param[in] argv  A string: "<dbname> <varname> [<format>]"
  *   <dbname>  is running, candidate, or startup
  *   <varname> is name of cligen variable in the "cvv" vector containing file name
  *   <format>  "text"|"xml"|"json"|"cli"|"netconf" (see format_enum)
@@ -1397,18 +1164,18 @@ save_config_file(clixon_handle h,
                  cvec         *cvv,
                  cvec         *argv)
 {
-    int                retval = -1;
-    char              *filename = NULL;
-    cg_var            *cv;
-    char              *dbstr;
-    char              *varstr;
-    cxobj             *xt = NULL;
-    cxobj             *xerr;
-    FILE              *f = NULL;
-    char              *formatstr;
-    enum format_enum   format = FORMAT_XML;
-    char              *prefix = "set "; /* XXX hardcoded */
-    int                pretty = 1;     /* XXX hardcoded */
+    int              retval = -1;
+    char            *filename = NULL;
+    cg_var          *cv;
+    char            *dbstr;
+    char            *varstr;
+    cxobj           *xt = NULL;
+    cxobj           *xerr;
+    FILE            *f = NULL;
+    char            *formatstr;
+    enum format_enum format = FORMAT_XML;
+    char            *prefix = "set "; /* XXX hardcoded */
+    int              pretty = 1;     /* XXX hardcoded */
 
     if (cvec_len(argv) < 2 || cvec_len(argv) > 4){
         clixon_err(OE_PLUGIN, EINVAL, "Received %d arguments. Expected: <dbname>,<varname>[,<format>]",
@@ -1461,7 +1228,7 @@ save_config_file(clixon_handle h,
             goto done;
         break;
     case FORMAT_JSON:
-        if (clixon_json2file(f, xt, pretty, fprintf, 0, 1) < 0)
+        if (clixon_json2file(f, xt, pretty, fprintf, 0, 1, 0) < 0)
             goto done;
         break;
     case FORMAT_TEXT:
@@ -1473,8 +1240,11 @@ save_config_file(clixon_handle h,
             goto done;
         break;
     case FORMAT_NETCONF:
-        fprintf(f, "<rpc xmlns=\"%s\" %s><edit-config><target><candidate/></target>",
-                NETCONF_BASE_NAMESPACE, NETCONF_MESSAGE_ID_ATTR);
+        fprintf(f, "<rpc xmlns=\"%s\"", NETCONF_BASE_NAMESPACE);
+        fprintf(f, " %s", NETCONF_MESSAGE_ID_ATTR);
+        fprintf(f, " xmlns:%s=\"%s\"", CLIXON_LIB_PREFIX, CLIXON_LIB_NS);
+        fprintf(f, " %s:username=\"%s\"", CLIXON_LIB_PREFIX, clicon_username_get(h));
+        fprintf(f, "><edit-config><target><candidate/></target>");
         fprintf(f, "\n");
         if (clixon_xml2file(f, xt, 0, pretty, NULL, fprintf, 0, 1) < 0)
             goto done;
@@ -1493,12 +1263,12 @@ save_config_file(clixon_handle h,
     return retval;
 }
 
-/*! Delete all elements in a database 
+/*! Delete all elements in a database
  *
  * Utility function used by cligen spec file
  * @param[in]  h     Clixon handle
  * @param[in]  cvv   Vector of command variables
- * @param[in]  argv  
+ * @param[in]  argv
  * @retval     0     OK
  * @retval    -1     Error
  */
@@ -1507,8 +1277,8 @@ delete_all(clixon_handle h,
            cvec         *cvv,
            cvec         *argv)
 {
-    char            *dbstr;
-    int              retval = -1;
+    int   retval = -1;
+    char *dbstr;
 
     if (cvec_len(argv) != 1){
         clixon_err(OE_PLUGIN, EINVAL, "Requires one element: dbname");
@@ -1538,6 +1308,7 @@ discard_changes(clixon_handle h,
     return clicon_rpc_discard_changes(h);
 
 }
+
 /*! Copy from one database to another, eg running->startup
  *
  * @param[in] argv  a string: "<db1> <db2>" Copy from db1 to db2
@@ -1557,6 +1328,16 @@ db_copy(clixon_handle h,
     return clicon_rpc_copy_config(h, db1, db2);
 }
 
+/*! Discard all changes in candidate and replace with running
+ */
+int
+cli_update(clixon_handle h,
+           cvec         *cvv,
+           cvec         *argv)
+{
+    return clicon_rpc_update(h);
+}
+
 /*! This is the callback used by cli_setlog to print log message in CLI
  *
  * param[in]  s    UNIX socket from backend  where message should be read
@@ -1568,11 +1349,11 @@ static int
 cli_notification_cb(int   s,
                     void *arg)
 {
-    int                retval = -1;
-    int                eof = 0;
-    cxobj             *xt = NULL;
-    enum format_enum   format = (enum format_enum)(uintptr_t)arg;
-    cbuf              *cb = NULL;
+    int              retval = -1;
+    int              eof = 0;
+    cxobj           *xt = NULL;
+    enum format_enum format = (enum format_enum)(uintptr_t)arg;
+    cbuf            *cb = NULL;
 
     if (clixon_msg_rcv11(s, NULL, 0, &cb, &eof) < 0)
         goto done;
@@ -1587,7 +1368,7 @@ cli_notification_cb(int   s,
         goto done;
     switch (format){
     case FORMAT_JSON:
-        if (clixon_json2file(stdout, xt, 1, cligen_output, 1, 1) < 0)
+        if (clixon_json2file(stdout, xt, 1, cligen_output, 1, 1, 0) < 0)
             goto done;
     case FORMAT_TEXT:
         if (clixon_text2file(stdout, xt, 0, cligen_output, 1, 1) < 0)
@@ -1610,7 +1391,7 @@ cli_notification_cb(int   s,
 }
 
 /*! Make a notify subscription to backend and un/register callback for return messages.
- * 
+ *
  * @param[in] h      Clixon handle
  * @param[in] cvv    Not used
  * @param[in] arg    A string with <log stream name> <stream status> [<format>]
@@ -1620,9 +1401,8 @@ cli_notification_cb(int   s,
  * @retval   -1      Error
  * Example code: Start logging of mystream and show logs as xml
  * @code
- * cmd("comment"), cli_notify("mystream","1","xml"); 
+ * cmd("comment"), cli_notify("mystream","1","xml");
  * @endcode
- * XXX: format is a memory leak
  */
 int
 cli_notify(clixon_handle h,
@@ -1660,14 +1440,14 @@ cli_notify(clixon_handle h,
 }
 
 /*! Lock database
- * 
+ *
  * @param[in] h      Clixon handle
  * @param[in] cvv    Not used
- * @param[in] arg    A string with <database> 
+ * @param[in] arg    A string with <database>
  * @retval    0      OK
  * @retval   -1      Error
  * @code
- * lock("comment"), cli_lock("running"); 
+ * lock("comment"), cli_lock("running");
  * @endcode
  * XXX: format is a memory leak
  */
@@ -1676,8 +1456,8 @@ cli_lock(clixon_handle h,
          cvec         *cvv,
          cvec         *argv)
 {
-    int              retval = -1;
-    char            *db;
+    int   retval = -1;
+    char *db;
 
     if (cvec_len(argv) != 1){
         clixon_err(OE_PLUGIN, EINVAL, "Requires arguments: <db>");
@@ -1692,14 +1472,14 @@ cli_lock(clixon_handle h,
 }
 
 /*! Unlock database
- * 
+ *
  * @param[in] h      Clixon handle
  * @param[in] cvv    Not used
- * @param[in] arg    A string with <database> 
+ * @param[in] arg    A string with <database>
  * @retval    0      OK
  * @retval   -1      Error
  * @code
- * lock("comment"), cli_unlock("running"); 
+ * lock("comment"), cli_unlock("running");
  * @endcode
  * XXX: format is a memory leak
  */
@@ -1708,8 +1488,8 @@ cli_unlock(clixon_handle h,
            cvec         *cvv,
            cvec         *argv)
 {
-    int              retval = -1;
-    char            *db;
+    int   retval = -1;
+    char *db;
 
     if (cvec_len(argv) != 1){
         clixon_err(OE_PLUGIN, EINVAL, "Requires arguments: <db>");
@@ -1724,7 +1504,7 @@ cli_unlock(clixon_handle h,
 }
 
 /*! Kill session
- * 
+ *
  * @param[in] h      Clixon handle
  * @param[in] cvv    Not used
  * @param[in] arg    variabel w session nr
@@ -1762,8 +1542,8 @@ cli_kill_session(clixon_handle h,
 /*! Copy one configuration object to antother
  *
  * Works for objects that are items in a yang list with a keyname, eg as:
- *   list sender{ 
- *      key name;       
+ *   list sender{
+ *      key name;
  *      leaf name{...
  *
  * @param[in]  h    Clixon handle
@@ -1790,26 +1570,26 @@ cli_copy_config(clixon_handle h,
                 cvec         *cvv,
                 cvec         *argv)
 {
-    int          retval = -1;
-    char        *db;
-    cxobj       *x1 = NULL;
-    cxobj       *x2 = NULL;
-    cxobj       *x;
-    char        *xpath;
-    char        *namespace;
-    int          i;
-    int          j;
-    cbuf        *cb = NULL;
-    char        *keyname;
-    char        *fromvar;
-    cg_var      *fromcv;
-    char        *fromname = NULL;
-    char        *tovar;
-    cg_var      *tocv;
-    char        *toname;
-    cxobj       *xerr;
-    cvec        *nsc = NULL;
-    size_t       len;
+    int     retval = -1;
+    char   *db;
+    cxobj  *x1 = NULL;
+    cxobj  *x2 = NULL;
+    cxobj  *x;
+    char   *xpath;
+    char   *namespace;
+    int     i;
+    int     j;
+    cbuf   *cb = NULL;
+    char   *keyname;
+    char   *fromvar;
+    cg_var *fromcv;
+    char   *fromname = NULL;
+    char   *tovar;
+    cg_var *tocv;
+    char   *toname;
+    cxobj  *xerr;
+    cvec   *nsc = NULL;
+    size_t  len;
 
     if (cvec_len(argv) != 6){
         clixon_err(OE_PLUGIN, EINVAL, "Requires 6 elements: <db> <xpath> <namespace> <keyname> <from> <to>");
@@ -1906,7 +1686,7 @@ cli_copy_config(clixon_handle h,
  *
  * @param[in] h      Clixon handle
  * @param[in] cvv    Not used
- * @param[in] arg    A string with <database>  
+ * @param[in] arg    A string with <database>
  * @retval    0      OK
  * @retval   -1      Error
  */
@@ -1926,11 +1706,11 @@ cli_help(clixon_handle h,
  *
  * @param[in] h      Clixon handle
  * @param[in] cvv    Not used
- * @param[in] arg    A string with <database>  
+ * @param[in] arg    A string with <database>
  * @retval    0      OK
  * @retval   -1      Error
  * @code
- * restart("comment") , cli_restart_plugin("myplugin", "restart"); 
+ * restart("comment") , cli_restart_plugin("myplugin", "restart");
  * @endcode
  */
 int
@@ -1957,6 +1737,10 @@ cli_restart_plugin(clixon_handle h,
 
 /* Append cvv1 to cvv0 and return a new cvec
  *
+ * @param[in] cvv0  First cvv
+ * @param[in] cvv1  Second cvv
+ * @retval    cvv   New cvv, free with cvec_free
+ * @retval    NULL  Error
  * @note if cvv0 is non-null, the first element of cvv1 is skipped
  */
 cvec*
@@ -2031,7 +1815,7 @@ cvec_concat_cb(cvec  *cvv,
  * @retval    0      OK
  * @retval   -1      Error
  * @code
- *   actions-daemon("Actions daemon operations") start, 
+ *   actions-daemon("Actions daemon operations") start,
  *           cli_process_control("Action process", "start");
  * @endcode
  */
@@ -2040,12 +1824,12 @@ cli_process_control(clixon_handle h,
                     cvec         *cvv,
                     cvec         *argv)
 {
-    int            retval = -1;
-    char          *name;
-    char          *opstr;
-    cbuf          *cb = NULL;
-    cxobj         *xret = NULL;
-    cxobj         *xerr;
+    int    retval = -1;
+    char  *name;
+    char  *opstr;
+    cbuf  *cb = NULL;
+    cxobj *xret = NULL;
+    cxobj *xerr;
 
     if (cvec_len(argv) != 2){
         clixon_err(OE_PLUGIN, EINVAL, "Requires two element: process name and operation");
@@ -2069,6 +1853,43 @@ cli_process_control(clixon_handle h,
     cprintf(cb, "<name>%s</name>", name);
     cprintf(cb, "<operation>%s</operation>", opstr);
     cprintf(cb, "</process-control>");
+    cprintf(cb, "</rpc>");
+    if (clicon_rpc_netconf(h, cbuf_get(cb), &xret, NULL) < 0)
+        goto done;
+    if ((xerr = xpath_first(xret, NULL, "//rpc-error")) != NULL){
+        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Get configuration");
+        goto done;
+    }
+    if (clixon_xml2file(stdout, xml_child_i(xret, 0), 0, 1, NULL, cligen_output, 0, 1) < 0)
+        goto done;
+    retval = 0;
+ done:
+    if (xret)
+        xml_free(xret);
+    if (cb)
+        cbuf_free(cb);
+    return retval;
+}
+
+int
+cli_ping(clixon_handle h,
+         cvec         *cvv,
+         cvec         *argv)
+{
+    int    retval = -1;
+    cbuf  *cb = NULL;
+    cxobj *xret = NULL;
+    cxobj *xerr;
+
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "<rpc xmlns=\"%s\" username=\"%s\" %s>",
+            NETCONF_BASE_NAMESPACE,
+            clicon_username_get(h),
+            NETCONF_MESSAGE_ID_ATTR);
+    cprintf(cb, "<ping xmlns=\"%s\"/>", CLIXON_LIB_NS);
     cprintf(cb, "</rpc>");
     if (clicon_rpc_netconf(h, cbuf_get(cb), &xret, NULL) < 0)
         goto done;
@@ -2288,5 +2109,38 @@ cli_alias_show(clixon_handle h,
  done:
     if (cb)
         cbuf_free(cb);
+    return retval;
+}
+
+/*! Clear system cache
+ *
+ * @param[in]  h     Clixon handle
+ * @param[in]  cvv   Vector of variables: function parameters
+ * @param[in]  argv  Arguments given at the callback
+ * @param[in]  argv  <type>
+ * @retval     0     OK
+ * @retval    -1     Error
+ */
+int
+cli_cache_clear(clixon_handle h,
+                cvec         *cvv,
+                cvec         *argv)
+{
+    int   retval = -1;
+    char *type;
+    char *domain = NULL;
+    int   i = 0;
+
+    if (cvec_len(argv) != 1 && cvec_len(argv) != 2){
+        clixon_err(OE_PLUGIN, EINVAL, "Expected arguments: <type> [<domain>]");
+        goto done;
+    }
+    type = cv_string_get(cvec_i(argv, i++));
+    if (cvec_len(argv) > i)
+        domain = cv_string_get(cvec_i(argv, i++));
+    if (clixon_rpc_clixon_cache(h, "clear", type, domain, NULL, NULL, NULL, NULL, NULL, NULL) < 0)
+        goto done;
+    retval = 0;
+ done:
     return retval;
 }

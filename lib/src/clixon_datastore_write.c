@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -24,7 +24,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -101,7 +101,7 @@ struct xmldb_multi_write_arg {
 };
 
 /*! Given an attribute name and its expected namespace, find its value
- * 
+ *
  * An attribute may have a prefix(or NULL). The routine finds the associated
  * xmlns binding to find the namespace: <namespace>:<name>.
  * If such an attribute is not found, failure is returned with cbret set,
@@ -266,7 +266,7 @@ check_body_namespace(cxobj     *x0,
 /*! Check yang when condition between a new xml x1 and old x0
  *
  * Check if there is a when condition. First try it on the new request (x1), then on the
- * existing (x0). 
+ * existing (x0).
  * This is according to RFC 7950 8.3.2 NETCONF <edit-config> Processing
  *   During this processing [of edit-config] :
  *   o  Modification requests for nodes tagged with "when", and the "when"
@@ -359,6 +359,9 @@ check_when_condition(cxobj     *x0p,
                 yang_argument_get(y),
                 xpath,
                 yang_argument_get(ys_module(y)));
+#ifdef CLIXON_RELAX_VALIDATE
+        goto ok;
+#endif
         if (netconf_unknown_element(cbret, "application", yang_argument_get(y),
                                     cbuf_get(cberr)) < 0)
             goto done;
@@ -426,7 +429,7 @@ choice_is_other(yang_stmt *y0c,
  *
  * @param[in]  x      Base tree node
  * @param[in]  op     NETCONF operation
- * @param[out] cbret  Initialized cligen buffer. Contains return XML if retval is 0. 
+ * @param[out] cbret  Initialized cligen buffer. Contains return XML if retval is 0.
  * @retval     1      OK
  * @retval     0      Fail with cbret set
  * @retval    -1      Error
@@ -439,6 +442,7 @@ find_first_op_recurse(cxobj               *x,
     int    retval = -1;
     char  *opstr = NULL;
     cxobj *xc;
+    int    ix;
     int    ret;
 
     if (*op != OP_NONE)
@@ -451,8 +455,8 @@ find_first_op_recurse(cxobj               *x,
         if (xml_operation(opstr, op) < 0)
             goto done;
     if (*op == OP_NONE){
-        xc = NULL;
-        while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
             if ((ret = find_first_op_recurse(xc, op, cbret)) < 0)
                 goto done;
             if (ret == 0)
@@ -481,7 +485,7 @@ find_first_op_recurse(cxobj               *x,
  * @param[in]  x1c     Tree child
  * @param[in]  y1c     Yang spec of x1c
  * @param[in]  op      NETCONF operation
- * @param[out] cbret   Initialized cligen buffer. Contains return XML if retval is 0. 
+ * @param[out] cbret   Initialized cligen buffer. Contains return XML if retval is 0.
  * @retval     1       OK
  * @retval     0       Fail with cbret set
  * @retval    -1       Error
@@ -503,12 +507,12 @@ choice_other_match(cxobj              *x0,
 {
     int        retval = -1;
     cxobj     *x0c;
-    cxobj     *x0prev;
     yang_stmt *y0c;
     yang_stmt *y0case;
     yang_stmt *y0choice;
     yang_stmt *y1case = NULL;
     yang_stmt *y1choice = NULL;
+    int        ix;
     int        ret;
 
     if ((ret = find_first_op_recurse(x1c, &op, cbret)) < 0)
@@ -519,16 +523,14 @@ choice_other_match(cxobj              *x0,
         goto ok;
     if (yang_choice_case_get(y1c, &y1case, &y1choice) == 0)
         goto ok;
-    x0prev = NULL;
-    x0c = NULL;
-    while ((x0c = xml_child_each(x0, x0c, CX_ELMNT)) != NULL) {
+
+    ix = 0;
+    while ((x0c = xml_child_iter(x0, &ix, CX_ELMNT)) != NULL) {
         if ((y0c = xml_spec(x0c)) == NULL ||
             yang_parent_get(y0c) == NULL){
-            x0prev = x0c;
             continue;
         }
         if (yang_choice_case_get(y0c, &y0case, &y0choice) == 0){
-            x0prev = x0c;
             continue;
         }
         /* Check if x0/y0 is part of other choice/case than y1 recursively , if so purge */
@@ -539,7 +541,7 @@ choice_other_match(cxobj              *x0,
             case OP_CREATE:
                 if (xml_purge(x0c) < 0)
                     goto done;
-                x0c = x0prev;
+                ix--;
                 continue;
                 break;
             case OP_DELETE:
@@ -552,7 +554,6 @@ choice_other_match(cxobj              *x0,
                 break;
             }
         }
-        x0prev = x0c;
     }
  ok:
     retval = 1;
@@ -572,7 +573,7 @@ choice_other_match(cxobj              *x0,
  * @param[in]  x1       XML tree which modifies base
  * @param[in]  x1t      Request root node (nacm needs this)
  * @param[in]  y0       Yang spec corresponding to xml-node x0. NULL if x0 is NULL
- * @param[in]  op       OP_MERGE, OP_REPLACE, OP_REMOVE, etc 
+ * @param[in]  op       OP_MERGE, OP_REPLACE, OP_REMOVE, etc
  * @param[in]  username User name of requestor for nacm
  * @param[in]  xnacm    NACM XML tree (only if !permit)
  * @param[in]  permit   If set, no NACM tests using xnacm required
@@ -597,7 +598,7 @@ text_modify(clixon_handle       h,
             cxobj              *x1t,
             yang_stmt          *y0,
             enum operation_type op,
-            char               *username,
+            const char         *username,
             cxobj              *xnacm,
             int                 permit,
             cbuf               *cbret)
@@ -615,7 +616,6 @@ text_modify(clixon_handle       h,
     cxobj    **x0vec = NULL;
     int        i;
     int        j;
-    int        ret;
     char      *instr = NULL;
     char      *keystr = NULL;
     char      *valstr = NULL;
@@ -627,6 +627,9 @@ text_modify(clixon_handle       h,
     char      *restype;
     int        ismount = 0;
     yang_stmt *mount_yspec = NULL;
+    char      *ns;
+    int        ix;
+    int        ret;
 
     if (x1 == NULL){
         clixon_err(OE_XML, EINVAL, "x1 is missing");
@@ -654,7 +657,7 @@ text_modify(clixon_handle       h,
         if (x0 == NULL || xml_default_nopresence(x0, 0, 0)){ /* does not exist or is default */
             if (strcmp(createstr, "false")==0){
                 /* RFC 8040 4.6 PATCH:
-                 * If the target resource instance does not exist, the server MUST NOT create it. 
+                 * If the target resource instance does not exist, the server MUST NOT create it.
                  */
                 if (netconf_data_missing(cbret,
           "RFC 8040 4.6. PATCH: If the target resource instance does not exist, the server MUST NOT create it") < 0)
@@ -672,7 +675,7 @@ text_modify(clixon_handle       h,
     if (yang_keyword_get(y0) == Y_LEAF_LIST ||
         yang_keyword_get(y0) == Y_LEAF){
         /* This is a check that a leaf does not have sub-elements
-         * such as: <leaf>a <leaf>b</leaf> </leaf> 
+         * such as: <leaf>a <leaf>b</leaf> </leaf>
          */
         if (xml_child_nr_type(x1, CX_ELMNT)){
             if (netconf_unknown_element(cbret, "application", x1name, "Leaf contains sub-element") < 0)
@@ -796,13 +799,13 @@ text_modify(clixon_handle       h,
                         strcmp(restype, "bits") == 0)
                         x1bstr = clixon_trim2(x1bstr, " \t\n");
 #if 0 /* Passes regression test without, keep for some time until other test requires it */
-                    /* If origin body has namespace definitions, copy them. The reason is that
-                     * some bodies rely on namespace prefixes, such as NACM path, but there is 
-                     * no way we can know this here.
-                     * However, this may lead to namespace collisions if these prefixes are not
-                     * canonical, and may collide with the assign_namespace_element() above (but that 
-                     * is for element symbols)
-                     * Oh well.
+                    /* If origin body has namespace definitions, copy them. The reason
+                     * is that some bodies rely on namespace prefixes, such as NACM
+                     * path, but there is no way we can know this here.
+                     * However, this may lead to namespace collisions if these prefixes
+                     * are not canonical, and may collide with
+                     * assign_namespace_element() above (but that is for element
+                     * symbols).   Oh well.
                      */
                     if (assign_namespace_body(x1, x0) < 0)
                         goto done;
@@ -838,13 +841,14 @@ text_modify(clixon_handle       h,
             }
             break;
         case OP_DELETE:
-            if (x0==NULL || xml_flag(x0, XML_FLAG_DEFAULT) != 0){
+            if (x0==NULL || xml_flag(x0, XML_FLAG_DEFAULT) != 0
+                || strcmp(xml_name(x0), x1name) != 0){
                 if (netconf_data_missing(cbret, "Data does not exist; cannot delete resource") < 0)
                     goto done;
                 goto fail;
             }
         case OP_REMOVE: /* fall thru */
-            if (x0){
+            if (x0 && strcmp(xml_name(x0), x1name) == 0){
                 if ((op != OP_NONE) && !permit && xnacm){
                     if ((ret = nacm_datanode_write(h, x0, x0t, NACM_DELETE, username, xnacm, cbret)) < 0)
                         goto done;
@@ -853,8 +857,10 @@ text_modify(clixon_handle       h,
                 }
                 x0bstr = xml_body(x0);
                 /* Purge if x1 value is NULL(match-all) or both values are equal */
-                if ((x1bstr == NULL) ||
-                    ((x0bstr=xml_body(x0)) != NULL && strcmp(x0bstr, x1bstr)==0)){
+                if (
+                    (x1bstr == NULL) ||
+                    (x0bstr == NULL && x1bstr == NULL) ||
+                    (x1bstr && (x0bstr=xml_body(x0)) != NULL && strcmp(x0bstr, x1bstr)==0)){
                     if (xml_purge(x0) < 0)
                         goto done;
                     xml_flag_set(x0p, XML_FLAG_DEL);
@@ -938,11 +944,11 @@ text_modify(clixon_handle       h,
                 }
             } /* OP_MERGE & insert */
         case OP_NONE: /* fall thru */
-            /* Special case: anyxml, just replace tree, 
+            /* Special case: anyxml, just replace tree,
                See rfc6020 7.10.3
                An anyxml node is treated as an opaque chunk of data.  This data
                can be modified in its entirety only.
-               Any "operation" attributes present on subelements of an anyxml 
+               Any "operation" attributes present on subelements of an anyxml
                node are ignored by the NETCONF server.*/
             if (yang_keyword_get(y0) == Y_ANYXML ||
                 yang_keyword_get(y0) == Y_ANYDATA ||
@@ -974,15 +980,17 @@ text_modify(clixon_handle       h,
                     permit = 1;
                 }
                 /* Add new xml node but without parent - insert when node fully
-                 * copied (see changed conditional below) 
+                 * copied (see changed conditional below)
                  * Note x0 may dangle cases if exit before changed conditional
                  */
                 if ((x0 = xml_new(x1name, NULL, CX_ELMNT)) == NULL)
                     goto done;
                 xml_spec_set(x0, y0);
-#ifdef XML_PARENT_CANDIDATE
+                if (xml_parent_candidate(x0) != NULL){
+                    clixon_err(OE_XML, 0, "xml_parent_candidate is not NULL");
+                    goto done;
+                }
                 xml_parent_candidate_set(x0, x0p);
-#endif
                 changed++;
                 /* Get namespace from x1
                  * Check if namespace exists in x0 parent
@@ -993,7 +1001,7 @@ text_modify(clixon_handle       h,
                 if (op==OP_NONE)
                     xml_flag_set(x0, XML_FLAG_NONE); /* Mark for potential deletion */
             }
-            /* First pass: Loop through children of the x1 modification tree 
+            /* First pass: Loop through children of the x1 modification tree
              * collect matching nodes from x0 in x0vec (no changes to x0 children)
              */
             if ((x0vec = calloc(xml_child_nr_type(x1, CX_ELMNT), sizeof(x1))) == NULL){
@@ -1002,21 +1010,25 @@ text_modify(clixon_handle       h,
             }
             x1c = NULL;
             i = 0;
-            while ((x1c = xml_child_each(x1, x1c, CX_ELMNT)) != NULL) {
+            ix = 0;
+            while ((x1c = xml_child_iter(x1, &ix, CX_ELMNT)) != NULL) {
                 x1cname = xml_name(x1c);
                 /* Get yang spec of the child by child matching */
-                if ((yc = yang_find_datanode(y0, x1cname)) == NULL){
+                ns = NULL;
+                if (xml2ns(x1c, xml_prefix(x1c), &ns) < 0)
+                    goto done;
+                if ((yc = yang_find_datanode_ns(y0, x1cname, ns)) == NULL){
                     if (clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT"))
                         yc = xml_spec(x1c);
                     if (yc == NULL){
                         if (clicon_option_bool(h, "CLICON_YANG_UNKNOWN_ANYDATA") == 1){
                             /* Add dummy Y_ANYDATA yang stmt, see ysp_add */
-                            if ((yc = yang_anydata_add(y0, x1cname)) < 0)
+                            if (NULL == (yc = yang_anydata_add(y0, x1cname)))
                                 goto done;
                             xml_spec_set(x1c, yc);
                             clixon_log(h, LOG_WARNING,
                                        "%s: %d: No YANG spec for %s, anydata used",
-                                       __FUNCTION__, __LINE__, x1cname);
+                                       __func__, __LINE__, x1cname);
                         }
                         else{
                             if (netconf_unknown_element(cbret, "application", x1cname, "Unassigned yang spec") < 0)
@@ -1054,15 +1066,19 @@ text_modify(clixon_handle       h,
                 i++;
             }
             /* Second pass: Loop through children of the x1 modification tree again
-             * Now potentially modify x0:s children 
+             * Now potentially modify x0:s children
              * Here x0vec contains one-to-one matching nodes of x1:s children.
              */
             x1c = NULL;
             i = 0;
-            while ((x1c = xml_child_each(x1, x1c, CX_ELMNT)) != NULL) {
+            ix = 0;
+            while ((x1c = xml_child_iter(x1, &ix, CX_ELMNT)) != NULL) {
                 x0c = x0vec[i++];
                 x1cname = xml_name(x1c);
-                if ((yc = yang_find_datanode(y0, x1cname)) == NULL){
+                ns = NULL;
+                if (xml2ns(x1c, xml_prefix(x1c), &ns) < 0)
+                    goto done;
+                if ((yc = yang_find_datanode_ns(y0, x1cname, ns)) == NULL) {
                     if (clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT"))
                         yc = xml_spec(x1c);
                 }
@@ -1090,12 +1106,16 @@ text_modify(clixon_handle       h,
                     goto fail;
             }
             if (changed){
-#ifdef XML_PARENT_CANDIDATE
-                xml_parent_candidate_set(x0, NULL);
-#endif
-                if (xml_insert(x0p, x0, insert, keystr, nscx1) < 0)
+                /* Add to parent unless tree is 100% none */
+                if (xml_tree_prune_flagged_sub(x0, XML_FLAG_NONE, 0, NULL) < 0)
                     goto done;
-                xml_flag_set(x0, XML_FLAG_ADD);
+                if (xml_flag(x0, XML_FLAG_NONE) == 0x0 ||
+                    xml_child_nr_type(x0, CX_ELMNT) > 0) {
+                    xml_parent_candidate_set(x0, NULL);
+                    if (xml_insert(x0p, x0, insert, keystr, nscx1) < 0)
+                        goto done;
+                    xml_flag_set(x0, XML_FLAG_ADD);
+                }
             }
             break;
         case OP_DELETE:
@@ -1136,8 +1156,10 @@ text_modify(clixon_handle       h,
     if (nscx1)
         xml_nsctx_free(nscx1);
     /* Remove dangling added objects */
-    if (changed && x0 && xml_parent(x0)==NULL)
+    if (changed && x0 && xml_parent(x0)==NULL){
+        xml_parent_candidate_set(x0, NULL);
         xml_purge(x0);
+    }
     if (x0vec)
         free(x0vec);
     return retval;
@@ -1152,7 +1174,7 @@ text_modify(clixon_handle       h,
  * @param[in]  x0t      Base xml tree (can be NULL in add scenarios)
  * @param[in]  x1t       XML tree which modifies base
  * @param[in]  yspec    Top-level yang spec (if y is NULL)
- * @param[in]  op       OP_MERGE, OP_REPLACE, OP_REMOVE, etc 
+ * @param[in]  op       OP_MERGE, OP_REPLACE, OP_REMOVE, etc
  * @param[in]  username User name of requestor for nacm
  * @param[in]  xnacm    NACM XML tree (only if !permit)
  * @param[in]  permit   If set, no NACM tests using xnacm required
@@ -1168,7 +1190,7 @@ text_modify_top(clixon_handle       h,
                 cxobj              *x1t,
                 yang_stmt          *yspec,
                 enum operation_type op,
-                char               *username,
+                const char         *username,
                 cxobj              *xnacm,
                 int                 permit,
                 cbuf               *cbret)
@@ -1180,8 +1202,9 @@ text_modify_top(clixon_handle       h,
     yang_stmt *yc;  /* yang child */
     yang_stmt *ymod;/* yang module */
     char      *opstr = NULL;
-    int        ret;
     char      *createstr = NULL;
+    int        ix;
+    int        ret;
 
     /* Check for operations embedded in tree according to netconf */
     if ((ret = attr_ns_value(x1t,
@@ -1239,7 +1262,15 @@ text_modify_top(clixon_handle       h,
     /* Special case top-level replace */
     else if (op == OP_REPLACE || op == OP_DELETE){
         if (createstr != NULL){
-            if (xml_child_nr_type(x0t, CX_ELMNT)) /* base tree not empty */
+            /* Specialization of xml_default_nopresence for skiptop and mode=0 */
+            ix = 0;
+            while ((x0c = xml_child_iter(x0t, &ix, CX_ELMNT)) != NULL) {
+                if ((ret = xml_default_nopresence(x0c, 0, 0)) < 0)
+                    goto done;
+                if (ret == 0)
+                    break;
+            }
+            if (x0c != NULL)
                 clicon_data_set(h, "objectexisted", "true");
             else
                 clicon_data_set(h, "objectexisted", "false");
@@ -1256,8 +1287,8 @@ text_modify_top(clixon_handle       h,
                 goto done;
     }
     /* Loop through children of the modification tree */
-    x1c = NULL;
-    while ((x1c = xml_child_each(x1t, x1c, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x1c = xml_child_iter(x1t, &ix, CX_ELMNT)) != NULL) {
         x1cname = xml_name(x1c);
         /* Get yang spec of the child */
         yc = NULL;
@@ -1269,12 +1300,12 @@ text_modify_top(clixon_handle       h,
             if (ymod != NULL &&
                 clicon_option_bool(h, "CLICON_YANG_UNKNOWN_ANYDATA") == 1){
                 /* Add dummy Y_ANYDATA yang stmt, see ysp_add */
-                if ((yc = yang_anydata_add(ymod, x1cname)) < 0)
+                if (NULL == (yc = yang_anydata_add(ymod, x1cname)))
                     goto done;
                 xml_spec_set(x1c, yc);
                 clixon_log(h, LOG_WARNING,
                            "%s: %d: No YANG spec for %s, anydata used",
-                           __FUNCTION__, __LINE__, x1cname);
+                           __func__, __LINE__, x1cname);
             }
             else{
                 if (netconf_unknown_element(cbret, "application", x1cname, "Unassigned yang spec") < 0)
@@ -1314,7 +1345,7 @@ text_modify_top(clixon_handle       h,
 
 /*! Mark ancestor if any changes to children. Also mark changed xml as cache dirty
  *
- * @param[in]  x    XML node  
+ * @param[in]  x    XML node
  * @param[in]  arg  General-purpose argument
  * @retval     2    Locally abort this subtree, continue with others
  * @retval     1    Abort, dont continue with others, return 1 to end user
@@ -1327,7 +1358,7 @@ static int
 xml_mark_added_ancestors(cxobj *x,
                          void  *arg)
 {
-    int        flags = (intptr_t)arg;
+    int flags = (intptr_t)arg;
 
     if (xml_flag(x, flags)){
         xml_apply_ancestor(x, (xml_applyfn_t*)xml_flag_set, (void*)(XML_FLAG_CHANGE));
@@ -1381,20 +1412,18 @@ xmldb_put(clixon_handle       h,
           const char         *db,
           enum operation_type op,
           cxobj              *x1,
-          char               *username,
+          const char         *username,
           cbuf               *cbret)
 {
     int         retval = -1;
     yang_stmt  *yspec;
     cxobj      *x0 = NULL;
     db_elmnt   *de = NULL;
-    db_elmnt    de0 = {0,};
-    int         ret;
     cxobj      *xnacm = NULL;
     int         permit = 0; /* nacm permit all */
     cvec       *nsc = NULL; /* nacm namespace context */
-    int         firsttime = 0;
     cxobj      *xerr = NULL;
+    int         ret;
 
     clixon_debug(CLIXON_DBG_DATASTORE|CLIXON_DBG_DETAIL, "db %s", db);
     if (cbret == NULL){
@@ -1410,24 +1439,52 @@ xmldb_put(clixon_handle       h,
                    xml_name(x1), NETCONF_INPUT_CONFIG);
         goto done;
     }
-    if ((de = clicon_db_elmnt_get(h, db)) != NULL){
-        x0 = de->de_xml; /* XXX flag is not XML_FLAG_TOP */
+    if ((de = xmldb_find(h, db)) == NULL){
+        if ((de = xmldb_new(h, db)) == NULL)
+            goto done;
     }
+    x0 = xmldb_cache_get(de); /* XXX flag is not XML_FLAG_TOP */
     /* If there is no xml x0 tree (in cache), then read it from file */
     if (x0 == NULL){
-        firsttime++; /* to avoid leakage on error, see fail from text_modify */
-        /* xml looks like: <top><config><x>... where "x" is a top-level symbol in a module */
-        if ((ret = xmldb_readfile(h, db, YB_MODULE, yspec, &x0, de, NULL, &xerr)) < 0)
+        if (xmldb_candidate_get(de)){
+            /* Copy from running */
+            if (xmldb_copy(h, "running", db) < 0)
+                goto done;
+            if ((x0 = xmldb_cache_get(de)) == NULL){
+                if ((x0 = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
+                    goto done;
+                xml_flag_set(x0, XML_FLAG_TOP);
+            }
+        }
+        else {
+            /* xml looks like: <top><config><x>... where "x" is a top-level symbol
+             * in a module */
+            if ((ret = xmldb_get_cache(h, db, &x0, &xerr)) < 0)
+                goto done;
+            if (ret == 0)
+                goto fail;
+        }
+        /* Add default global values (see also xmldb_populate) */
+        if (xml_global_defaults(h, x0, nsc, "/", yspec, 0) < 0)
             goto done;
-        if (ret == 0)
-            goto fail;
+        /* Add default recursive values */
+        if (xml_default_recurse(x0, 0, 0) < 0)
+            goto done;
     }
-    if (strcmp(xml_name(x0), DATASTORE_TOP_SYMBOL) !=0 ||
-        xml_flag(x0, XML_FLAG_TOP) == 0){
+    if (x0 == NULL){
+        clixon_err(OE_XML, 0, "x0 is NULL");
+        goto done;
+    }
+    else if (strcmp(xml_name(x0), DATASTORE_TOP_SYMBOL) !=0){
         clixon_err(OE_XML, 0, "Top-level symbol is %s, expected \"%s\"",
                    xml_name(x0), DATASTORE_TOP_SYMBOL);
         goto done;
     }
+    if (xml_flag(x0, XML_FLAG_TOP) == 0){
+        clixon_err(OE_XML, 0, "Top-level symbol is not flagged with XML_FLAG_TOP");
+        goto done;
+    }
+
     /* Here x0 looks like: <config>...</config> */
     xnacm = clicon_nacm_cache(h);
     permit = (xnacm==NULL);
@@ -1440,14 +1497,8 @@ xmldb_put(clixon_handle       h,
     if ((ret = text_modify_top(h, x0, x1, yspec, op, username, xnacm, permit, cbret)) < 0)
         goto done;
     /* If xml return - ie netconf error xml tree, then stop and return OK */
-    if (ret == 0){
-        /* If first time and quit here, x0 is not written back into cache and leaks */
-        if (firsttime && x0){
-            xml_free(x0);
-            x0 = NULL;
-        }
+    if (ret == 0)
         goto fail;
-    }
     /* Remove NONE nodes if all subs recursively are also NONE */
     if (xml_tree_prune_flagged_sub(x0, XML_FLAG_NONE, 0, NULL) <0)
         goto done;
@@ -1461,28 +1512,38 @@ xmldb_put(clixon_handle       h,
      */
     if (xml_default_nopresence(x0, 3, XML_FLAG_ADD|XML_FLAG_DEL) < 0)
         goto done;
-    /* Complete defaults in incoming x1
+    /* Complete defaults
      */
     if (xml_global_defaults(h, x0, nsc, "/", yspec, 0) < 0)
         goto done;
     /* Add default recursive values */
     if (xml_default_recurse(x0, 0, XML_FLAG_ADD|XML_FLAG_DEL) < 0)
         goto done;
+#ifdef XML_DEFAULT_WHEN_TWICE
+    /* Defaults a second time for when statements that depend on defaults that have not yet been evaluated
+     */
+    if (xml_default_recurse(x0, 0, XML_FLAG_ADD|XML_FLAG_DEL) < 0)
+        goto done;
+#endif
     /* Write back to datastore cache if first time */
-    if (de != NULL)
-        de0 = *de;
-    if (de0.de_xml == NULL)
-        de0.de_xml = x0;
-    de0.de_empty = (xml_child_nr(de0.de_xml) == 0);
-    clicon_db_elmnt_set(h, db, &de0);
-    /* Write cache to file unless volatile (ie stop syncing to store) */
-    if (xmldb_volatile_get(h, db) == 0){
+    xmldb_empty_set(de, xml_child_nr(xmldb_cache_get(de)) == 0);
+    /* Write cache to file and clear flags based on cache status:
+     * FILE / FILE_INMEM: flush to disk.
+     * INMEM: keep only in-memory (volatile), skip file write.
+     * FILE: additionally discard in-mem cache after writing to disk.
+     */
+    if (xmldb_cache_status_get(de) != XMLDB_CACHE_INMEM){
         if (xmldb_write_cache2file(h, db) < 0)
             goto done;
         /* Clear flags from previous steps + dirty */
         if (xml_apply(x0, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
                       (void*)(XML_FLAG_NONE|XML_FLAG_ADD|XML_FLAG_DEL|XML_FLAG_CHANGE|XML_FLAG_CACHE_DIRTY)) < 0)
             goto done;
+        /* FILE-only: free in-mem cache after persisting to disk */
+        if (xmldb_cache_status_get(de) == XMLDB_CACHE_FILE){
+            xml_free(xmldb_cache_get(de));
+            xmldb_cache_set(de, NULL);
+        }
     }
     else {
         /* Clear flags from previous steps */
@@ -1560,7 +1621,7 @@ xmldb_multi_write_applyfn(cxobj *x,
                     goto done;
                 }
                 /* Dont recurse multi-file yet */
-                if (clixon_xml2file1(fsub, x, 0, mw->mw_pretty, NULL, fprintf, 1, 0, mw->mw_wdef, 0) < 0)
+                if (clixon_xml2file1(fsub, x, 0, mw->mw_pretty, NULL, fprintf, 1, 0, mw->mw_wdef, 0, 0) < 0)
                     goto done;
             }
             retval = 2; /* Locally abort */
@@ -1627,7 +1688,8 @@ xmldb_dump(clixon_handle     h,
     }
     switch (format){
     case FORMAT_XML:
-        if (clixon_xml2file1(f, xt, 0, pretty, NULL, fprintf, 0, 0, wdef, multi) < 0)
+        if (clixon_xml2file1(f, xt, 0, pretty, NULL, fprintf, 0, 0, wdef, multi,
+                             clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")) < 0)
             goto done;
         if (multi){
             mw.mw_h = h;
@@ -1644,7 +1706,8 @@ xmldb_dump(clixon_handle     h,
             clixon_err(OE_CFG, errno, "JSON+multi not supported");
             goto done;
         }
-        if (clixon_json2file(f, xt, pretty, fprintf, 0, 0) < 0)
+        if (clixon_json2file(f, xt, pretty, fprintf, 0, 0,
+                             clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")) < 0)
             goto done;
         break;
     default:
@@ -1655,6 +1718,8 @@ xmldb_dump(clixon_handle     h,
     /* Remove modules state after writing to file */
     if (xmodst && xml_purge(xmodst) < 0)
         goto done;
+    if (xml_apply(xt, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset, (void*)XML_FLAG_CACHE_DIRTY) < 0)
+            goto done;
     retval = 0;
  done:
     return retval;
@@ -1673,7 +1738,7 @@ xmldb_write_cache2file(clixon_handle h,
                        const char   *db)
 {
     int               retval = -1;
-    cxobj            *xt;
+    cxobj            *xt = NULL;
     char             *formatstr;
     enum format_enum  format = FORMAT_XML;
     withdefaults_type wdef = WITHDEFAULTS_EXPLICIT;
@@ -1681,18 +1746,22 @@ xmldb_write_cache2file(clixon_handle h,
     int               multi;
     FILE             *f = NULL;
     char             *dbfile = NULL;
+    db_elmnt         *de;
+    int               ret;
 
-    if ((xt = xmldb_cache_get(h, db)) == NULL){
+    if ((de = xmldb_find(h, db)) == NULL ||
+        (xt = xmldb_cache_get(de)) == NULL){
         clixon_err(OE_XML, 0, "XML cache not found");
         goto done;
     }
     pretty = clicon_option_bool(h, "CLICON_XMLDB_PRETTY");
     multi = clicon_option_bool(h, "CLICON_XMLDB_MULTI");
     if ((formatstr = clicon_option_str(h, "CLICON_XMLDB_FORMAT")) != NULL){
-        if ((format = format_str2int(formatstr)) < 0){
+        if ((ret = format_str2int(formatstr)) < 0){
             clixon_err(OE_XML, 0, "Format %s invalid", formatstr);
             goto done;
         }
+        format = ret;
     }
     if (xmldb_db2file(h, db, &dbfile) < 0)
         goto done;

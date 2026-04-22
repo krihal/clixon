@@ -63,12 +63,14 @@ typedef struct yang_type_cache yang_type_cache;
 /*! yang statement 
  *
  * This is an internal type, not exposed in the API
- * The external type is "yang_stmt" defined in clixon_yang.h
+ * @see yang_stmt  The external type defined in clixon_yang.h
  * @note  There is additional info in maps, yang_when_set and yang_mymodule_set
  */
 struct yang_stmt {
     /* On x86_64, the following three fields take 8 bytes */
-    enum rfc_6020      ys_keyword:16; /* YANG keyword */
+    enum rfc_6020      ys_keyword:8; /* YANG keyword */
+    uint8_t            ys_ref;       /* Reference count for free: 0 means
+                                      * no sharing, 1: two references */
     uint16_t           ys_flags;     /* Flags according to YANG_FLAG_MARK and others */
     uint32_t           ys_len;       /* Number of children */
 #ifdef YANG_SPEC_LINENR
@@ -79,7 +81,6 @@ struct yang_stmt {
     struct yang_stmt **ys_stmt;      /* Vector of children statement pointers */
     struct yang_stmt  *ys_parent;    /* Backpointer to parent: yang-stmt or yang-spec */
     char              *ys_argument;  /* String / argument depending on keyword */
-    /* XXX: can we move this to union, No SPEC is already there */
     cg_var            *ys_cv;        /* cligen variable. See ys_populate()
                                         Following stmts have cv:s:
                                         Y_FEATURE: boolean true or false
@@ -112,6 +113,12 @@ struct yang_stmt {
         rpc_callback_t  *ysu_action_cb; /* Y_ACTION: Action callback list*/
         char            *ysu_filename;  /* Y_MODULE/Y_SUBMODULE: For debug/errors: filename */
         yang_type_cache *ysu_typecache; /* Y_TYPE: cache all typedef data except unions */
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+        map_str2ptr     *ysu_nscache;   /* Y_SPEC: namespace to module cache */
+#endif
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+        cxobj           *ysu_nopres_cache; /* Y_CONTAINER: no-presence XML cache */
+#endif
     } u;
 };
 
@@ -119,5 +126,11 @@ struct yang_stmt {
 #define ys_action_cb      u.ysu_action_cb
 #define ys_filename       u.ysu_filename
 #define ys_typecache      u.ysu_typecache
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+#define ys_nscache        u.ysu_nscache
+#endif
+#ifdef OPTIMIZE_NO_PRESENCE_CONTAINER
+#define ys_nopres_cache   u.ysu_nopres_cache
+#endif
 
 #endif  /* _CLIXON_YANG_INTERNAL_H_ */

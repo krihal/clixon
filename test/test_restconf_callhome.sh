@@ -3,6 +3,7 @@
 # See RFC 8071 NETCONF Call Home and RESTCONF Call Home
 # Simple NACM for single "andy" user
 # The client is clixon_restconf_callhome_client that waits for accept, connects, sends a GET immediately,
+# It resides in repo clixon_util
 # closes the socket and re-listens
 # The server opens three sockets:
 # 1) regular listen socket for setting init value
@@ -214,7 +215,7 @@ CLICON_PLUGIN="example_cli";
 set @datamodel, cli_auto_set();
 merge @datamodel, cli_auto_merge();
 create @datamodel, cli_auto_create();
-delete("Delete a configuration item") @datamodel, cli_auto_del();
+delete("Delete a configuration item") @datamodel, @add:leafref-no-refer, cli_auto_del();
 validate("Validate changes"), cli_validate();
 commit("Commit the changes"), cli_commit();
 quit("Quit"), cli_quit();

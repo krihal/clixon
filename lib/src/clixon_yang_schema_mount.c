@@ -53,6 +53,10 @@
  * The API handles the relation between yext -->* ymnt -->* xmnt
  * Structure:
  *
+ *   ymounts(top)
+ *   |
+ *   ydomain*
+ *   |
  *   yspec0(1)     xtop(1)
  *   |             | (xpath)
  *   ymnt(*)  <--  xmnt(*)
@@ -64,15 +68,13 @@
  * The calls in this code are:
  * - yang_schema_mount_point(): Is ymnt a yang mount-point? (ymnt)
  * - yang_mount_get(): ymnt + xpath -> yspec
- * - yang_mount_get2(): ymnt + xpath -> yspec # NEW
- * - yang_mount_set(): ymnt + xpath -> yspec
+ *                     XXXX - yang_mount_get(): ymnt + xpath -> yspec
+ * - yang_mount_set(): ymnt
  * - xml_yang_mount_get(): xmnt-> yspec
- * - xml_yang_mount_set(): xmnt -> yspec
  * - yang_mount_get_yspec_any(): ymnt -> yspec
- * - yang_mounto_freeall(): ymnt-> free cvec
  * - yang_mount_xmnt2ymnt_xpath(): xmnt -> ymnt + xpath
  * - yang_mount_xtop2xmnt(): top-level xml -> xmnt vector
- * - yang_mount_yspec2ymnt(): top-level yspec -> ymnt vector
+ * - yang_mount_yspec2ymnt(): top-level yspec -> ymnt vector NOTUSED
  * - yang_schema_mount_statistics(): Given xtop -> find all xmnt -> stats
 
  *
@@ -99,6 +101,7 @@
 /* clixon */
 #include "clixon_queue.h"
 #include "clixon_hash.h"
+#include "clixon_digest.h"
 #include "clixon_string.h"
 #include "clixon_map.h"
 #include "clixon_handle.h"
@@ -110,7 +113,7 @@
 #include "clixon_options.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_xml_io.h"
-#include "clixon_xml_map.h"
+#include "clixon_xml_diff.h"
 #include "clixon_data.h"
 #include "clixon_xpath_ctx.h"
 #include "clixon_xpath.h"
@@ -133,6 +136,7 @@
  * @retval    0   No, y is not
  * @retval   -1   Error
  * @note That this may be a restriction on the usage of "label". The RFC is somewhat unclear.
+ * @see yang_schema_mount_point  cached variant
  */
 int
 yang_schema_mount_point0(yang_stmt *y)
@@ -170,11 +174,12 @@ yang_schema_mount_point0(yang_stmt *y)
     goto done;
 }
 
-/*! Cached variant of yang_schema_mount_point0
+/*! Check if YANG node is a RFC 8528 YANG schema mount, cached variant
  *
  * @param[in]  y   Yang node
  * @retval     1   Yes, node is potential mountpoint
  * @retval     0   No, node is not potential mountpoint
+ * @see yang_schema_mount_point0  set up cache, called at yang parse
  */
 int
 yang_schema_mount_point(yang_stmt *y)
@@ -182,17 +187,88 @@ yang_schema_mount_point(yang_stmt *y)
     return yang_flag_get(y, YANG_FLAG_MTPOINT_POTENTIAL) ? 1 : 0;
 }
 
+/*! Check if XML has YANG spec that is an RFC 8528 YANG schema mount point
+ *
+ * @param[in]  x   XML node
+ * @retval     1   Yes, node has YANG and is a potential mountpoint
+ * @retval     0   No, node has no YANG or is not potential mountpoint
+ */
+int
+xml_schema_mount_point(cxobj *x)
+{
+    yang_stmt *y;
+
+    return (y = xml_spec(x)) != NULL &&
+        yang_flag_get(y, YANG_FLAG_MTPOINT_POTENTIAL) ? 1 : 0;
+}
+
+/*! Get yangspec mount-point and xpath
+ *
+ * @param[in]  h      Clixon handle
+ * @param[in]  domain Yang domain, or NULL to iterate through all
+ * @param[in]  spec   Yang spec name
+ * @param[out] yspec  YANG stmt spec
+ * @param[out] xpathp XPath to mountpoint
+ * @retval     0      OK
+ * @retval    -1      Error
+ * With domains it is assumed an xpath is unique across domains, which is true if the xpath
+ * has eg a list name which is unique. But there could be cases where this is not true.
+ * @see yang_mount_get  which is stranger
+ */
+int
+yang_mount_get_xpath(clixon_handle h,
+                     const char   *domain,
+                     const char   *spec,
+                     yang_stmt   **yspecp,
+                     char        **xpathp)
+{
+    int        retval = 1;
+    yang_stmt *ymounts;
+    yang_stmt *ydomain;
+    yang_stmt *yspec = NULL;
+    cvec      *cvv;
+    cg_var    *cv;
+    int        inext;
+
+    if ((ymounts = clixon_yang_mounts_get(h)) == NULL){
+        clixon_err(OE_YANG, ENOENT, "Top-level yang mounts not found");
+        goto done;
+    }
+    inext = 0;
+    ydomain = NULL;
+    while ((ydomain = yn_iter(ymounts, &inext)) != NULL) {
+        if (domain != NULL && strcmp(domain, yang_argument_get(ydomain)) != 0)
+            continue;
+        if ((yspec = yang_find(ydomain, Y_SPEC, spec)) != NULL &&
+            yang_flag_get(yspec, YANG_FLAG_SPEC_MOUNT) != 0){
+            if (yspecp)
+                *yspecp = yspec;
+            if ((cvv = yang_cvec_get(yspec)) != NULL &&
+                (cv = cvec_i(cvv,0)) != NULL &&
+                xpathp)
+                *xpathp = cv_name_get(cv);
+            break;
+        }
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
 /*! Get yangspec mount-point
  *
- * @param[in]  y     Yang container/list containing unknown node
+ * @param[in]  ys    Yang container/list containing unknown node
  * @param[in]  xpath Key for yspec on y
  * @param[out] yspec YANG stmt spec
  * @retval     0     OK
  * @retval    -1     Error
+ * With domains it is assumed an xpath is unique across domains, which is true if the xpath
+ * has eg a list name which is unique. But there could be cases where this is not true.
+ * @see yang_mount_get_xpath  which is slightly different (but more logical)
  */
 int
 yang_mount_get(yang_stmt  *ys,
-               char       *xpath,
+               const char *xpath,
                yang_stmt **yspecp)
 {
     int        retval = 1;
@@ -264,15 +340,10 @@ yang_mount_get_yspec_any(yang_stmt  *ys,
  * @retval    -1      Error
  */
 int
-yang_mount_set(yang_stmt *y,
-               char      *xpath,
-               yang_stmt *yspec)
+yang_mount_set(yang_stmt *y)
 {
-    int        retval = -1;
-
-    yang_flag_set(y, YANG_FLAG_MOUNTPOINT); /* Cache value */
-    retval = 0;
-    return retval;
+    yang_flag_set(y, YANG_FLAG_MTPOINT); /* Cache value */
+    return 0;
 }
 
 /*! Given an XML mount-point return YANG mount and XPath
@@ -289,7 +360,7 @@ static int
 yang_mount_xmnt2ymnt_xpath(clixon_handle h,
                            cxobj        *xmnt,
                            yang_stmt   **ymntp,
-                           char        **xpath)
+                           char        **xpathp)
 {
     int        retval = -1;
     yang_stmt *yspec;
@@ -313,7 +384,7 @@ yang_mount_xmnt2ymnt_xpath(clixon_handle h,
     if (xml_nsctx_node(xmnt, &nsc0) < 0)
         goto done;
     yspec = clicon_dbspec_yang(h);
-    if ((ret = xpath2canonical(xpath0, nsc0, yspec, xpath, &nsc1, &reason)) < 0)
+    if ((ret = xpath2canonical(xpath0, nsc0, yspec, xpathp, &nsc1, &reason)) < 0)
         goto done;
     if (ret == 0)
         goto fail;
@@ -345,6 +416,7 @@ yang_mount_xmnt2ymnt_xpath(clixon_handle h,
  * @retval     1        x is a mount-point: yspec may be set
  * @retval     0        x is not a mount-point
  * @retval    -1        Error
+ * @see yang_schema_mount_point
  */
 int
 xml_yang_mount_get(clixon_handle   h,
@@ -381,43 +453,9 @@ xml_yang_mount_get(clixon_handle   h,
     goto done;
 }
 
-/*! Set yangspec mount-point via XML mount-point node
- *
- * Stored in a separate structure (not in XML config tree)
- * @param[in]  h      Clixon handle
- * @param[in]  xmnt   XML mount-point
- * @param[in]  yspec  Yangspec for this mount-point (consumed)
- * @retval     0      OK
- * @retval    -1      Error
- */
-int
-xml_yang_mount_set(clixon_handle h,
-                   cxobj        *xmnt,
-                   yang_stmt    *yspec)
-{
-    int        retval = -1;
-    yang_stmt *ymnt = NULL;
-    char      *xpath = NULL;
-    int        ret;
-
-    if ((ret = yang_mount_xmnt2ymnt_xpath(h, xmnt, &ymnt, &xpath)) < 0)
-        goto done;
-    if (ret == 0){
-        clixon_err(OE_YANG, 0, "Mapping xmnt to ymnt and xpath");
-        goto done;
-    }
-    if (yang_mount_set(ymnt, xpath, yspec) < 0)
-        goto done;
-    retval = 0;
- done:
-    if (xpath)
-        free(xpath);
-    return retval;
-}
-
 /*! Find schema mounts - callback function for xml_apply
  *
- * @param[in]  x    XML node  
+ * @param[in]  x    XML node
  * @param[in]  arg  cvec, if match add node
  * @retval     2    Locally abort this subtree, continue with others
  * @retval     1    Abort, dont continue with others, return 1 to end user
@@ -428,10 +466,10 @@ static int
 find_xml_schema_mounts(cxobj *x,
                        void  *arg)
 {
-    int        ret;
     yang_stmt *y;
     cvec      *cvv = (cvec *)arg;
     cg_var    *cv;
+    int        ret;
 
     if ((y = xml_spec(x)) == NULL)
         return 2;
@@ -477,6 +515,7 @@ yang_mount_xtop2xmnt(cxobj *xtop,
     return retval;
 }
 
+#ifdef NOTUSED
 /*! Find schema mounts - callback function for yang_apply
  *
  * @param[in]  yn   yang node
@@ -489,9 +528,9 @@ static int
 find_yang_schema_mounts(yang_stmt *y,
                         void      *arg)
 {
-    int     ret;
     cvec   *cvv = (cvec *)arg;
     cg_var *cv;
+    int     ret;
 
     if (yang_config(y) == 0)
         return 0;
@@ -534,6 +573,7 @@ yang_mount_yspec2ymnt(yang_stmt *yspec,
  done:
     return retval;
 }
+#endif
 
 /*! Find mount-points and return yang-library state
  *
@@ -562,7 +602,7 @@ yang_mount_yspec2ymnt(yang_stmt *yspec,
  */
 static int
 yang_schema_mount_statedata_yanglib(clixon_handle h,
-                                    char         *xpath,
+                                    const char   *xpath,
                                     cvec         *nsc,
                                     cxobj       **xret,
                                     cxobj       **xerr)
@@ -574,9 +614,9 @@ yang_schema_mount_statedata_yanglib(clixon_handle h,
     cxobj         *yanglib = NULL; /* xml yang-lib */
     cbuf          *cb = NULL;
     yang_stmt     *yspec;
-    int            ret;
     int            config = 1;
     validate_level vl = VL_FULL;
+    int            ret;
 
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_UNIX, 0, "clicon buffer");
@@ -594,7 +634,7 @@ yang_schema_mount_statedata_yanglib(clixon_handle h,
             goto done;
         if (yanglib == NULL)
             continue;
-        if ((ret = xml_bind_yang0(h, yanglib, YB_MODULE, yspec, xerr)) < 0)
+        if ((ret = xml_bind_yang0(h, yanglib, YB_MODULE, yspec, 0, 0, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -630,14 +670,13 @@ yang_schema_mount_statedata_yanglib(clixon_handle h,
 int
 yang_schema_mount_statedata(clixon_handle h,
                             yang_stmt    *yspec,
-                            char         *xpath,
+                            const char   *xpath,
                             cvec         *nsc,
                             cxobj       **xret,
                             cxobj       **xerr)
 {
     int        retval = -1;
     cbuf      *cb = NULL;
-    int        ret;
     yang_stmt *yext;
     yang_stmt *ymount;
     yang_stmt *ymodext;
@@ -647,6 +686,7 @@ yang_schema_mount_statedata(clixon_handle h,
     char      *label;
     cvec      *cvv;
     cxobj     *x1 = NULL;
+    int        ret;
 
     if ((ymodext = yang_find(yspec, Y_MODULE, "ietf-yang-schema-mount")) == NULL ||
         (yext = yang_find(ymodext, Y_EXTENSION, "mount-point")) == NULL){
@@ -703,106 +743,101 @@ yang_schema_mount_statedata(clixon_handle h,
     goto done;
 }
 
-/*! Given xml mount-point and yanglib, find existing yspec
+/*! Digest of an XML RFC 8525 yang-library
  *
- * Get and loop through all XML from xt mount-points.
- * Get xyanglib and if equal to xt, find and return yspec
- * @param[in]   h        Clixon handle
- * @param[in]   xt       XML tree node
- * @param[in]   xyanglib yanglib in XML
- * @param[out]  yspecp   Yang spec
- * @retval      0        OK
- * @retval     -1        Error
+ * <tree>
+ *   <one>A</one>
+ *   <two>
+ *     <sub>B</sub>
+ *   </two>
+ * </name>
+ * The digest is computed on the following strings of a tree:
+ * @param[in]  xylib   XYanglib
+ * @param[out] digest  Malloced digest, free after use
+ * @retval     0       OK
+ * @retval    -1       Error
+ * XXX: maybe move to better place?
  */
-static int
-yang_schema_find_share(clixon_handle h,
-                       cxobj        *xt,
-                       cxobj        *xyanglib,
-                       yang_stmt   **yspecp)
+int
+xyanglib_digest(cxobj *xylib,
+                char **digest)
 {
-    int     retval = -1;
-    cvec   *cvv = NULL;
-    cg_var *cv;
-    cxobj  *xroot;
-    cxobj  *xmnt;
-    cxobj  *xylib;
-    int     config = 1;
-    int     ret;
+    int    retval = -1;
+    cbuf  *cb = NULL;
+    cxobj *xmodset;
+    cxobj *xmodule;
+    char  *b;
+    int    ix;
 
-    xroot = xml_root(xt);
-    /* Get all XML mtpoints */
-    if (yang_mount_xtop2xmnt(xroot, &cvv) < 0)
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
         goto done;
-    /* Loop through XML mount-points */
-    cv = NULL;
-    while ((cv = cvec_each(cvv, cv)) != NULL) {
-        xmnt = cv_void_get(cv);
-        if (xmnt == xt)
-            continue;
-        xylib = NULL;
-        /* Get xyanglib */
-        if (clixon_plugin_yang_mount_all(h, xmnt, &config, NULL, &xylib) < 0)
+    }
+    if ((xmodset = xml_find(xylib, "module-set")) != NULL){
+        ix = 0;
+        while ((xmodule = xml_child_iter(xmodset, &ix, CX_ELMNT)) != NULL) {
+            if (strcmp(xml_name(xmodule), "name") == 0){
+                cprintf(cb, "%s", xml_body(xmodule));
+                continue;
+            }
+            if (strcmp(xml_name(xmodule), "module") != 0)
+                continue;
+            if ((b = xml_find_body(xmodule, "name")) != NULL)
+                cprintf(cb, "%s", b);
+            if ((b = xml_find_body(xmodule, "revision")) != NULL)
+                cprintf(cb, "%s", b);
+            if ((b = xml_find_body(xmodule, "namespace")) != NULL)
+                cprintf(cb, "%s", b);
+        }
+        if (clixon_digest_hex(cbuf_get(cb), digest) < 0)
             goto done;
-        if (xylib == NULL)
-            continue;
-        /* Check if equal */
-        if (xml_tree_equal(xyanglib, xylib) == 1)
-            continue;
-        /* Find and return yspec */
-        *yspecp = NULL;
-        if ((ret = xml_yang_mount_get(h, xmnt, NULL, NULL, yspecp)) < 0)
-            goto done;
-        if (ret == 1 && *yspecp != NULL)
-            break;
     }
     retval = 0;
  done:
-    if (cvv)
-        cvec_free(cvv);
+    if (cb)
+        cbuf_free(cb);
     return retval;
 }
 
-/*! Get yanglib from user plugin callback, parse it and mount it
+/*! Given yanglib, mount it, potentially create a new yspec, and parse all its yangs
  *
  * Optionally check for shared yspec
- * @param[in]  h   Clixon handle
- * @param[in]  xt  XML tree node
- * @retval     1   OK
- * @retval     0   No yanglib or problem when parsing yanglib
- * @retval    -1   Error
+ * @param[in]  h        Clixon handle
+ * @param[in]  xmnt     XML tree node
+ * @param[in]  xyanglib XML yang-lib
+ * @param[in]  skip     If set, do not parse new yang on mount-point
+ * @param[out] yspecp   Resulting mounted yang spec
+ * @retval     1        OK
+ * @retval     0        No yanglib or problem when parsing yanglib
+ * @retval    -1        Error
  */
 int
-yang_schema_yanglib_parse_mount(clixon_handle h,
-                                cxobj        *xt)
+yang_schema_yanglib_mount_parse(clixon_handle h,
+                                cxobj        *xmnt,
+                                cxobj        *xyanglib,
+                                int           skip,
+                                yang_stmt   **yspecp)
 {
     int        retval = -1;
-    cxobj     *xyanglib = NULL;
-    cxobj     *xb;
+    cxobj     *xdomain;
+    char      *domain = NULL;
     yang_stmt *ymounts;
     yang_stmt *ydomain;
-    yang_stmt *yspec0 = NULL;
     yang_stmt *yspec1 = NULL;
+    yang_stmt *ymnt;
     char      *xpath = NULL;
-    char      *domain = NULL;
-    cbuf      *cb = NULL;
+    char      *digest = NULL;
+    int        new = 0;
     int        ret;
-    static unsigned int nr = 0;
 
-    /* 1. Get modstate (xyanglib) of node: xyanglib, by querying backend state (via callback)
-     *    XXX this xyanglib is not proper RFC8525, submodules appear as modules WHY?
-     */
-    if (clixon_plugin_yang_mount_all(h, xt, NULL, NULL, &xyanglib) < 0)
-        goto done;
-    if (xyanglib == NULL)
-        goto anydata;
-    if ((xb = xpath_first(xyanglib, NULL, "module-set/name")) != NULL)
-        domain = xml_body(xb);
+    if ((xdomain = xpath_first(xyanglib, NULL, "module-set/name")) != NULL)
+        domain = xml_body(xdomain);
     if (domain == NULL){
         clixon_err(OE_YANG, 0, "domain not found");
         goto done;
     }
     /* Get xpath */
-    if ((ret = yang_mount_xmnt2ymnt_xpath(h, xt, NULL, &xpath)) < 0)
+    if ((ret = yang_mount_xmnt2ymnt_xpath(h, xmnt, NULL, &xpath)) < 0)
         goto done;
     if (ret == 0){
         clixon_err(OE_YANG, 0, "Mapping xmnt to ymnt and xpath");
@@ -817,19 +852,21 @@ yang_schema_yanglib_parse_mount(clixon_handle h,
             goto done;
     }
     /* Optimization: find equal yspec from other mount-point */
-    if (clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT_SHARE")) {
-        if (yang_schema_find_share(h, xt, xyanglib, &yspec0) < 0)
+    if (xyanglib_digest(xyanglib, &digest) < 0)
+        goto done;
+    if ((yspec1 = yang_find(ydomain, Y_SPEC, digest)) == NULL){
+        if ((yspec1 = yspec_new1(h, domain, digest)) == NULL)
             goto done;
+        new++;
+        yang_flag_set(yspec1, YANG_FLAG_SPEC_MOUNT);
     }
-    if ((cb = cbuf_new()) == NULL){
-        clixon_err(OE_YANG, errno, "cbuf_new");
+    if (yang_cvec_add(yspec1, CGV_STRING, xpath) == NULL){
+        yspec1 = NULL;
         goto done;
     }
-    cprintf(cb, "%u", nr++);
-    if ((yspec1 = yspec_new_shared(h, xpath, domain, cbuf_get(cb), yspec0)) < 0)
-        goto done;
     /* Either yspec0 = NULL and yspec1 is new, or yspec0 == yspec1 != NULL (shared) */
-    if (yspec0 == NULL && yspec1 != NULL){
+    if (!skip && new){
+        /* Parse yang modules into yspec */
         if ((ret = yang_lib2yspec(h, xyanglib, xpath, domain, yspec1)) < 0)
             goto done;
         if (ret == 0){
@@ -837,17 +874,64 @@ yang_schema_yanglib_parse_mount(clixon_handle h,
             goto anydata;
         }
     }
-    if (xml_yang_mount_set(h, xt, yspec1) < 0)
+    if ((ret = yang_mount_xmnt2ymnt_xpath(h, xmnt, &ymnt, NULL)) < 0)
         goto done;
+    if (ret == 0){
+        clixon_err(OE_YANG, 0, "Mapping xmnt to ymnt and xpath");
+        goto done;
+    }
+    if (yang_mount_set(ymnt) < 0) /* Just set YANG_FLAG_MOUNTPOINT */
+        goto done;
+    if (yspecp)
+        *yspecp = yspec1;
     yspec1 = NULL;
     retval = 1;
  done:
-    if (cb)
-        cbuf_free(cb);
-    if (xpath)
-        free(xpath);
+    if (digest)
+        free(digest);
     if (yspec1)
         ys_free(yspec1);
+    if (xpath)
+        free(xpath);
+    return retval;
+ anydata:
+    retval = 0;
+    goto done;
+}
+
+/*! Get yanglib from user plugin callback, create yspec, mount it and parse all yangs
+ *
+ * Optionally check for shared yspec
+ * @param[in]  h   Clixon handle
+ * @param[in]  xt  XML tree node
+ * @param[in]  skip If set, do not parse new yang on mount-point
+ * @retval     1   OK
+ * @retval     0   anydata: No yanglib or problem when parsing yanglib
+ * @retval    -1   Error
+ */
+static int
+yang_schema_yanglib_get_mount_parse(clixon_handle h,
+                                    cxobj        *xt,
+                                    int           skip)
+{
+    int        retval = -1;
+    cxobj     *xyanglib = NULL;
+    int        ret;
+
+    clixon_debug(CLIXON_DBG_APP | CLIXON_DBG_DETAIL, "");
+    /* 1. Get modstate (xyanglib) of node: xyanglib, by querying backend state (via callback)
+     *    XXX this xyanglib is not proper RFC8525, submodules appear as modules WHY?
+     */
+    if (clixon_plugin_yang_mount_all(h, xt, NULL, NULL, &xyanglib) < 0)
+        goto done;
+    if (xyanglib == NULL)
+        goto anydata;
+    if ((ret = yang_schema_yanglib_mount_parse(h, xt, xyanglib, skip, NULL)) < 0)
+        goto done;
+    if (ret == 0)
+        goto anydata;
+    retval = 1;
+ done:
     if (xyanglib)
         xml_free(xyanglib);
     return retval;
@@ -919,10 +1003,84 @@ yang_schema_yspec_rm(clixon_handle h,
     if (ret == 1 && xpath != NULL && yspec != NULL){
         if (yang_cvec_rm(yspec, xpath) < 0)
             goto done;
+#if 0
+        cvec      *cvv;
+        /* see https://github.com/clicon/clixon-controller/issues/169
+         * cannot remove yspec since it may still be in use by caches
+         */
+        cvv = yang_cvec_get(yspec);
+        if (cvv && cvec_len(cvv) == 0){
+            ys_prune_self(yspec);
+            ys_free(yspec);
+            yspec = NULL;
+        }
+#endif
     }
     retval = 0;
  done:
     if (xpath)
         free(xpath);
     return retval;
+}
+
+/*! Given xml mtpoint, get new mounted yspec, if not exist, get it and parse new yang
+ *
+ * Assume xt is mount-point, get mounted yspec, if it does not exist, get it and
+ * parse all its yang.
+ * If no yang-lib mark xml node as ANYDATA
+ * @param[in]     h       Clixon handle (sometimes NULL)
+ * @param[in]     xt      XML mount-point
+ * @param[in]     skip    If set, do not parse new yang on mount-point
+ * @param[in,out] yb      Yang spec of xn on entry, of module on exit
+ * @param[out]    yspec   Yang spec
+ * @param[out]    xerr    Reason for failure, or NULL (call xml_free() after use)
+ * @retval        1       OK, new yspec
+ * @retval        0       Marks as anydata: no yanglib, or yanglib parsing problem
+ * @retval       -1       Error
+ */
+int
+yang_schema_mount_yspec(clixon_handle h,
+                        cxobj        *xt,
+                        int           skip,
+                        yang_bind    *yb,
+                        yang_stmt   **yspec,
+                        cxobj       **xerr)
+{
+    int        retval = -1;
+    yang_stmt *yspec1 = NULL;
+    int        ret;
+
+    if ((ret = xml_yang_mount_get(h, xt, NULL, NULL, &yspec1)) < 0) // XXX read här
+        goto done;
+    if (ret == 0){
+        clixon_err(OE_YANG, 0, "xt is not mount-point");
+        goto done;
+    }
+    /* xt is a mount-point: yspec1 may be set */
+    if (yspec1 == NULL){
+        if ((ret = yang_schema_yanglib_get_mount_parse(h, xt, skip)) < 0)
+            goto done;
+        if (ret == 0){ /* No yanglib or problem when parsing yanglib
+                          Special flag if mount-point but no yanglib */
+            xml_flag_set(xt, XML_FLAG_ANYDATA); // <-- XXX
+            goto anydata;
+        }
+        /* Try again */
+        if ((ret = xml_yang_mount_get(h, xt, NULL, NULL, &yspec1)) < 0)
+            goto done;
+        if (yspec1 == NULL){
+            clixon_err(OE_YANG, 0, "No yspec1 found");
+            goto done;
+        }
+    }
+    /* Switch yspec and bind */
+    *yspec = yspec1;
+    if (yb)
+        *yb = YB_MODULE;
+    retval = 1;
+ done:
+    return retval;
+ anydata:
+    retval = 0;
+    goto done;
 }

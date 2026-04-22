@@ -1,6 +1,12 @@
 # Clixon Changelog
 
-* [7.2.0](#720) Expected: October 2024
+* [7.8.0](#780) Expected: May 2026
+* [7.7.0](#770) 21 February 2026
+* [7.6.0](#760) 21 November 2025
+* [7.5.0](#750) 29 July 2025
+* [7.4.0](#740) 3 April 2025
+* [7.3.0](#730) 30 January 2025
+* [7.2.0](#720) 28 October 2024
 * [7.1.0](#710) 3 July 2024
 * [7.0.1](#701) 3 April 2024
 * [7.0.0](#700) 8 March 2024
@@ -11,19 +17,380 @@
 * [6.1.0](#610) 19 Feb 2023
 * [6.0.0](#600) 29 Nov 2022
 
-## 7.2.0
-Expected: October 2024
+## 7.8.0
+Expected: May 2026
 
 ### Features
 
-* Added yang domains for mount-point isolation
-  * This replaces the computation of shared yang-specs
-  * New option: `CLICON_YANG_DOMAIN_DIR`
+* New: [How to hide elements from the data model using NACM?](https://github.com/clicon/clixon/issues/463)
+  * New callback mechanism in the CLI added to verify expansion of all symbols
+  * Enable with `CLICON_NACM_AUTOCLI`
+  * User-guide: https://clixon-docs.readthedocs.io/en/latest/cli.html#nacm-for-autocli
+* New: XPath translate()
+* New: [Default values for YANG leaf-list](https://github.com/clicon/clixon/issues/664)
+* Enumerated types now appear in CLI help texts, see eg https://github.com/clicon/clixon/issues/183
+* New xmldb-cache-status: inmem, file and file-inmem to configure each datastore cache behavior
+* Optimization of XML config memory footprint
+  * Reduction by more than 50%, down to between 38% - 48% of original size depending on config
+  * Added xmldb status to remove startup in-memory cache
+  * Reduced size of `struct xml` struct
+    * Condensed type, sort index, flags and prefix length into a single 64-bit field
+    * Unified body value and child vector into a 64-bit single union
+    * Combined prefix and name into one field, removed name from xml-body
+    * Moved child vector into separate sidecar struct
+    * Removed x_up_candidate and replaced it with ptr map
+    * Moved explicit search-index to ptr map
+    * Removed in-struct iterator
+  * Changed child iterator API: use xml_childiter() instead of xml_child_each()
+    * Configure with `--enable-child-each-wrapper option` to enable optimization
+
+* show memory: Added detailed statistics for config datastores (CLI and RPC)
+* New `clixon-config@2026-03-01.yang` revision
+   * Added `CLICON_VALIDATE_TARGET_STATE`
+   * Added `CLICON_XMLDB_CACHE_STATUS`
+   * Added `CLICON_NACM_AUTOCLI`
+* New `clixon-lib@2026-03-01.yang` revision
+   * Extended stats rpc with `xml-type` parameter
+
+### API changes on existing protocol/config features
+
+Users may have to change how they access the system
+
+* Changed example CLI show memory arguments to: `show mem [detail] [cli] [backend]`
+
+### C/CLI-API changes on existing features
+
+Developers may need to change their code
+
+* Major API change: Replace `xml_child_each()` with `xml_child_iter()` as follows:
+  * From:
+  ```
+    cxobj   *xc;
+    xc = NULL;
+    while ((xc = xml_child_each(xt, xc, elmnt)) != NULL) {
+  ```
+  * To:
+    ```
+    cxobj   *xc;
+    int      ix;
+
+    ix = 0;
+    while ((xc = xml_child_iter(xt, &ix, elmnt)) != NULL) {
+    ```
+  * Run: `configure --enable-child-each-wrapper` after migration
+  * Replace `xml_child_each_attr()` --> `xml_child_iter_attr()`
+* Replace `volatile` API with more generic `cache-status` API:
+  * Example changes:
+    * `xmldb_volatile_get(de)` --> `xmldb_cache_status_get(de) == XMLDB_CACHE_INMEM`
+    * `xmldb_volatile_set(de, 1)` --> `xmldb_cache_status_set(de, XMLDB_CACHE_INMEM)`
+* Replace `xml_merge()` with `xml_merge1()`
+     * Example change: `xml_merge(...,r)` --> `xml_merge1(...,0,r)`
+* Replace `xml_yang_validate_all_top()` with `xml_yang_validate_all_state()'
+     * Example change: `xml_yang_validate_all_top(h,x,r)` --> `xml_yang_validate_all_state(h,x,0,r)`
+* Removed `XMLDB_CANDIDATE_INMEM`, use `CLICON_XMLDB_CACHE_STATUS` instead
+
+### Corrected Bugs
+
+* Fixed: [cli description should be enumeration's desc not the leaf's. for yang enum type](https://github.com/clicon/clixon/issues/183)
+* Fixed: [CLI: union leafref not supported in completion](https://github.com/clicon/clixon/issues/558)
+* Fixed: [leafref in new type no work in union type](https://github.com/clicon/clixon/issues/388)
+* Fixed: [Validation of YANG leafref within union does not work](https://github.com/clicon/clixon/issues/498)
+* Fixed: [leafref instance-required with state](https://github.com/clicon/clixon/issues/632
+
+## 7.7.0
+21 February 2026
+
+The Clixon 7.7 release has optimized the CLI by removing local autocli generation and mounted YANG handling and instead querying the backend. Several logging and debug modifications have been made, as well as several bugfixes.
+
+### Features
+
+* Changed cli cache to server-side instead of client-side
+  * Add cache protocol for yang-domains and clispecs
+    * This includes read and clear operations between cli client and backend
+* YANG optimization
+  * Make CLI yang-independent: use server calls instead of local calls, in particular across mont-points
+  * See [CLI memory optimization](https://github.com/clicon/clixon-controller/issues/175)
+* Customized error message for leafrefs
+  * See https://clixon-docs.readthedocs.io/en/latest/errors.html#error-message-extension
+* New debug logs
+  * Extended debug levels for `-D` command-line options
+    * See https://clixon-docs.readthedocs.io/en/latest/errors.html#extending-debug-flags
+  * Use of symbolic names in CLI
+  * Configurable explicit truncation
+    * See https://clixon-docs.readthedocs.io/en/latest/errors.html#explicit-truncation
+* Added syslog NOTICE to for all start and terminate of cli, backend, netconf and restconf, not just backend.
+* Add `-s` option to `clixon_cli` to disable output scrolling.
+* New `clixon-config@2025-12-01.yang` revision
+   * Added `CLICON_AUTOCLI_CACHE_DIR`
+   * Changed default value of `CLICON_CLI_TAB_MODE` to 0x08 (due to cligen change)
+* New `clixon-lib@2025-12-01.yang` revision
+   * Added:
+     * extension: error-message
+     * rpcs: clixon-cache, config-path-info, translate-format
+* New `clixon-autocli@2025-12-01.yang` revision
+   * Added explicit `enabled` flag
+   * Deprecated `clispec-cache` and `clispec-cache-dir`
+
+### API changes on existing protocol/config features
+
+Users may have to change how they access the system
+
+* Top-level yang-library (RFC 8525) module-set name is changed from `default` to `top`
+  * Changed from: `<yang-library><module-set><name>default</name>...`
+  * To: `<yang-library><module-set><name>top</name>...`
+  * This is to align yang-library module-set names to YANG domain names, where the top-level control and data YANG domain is `top`.
+  * To keep this backward-compatible, set the constant `YANGLIB_MODSET_NAME_DEFAULT`
+
+### C/CLI-API changes on existing features
+
+Developers may need to change their code
+
+* Changed C-API
+  * Added `create` parameter to `xpath2xml()`:
+    * Example change: `xpath2xml(...,x,y,e)` --> `xpath2xml(...,0,x,y,e)`
+  * Added `skip_mnt` parameter to `xml_bind_yang0()`
+    * Example change: `xml_bind_yang0(..., xerr)` -> `xml_bind_yang0(..., 0, xerr)`
+  * Added `cli_aware` parameter to `clixon_xml2cbuf1()` as pen-ultimate parameter
+    * Example change: `clixon_xml2cbuf1(...s, w)` -> `clixon_xml2cbuf1(...s, 0, w)`
+* Added const to multiple `char*` parameters
+  * In particular many callback input char* parameters may need to be adjusted
+
+### Corrected Bugs
+
+* Fixed: [Clixon_restconf fails on a sudden appearance of <call-home> node in its config](https://github.com/clicon/clixon/issues/652)
+* Fixed: [Error if CLICON_CONFIGDIR is set but dir does not exist](https://github.com/clicon/clixon/issues/653)
+* Fixed: ["show xpath" don't work over mount point](https://github.com/clicon/clixon-controller/issues/190)
+* Fixed: [Candidate database gets deleted on failed commit](https://github.com/clicon/clixon/issues/648)
+* Fixed: [Private candidate commit fails when changing YANG choice case](https://github.com/clicon/clixon/issues/644)
+* Fixed: [Inconsistent log messages truncation](https://github.com/clicon/clixon/issues/625)
+* Fixed: [show compare private candidate](https://github.com/clicon/clixon-controller/issues/233)
+* Fixed: Error log at restconf exit
+
+## 7.6.0
+21 November 2025
+
+The Clixon 7.6 release supports the private candidate draft and also NETCONF compare in RFC 9144, along with several smaller feature updates.
+
+### Features
+
+* New: [NETCONF and RESTCONF Private candidate datastores](https://github.com/clicon/clixon/issues/615)
+  * according to: https://www.ietf.org/archive/id/draft-ietf-netconf-privcand-08.html
+* New: Compare RPC as defined in RFC9144 and yang module ietf-nmda-compare
+* XPath:
+  * Support `concat` and `number` XPath function
+  * `XPATH_FUNCTION_NYI_IGNORE` compile-time constant to ignore unimplemented XPath functions
+* All internal session clients start with NETCONF hello
+* Yang features
+  * Tolerate "<filename>@latest.yang" as yang filename.
+  * New: Implement YANG "augment" as sub-statement of a "uses" statement
+  * New `clixon-lib@2025-08-01.yang` revision
+    * Added `netconf-framing-type`
+  * New `clixon-config@2025-08-01.yang` revision
+    * Added option: `CLICON_NETCONF_MONITORING_GETSCHEMA_CDATA` to encode schema content with CDATA
+    * Added option: `CLICON_XMLDB_PRIVATE_CANDIDATE` to enable private candidate
+
+### C/CLI-API changes on existing features
+
+Developers may need to change their code
+
+* Renamed `clicon_strsep()` --> `clixon_strsep1()`
+* Changed signature of send hello function:
+  * `clixon_client_hello(s, d, v)` -> `clixon_client_hello(s, d, base10, base11, privcand)`
+* Change int to size_t in `cxvec_append()` and related functions and data-types
+  * Calling types may need to be adjusted
+* Modified and re-factor datastore API
+  * Use API instead of direct access of db-elemnt struct
+    * eg `de->de_xml` --> `xmldb_cache_get(de)`
+  * `clicon_db_elmnt_get()` -> `xmldb_find()`
+  * `clicon_db_elmnt_set()` is replaced by `xmldb_new()` but needs some rewrite
+  * `xmldb_get_cache(h, db, yb, xp, md, xe)` -> `xmldb_get_cache(h, db, xp, xe)`
+  * Use indirect access to candidate-db, eg
+    * Instead of :
+       `candidate_commit(h, xe, "candidate",...)`
+    * do:
+       `xmldb_find_create(h, "candidate", ce->ce_id, &de, &db);
+        candidate_commit(h, xe, db,...)`
+    * Same for `candidate_validate()`
+* Modified and refactor rpc_msg API:
+  * Replaced `clicon_msg` parameter with cbuf:
+    * `clicon_rpc_msg(h, msg,...)` -> `clicon_rpc_msg(h, cb,...)`
+    * `clicon_rpc_msg_persistent(h, msg, ...)` -> `clicon_rpc_msg(h, cb, ...)`
+    * `clicon_rpc(..., msg, &xret, eof)` -> `clixon_rpc11(..., cb, &cbret, eof)`
+  * Removed `struct clicon_msg` and `clicon_msg_encode()`:
+    * Replace:
+    ```
+       struct clicon_msg *msg=clicon_msg_encode(..., cbuf_get(cb));
+       clicon_rpc_msg(h, msg, NULL);
+    ```
+    * With:
+    ```
+       clicon_rpc_msg(h, cb, NULL);
+    ```
+  * Change receive message handling to create cb:
+    * `clixon_msg_rcv10(..., cb, eof)` -> `clixon_msg_rcv10(..., &cb, eof)`
+    * `clixon_rpc10(..., cb, eof)` -> `clixon_rpc10(, &cb, eof)`
+  * Rename rpc connect API:
+    * `clicon_rpc_connect()` -> `clixon_rpc_connect()`
+    * `clicon_rpc_connect_unix()` -> `clixon_rpc_connect_unix()`
+    * `clicon_rpc_connect_inet()` -> `clixon_rpc_connect_inet()`
+
+### Corrected Bugs
+
+* Fixed: [RESTCONF GET/PUT across mountpoint for CLOSED device causes restconf_terminate](https://github.com/clicon/clixon-controller/issues/230)
+* Fixed: [yang parsing of an identifier that is a multiline quoted string](https://github.com/clicon/clixon-controller/issues/200)
+* Fixed: [Multiple deviations to same grouping when CLICON_YANG_USE_ORIGINAL doesnt work](https://github.com/clicon/clixon/issues/629)
+* Fixed: [YANG identityref from uses/grouping from separate module does not work](https://github.com/clicon/clixon/issues/628)
+* Fixed: YANG error-app-tag identifies as error-message causing false duplicate
+* Fixed: YANG error-app-tag not in range and length as it should
+* Fixed: [https://github.com/clicon/clixon/issues/624](Circular YANG includes leads to SEGV)
+* Fixed: [Autocli of yang union if several elements are pattern strings may return ambiguos](https://github.com/clicon/clixon/issues/623)
+* Fixed: YANG domain lost when parsing import/include YANGs
+* Fixed: Restconf: Identity-refs in JSON RPC:s input statements did not work
+* Fixed: Autocli: Completion in edit mode included other values
+* Fixed: Restconf notification: Add "data:" as prefix to every line., not just first
+* Fixed: memory error in rpc_get2 when error handling
+* Fixed: [RESTCONF crashes after sending request that ends with &](https://github.com/clicon/clixon/issues/618)
+* Fixed: Do not use `d_type` from `readdir()`
+
+## 7.5.0
+29 July 2025
+
+### Features
+
+* Autocli cache for faster loading of generated CLIspecs
+* Support `local-name` xpath function
+* Added label `leafref-no-refer` to control CLI leafref expansion
+  * See https://clixon-docs.readthedocs.io/en/latest/cli.html#expanding-leafrefs
+* Added ability to switch between poll-based and select-based event handling
+* New `clixon-config@2025-05-01.yang` revision
+  * Added option: `CLICON_EVENT_SELECT`
+  * Deprecated: `CLICON_CLI_EXPAND_LEAFREF`
+  * Obsoleted: `CLICON_STREAM_URL`
+* New `clixon-autocli@2025-05-01.yang` revision
+  * Added options: `clispec-cache` and `clispec-cache-dir` options
+* Revised NACM work
+  * Refactor read check with separate mark and purge functions to work with cache
+  * Generic handling of proxyusers, such as RESTCONF daemon
+  * Support for mount-points
+  * Improved debug trace
+  * See [NACM for Clixon Controller](https://github.com/clicon/clixon-controller/issues/189)
+* Optimizations:
+  * Improved ptr2ptr search from linear to binary
+  * [Leafref performance](https://github.com/clicon/clixon/issues/600)
+
+### C/CLI-API changes on existing features
+
+Developers may need to change their code
+
+* RESTCONF: GET /streams changed wrong return status from `201` to correct `200`
+* Changed C-API:
+  * `clixon_json_parse_string(str,...)` -> `clixon_json_parse_string(h, str,...)`
+  * `xml_bind_yang(..., xerr)` -> `xml_bind_yang(..., 0, xerr)`
+  * `xml_bind_yang0(..., xerr)` -> `xml_bind_yang0(..., 0, xerr)`
+* Modified data-missing/instance-required error-info field to include tag:
+  * Instead of eg `<error-info>42</error-info>` --> `<error-info><tag>42</tag></error-info>`
+
+### Corrected Bugs
+
+* Fixed: [Candidate CLICON_AUTOLOCK not automatically removed](https://github.com/clicon/clixon-controller/issues/214)
+* Fixed: [Restconf POST/PUT leaf-list URI encoding failed](https://github.com/clicon/clixon/issues/616)
+* Fixed: [Bug Clixon 7.4.0 about leafref](https://github.com/clicon/clixon/issues/613)
+* Fixed: [Unexpected entry in candidate DB while deleting configuration](https://github.com/clicon/clixon/issues/611)
+* Fixed: [Applying a service twice causes error](https://github.com/clicon/clixon-controller/issues/212)
+* Fixed: [RESTCONF PUT/POST data does sometimes not work across mountpoint](https://github.com/clicon/clixon-controller/issues/210)
+* Fixed: Only single edit possible if CLICON_AUTOLOCK=true
+* Fixed: [Error when removing leafs in choice](https://github.com/clicon/clixon/issues/610)
+* Fixed: [Mandatory in service code does not work](https://github.com/clicon/clixon-controller/issues/202)
+* Fixed: [Confusing error message if clixon_server.py is missing](https://github.com/clicon/clixon-controller/issues/192)
+* Fixed: [Remove "checkroot" from Makefiles](https://github.com/clicon/clixon/issues/605)
+
+## 7.4.0
+3 April 2025
+
+The Clixon 7.4 release supports RESTCONF for mount-points and changes the event handling using poll to scale better. It also fixes some bugs introduced in 7.3.
+
+### Features
+
+* Event handling: replace `select` with `poll`
+  * See [Support more than 100 devices](https://github.com/clicon/clixon-controller/issues/174)
+* Enabled dropping privileges with multiple datastores
+  * Partly fixes: [controller to run as non root user](https://github.com/clicon/clixon-controller/issues/155)
+* Added generic callbacks for hello, not only rpc:s.
+* Added new `ca_userdef` callback
+* New `clixon-restconf@2025-02-01.yang` revision
+  * Added timeout parameter
+
+### Corrected Bugs
+
+* Fixed: Startup mem issue of end callback: copy target db before writing to running
+* Fixed: [Diff of top-level default values on startup stopped working in 7.3](https://github.com/clicon/clixon/issues/596)
+* Fixed: [cli_show_auto don't work](https://github.com/clicon/clixon/issues/595)
+* Fixed: [XPath * stopped working in 7.3](https://github.com/clicon/clixon/issues/594)
+* Fixed: [Templates with nc:operation "merge" causes bad diffs to be shows](https://github.com/clicon/clixon-controller/issues/187)
+
+## 7.3.0
+30 January 2025
+
+Clixon 7.3 features "system-only-config" for secure in-mem handling of selected config data, several cycle optimizations, generic CLI pipe callbacks and lots of bug-fixes.
+
+### Features
+
+* Added support for system-only-config data
+  * Store sensitive data in the "system" instead of in datastores
+  * New `CLICON_XMLDB_SYSTEM_ONLY_CONFIG` configuration option
+  * New `system-only-config` extension
+  * New `ca_system_only` backend callback for reading system-only data
+* New `clixon-config@2024-11-01.yang` revision
+  * Changed: `CLICON_NETCONF_DUPLICATE_ALLOW` to not only check but remove duplicates
+  * Added: `CLICON_CLI_PIPE_DIR`
+  * Added: `CLICON_XMLDB_SYSTEM_ONLY_CONFIG`
+  * Deprecated:  `CLICON_YANG_SCHEMA_MOUNT_SHARE`
+* Performance optimization
+  * New no-copy `xmldb_get_cache` function for performance, as alternative to `xmldb_get`
+  * Optimized duplicate detection of incoming NETCONF requests
+* New: CLI generic pipe callbacks
+  * Add scripts in `CLICON_CLI_PIPE_DIR`
+* New: [feature request: support xpath functions for strings](https://github.com/clicon/clixon/issues/556)
+  * Added: `re-match`, `substring`, `string`, `string-length`, `translate`, `substring-before`, `substring-after`, `starts-with`
+
+### C/CLI-API changes on existing features
+
+Developers may need to change their code
+
+* Moved callbacks starting programs from libclixon_cli to example code
+  * The functions are: `cli_start_shell` and `cli_start_program`
+  * If you need them, add them to your application plugin code instead
+* Changed C-API: add `system-only` parameter with default value `0` last:
+  * `clixon_json2file()` -> `clixon_json2file(,0)`
+  * `clixon_json2cbuf()` -> `clixon_json2cbuf(,0)`
+
+### Corrected Bugs
+
+* Fixed: YANG: added extension/unknown-stmt to rpc/input+output
+* Fixed: [Incorrect fields displayed for "show compare" and "commit diff"](https://github.com/clicon/clixon-controller/issues/177)
+* Fixed: [Documentation corresponding to specific release](https://github.com/clicon/clixon-controller/issues/178)
+  * https://clixon-docs.readthedocs.io/en/stable points to lastest release, starting with 7.2.0
+* Fixed: [Backend hangs when doing "process services restart" in the CLI](https://github.com/clicon/clixon-controller/issues/178)
+* Fixed: [Autocli: error when empty YANG group and grouping-treeref=true](https://github.com/clicon/clixon/issues/579)
+* Fixed: [Mem error when more multiple uses on top level with multiple statements in grouping](https://github.com/clicon/clixon/issues/583)
+* Fixed: [Change CLICON_NETCONF_DUPLICATE_ALLOW to remove duplicates](https://github.com/clicon/clixon-controller/issues/160)
+* Fixed: Segv in canonical xpath transform
+* Fixed: [Error with submodules and feature Interaction](https://github.com/clicon/clixon-controller/issues/158)
+* Fixed: [Expansion removes the double quote](https://github.com/clicon/clixon/issues/524)
+  *  Add escaping in expand_dbvar instead of automatic in cligen expand
+* Fixed: [string length validation doesn't work for the entry "" in case it has default value specified](https://github.com/clicon/clixon/issues/563)
+* Fixed: [SNMP: snmpwalk is slow and can timeout](https://github.com/clicon/clixon/issues/404)
+
+## 7.2.0
+28 October 2024
+
+The 7.2.0 release features several minor changes and bug-fixes including memory optimizations and package builds.
+
+### Features
+
 * Restconf: Support for list of media in Accept header
-* Refactoring of schema mount-points
-  * Add new top-level `Y_MOUNTS` and add top-level yangs and mountpoints in yspecs
-* New `clixon-autocli@2024-08-01.yang` revision
-    - Added: disable operation for module rules
+* Rearranged YANG top-levels into YANG domains, mounts, and specs
+* Deb build script
 * Optimize YANG memory
   * Autocli
     * Late evaluation of uses/grouping
@@ -34,7 +401,10 @@ Expected: October 2024
     * Added option `CLICON_YANG_USE_ORIGINAL` to use original yang object in grouping/augment
 * New: [CLI simple alias](https://github.com/clicon/cligen/issues/112)
   * See: https://clixon-docs.readthedocs.io/en/latest/cli.html#cli-aliases
-* List pagination: Added where, sort-by and direction parameter for configured data
+* List pagination more ietf-draft compliance
+  * Added where, sort-by and direction parameter for configured data
+* New `clixon-autocli@2024-08-01.yang` revision
+  * Added: disable operation for module rules
 * New `clixon-config@2024-08-01.yang` revision
   * Added: `CLICON_YANG_DOMAIN_DIR`
   * Added: `CLICON_YANG_USE_ORIGINAL`
@@ -43,14 +413,13 @@ Expected: October 2024
 
 Users may have to change how they access the system
 
+* Capability announce urn:ietf:params:netconf:capability:yang-library:1.1 (instead of 1.0)
+  * RFC 7950->8526
 * New version string on the form: `7.1.0-1+11+g2b25294`
 * Restconf: Better RFC compliance with Accept errors: 406 vs 415
 * Removed YANG line-number in error-messages for memory optimization
   * Re-enable by setting `YANG_SPEC_LINENR` compile-time option
 * NETCONF error returns of failed leafref references, see https://github.com/clicon/clixon/issues/536
-* List pagination of large lists
-  * For backward-compatibility, mark the list with extension cl:list-pagination-partial-state extension
-  * New default is to use regular state read mechanism, which could have poorer performance but more functionality
 
 ### C/CLI-API changes on existing features
 
@@ -62,11 +431,16 @@ Developers may need to change their code
 * Replaced `clixon_get_logflags()` with `clixon_logflags_get()`
 * New `yn_iter()` yang iterator replaces `yn_each()`
   * Use an integer iterator instead of yang object
-  * Replace `y1 = NULL; y1 = yn_each(y0, y1)` with `int inext = 0; yn_iter(y0, &inext)`
+  * Replace:
+    `y1 = yn_each(y0, y1) { ...`
+  * with:
+    `int inext = 0;
+     y1 = yn_iter(y0, &inext) { ...`
 * Add `keyw` argument to `yang_stats()`
 
-### Corrected Busg
+### Corrected Bugs
 
+* Fixed: [YANG 'when' does not work in multiple grouping](https://github.com/clicon/clixon/issues/572)
 * Fixed: [Error when changing choice/case with different structure](https://github.com/clicon/clixon/issues/568)
 * Fixed: [Clixon handle if-feature incorrectly](https://github.com/clicon/clixon/issues/555)
 * Fixed: [Clixon fails to load yang with extension](https://github.com/clicon/clixon/issues/554)
@@ -797,6 +1171,7 @@ Developers may need to change their code
 
 ### Corrected Bugs
 
+* Fixed: [Private candidates: candidate datastores are not deleted](https://github.com/clicon/clixon/issues/631)
 * Fixed: Leak in restconf http/1 data path: when multiple packets in same connection.
 * Fixed: [Replace operation](https://github.com/clicon/clixon/issues/350)
 * Fixed: [When multiple lists have same key name, need more elaborate error message in case of configuration having duplicate keys](https://github.com/clicon/clixon/issues/362)
@@ -2065,7 +2440,7 @@ Developers may need to change their code
 * Simplified the _module-specific_ upgrade API.
   * The new API is documented here: [Module-specific upgrade](https://clixon-docs.readthedocs.io/en/latest/upgrade.html#module-specific-upgrade)
   * The change is not backward compatible. The API has been simplified which means more has to be done by the programmer.
-  * In summary, a user registers an upgrade callback per module. The callback is called at startup if the module is added, has been removed or if the revision on file is different from the one in the system. 
+  * In summary, a user registers an upgrade callback per module. The callback is called at startup if the module is added, has been removed or if the revision on file is different from the one in the system.
   * The register function has removed `from` and `rev` parameters: `upgrade_callback_register(h, cb, namespace, arg)`
   * The callback function has a new `op` parameter with possible values: `XML_FLAG_ADD`, `XML_FLAG_CHANGE` or `XML_FLAG_CHANGE`: `clicon_upgrade_cb(h, xn, ns, op, from, to, arg, cbret)`
 

@@ -45,7 +45,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
-#include <assert.h>
+#include <syslog.h>
 #include <sys/stat.h>
 
 /* cligen */
@@ -161,26 +161,6 @@ restconf_pseudo_set_inline(clixon_handle h,
         for (i=0; i<argc; i++){
             if (argv[i] == NULL)
                 break;
-#ifdef RESTCONF_INLINE
-            char  *str;
-            if (strcmp(argv[i], "-R") == 0 && argc > i+1 && argv[i+1]){
-                if ((cb = cbuf_new()) == NULL){
-                    clixon_err(OE_XML, errno, "cbuf_new");
-                    goto done;
-                }
-                if (clixon_xml2cbuf(cb, xrestconf, 0, 0, NULL, -1, 0) < 0)
-                    goto done;
-                if ((str = strdup(cbuf_get(cb))) == NULL){
-                    clixon_err(OE_XML, errno, "stdup");
-                    goto done;
-                }
-                clixon_debug(CLIXON_DBG_BACKEND, "str:%s", str);
-                if (argv[i+1])
-                    free(argv[i+1]);
-                argv[i+1] = str;
-                break;
-            }
-#endif
         }
     retval = 0;
  done:
@@ -221,6 +201,7 @@ restconf_rpc_wrapper(clixon_handle    h,
         if (xt != NULL &&
             xpath_first(xt, NULL, "/restconf[enable='false']") != NULL) {
             *operation = PROC_OP_NONE;
+            clixon_log(h, LOG_NOTICE, "Unable to start restconf process: /restconf/enable is not set");
         }
         else{
             /* Get debug flag of restconf config, set the restconf start -D daemon flag according
@@ -267,9 +248,8 @@ restconf_pseudo_process_control(clixon_handle h)
     int         found = 0;
 
     nr = 8; /* pgm -f <file> -D <dbg> -l <log> NULL */
-#ifdef RESTCONF_INLINE
-    nr += 2;
-#endif
+    if (clicon_option_str(h, "CLICON_CONFIGDIR"))
+        nr += 2;
     if ((argv = calloc(nr, sizeof(char *))) == NULL){
         clixon_err(OE_UNIX, errno, "calloc");
         goto done;
@@ -315,6 +295,10 @@ restconf_pseudo_process_control(clixon_handle h)
     argv[i++] = pgm;
     argv[i++] = "-f";
     argv[i++] = clicon_option_str(h, "CLICON_CONFIGFILE");
+    if (clicon_option_str(h, "CLICON_CONFIGDIR")) {
+        argv[i++] = "-E";
+        argv[i++] = clicon_option_str(h, "CLICON_CONFIGDIR");
+    }
     /* Add debug if backend has debug. 
      * There is also a debug flag in clixon-restconf.yang but it kicks in after it starts
      * see restconf_pseudo_set_log which sets flag when process starts
@@ -323,12 +307,11 @@ restconf_pseudo_process_control(clixon_handle h)
     argv[i++] = "0";
     argv[i++] = "-l";
     argv[i++] = "s"; /* There is also log-destination in clixon-restconf.yang */
-#ifdef RESTCONF_INLINE
-    argv[i++] = "-R";
-    argv[i++] = "";  /* The content is set in restconf_pseudo_set_inline */
-#endif
     argv[i++] = NULL;
-    assert(i==nr);
+    if (i != nr){
+        clixon_err(OE_RESTCONF, 0, "argv dont match (internal error)");
+        goto done;
+    }
     if (clixon_process_register(h, RESTCONF_PROCESS,
                                 "Clixon RESTCONF process",
                                 NULL /* XXX network namespace */,

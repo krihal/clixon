@@ -49,6 +49,7 @@
 #include <assert.h>
 #include <syslog.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 
 /* cligen */
 #include <cligen/cligen.h>
@@ -76,34 +77,96 @@
 #include "clixon_xml_io.h"
 #include "clixon_path.h"
 #include "clixon_xml_vec.h"
+#include "clixon_yang_parse_lib.h"
 #include "clixon_nacm.h"
 
-/* NACM namespace for use with xml namespace contexts and xpath */
-#define NACM_NS "urn:ietf:params:xml:ns:yang:ietf-netconf-acm"
+/*! Add user to list of NACM proxyusers that may represent other users
+ *
+ * Typical case is restconf daemon which makes its own authentication
+ * @param[in]  h     Clixon handle
+ * @param[in]  user  Username
+ * @retval     0     OK
+ * @retval    -1     Error
+ */
+int
+nacm_proxyuser_add(clixon_handle h,
+                   const char   *user)
+{
+    int     retval = -1;
+    cvec   *cvv = NULL;
+    cg_var *cv;
+
+    clicon_ptr_get(h, "nacm-proxyuser", (void**)&cvv);
+    if (cvv == NULL){
+        if ((cvv = cvec_new(0)) == NULL){
+            clixon_err(OE_UNIX, errno, "cvec_new");
+            goto done;
+        }
+        if (clicon_ptr_set(h, "nacm-proxyuser", (void*)cvv) < 0)
+            goto done;
+    }
+    if ((cv = cvec_add(cvv, CGV_EMPTY)) < 0){
+        clixon_err(OE_UNIX, errno, "cvec_add");
+        goto done;
+    }
+    if (cv_name_set(cv, user) < 0) {
+        clixon_err(OE_UNIX, errno, "cv_name_set");
+        goto done;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Is user in list of NACM proxyusers list?
+ *
+ * Typical case is restconf daemon which makes its own authentication
+ * @param[in]  h     Clixon handle
+ * @param[in]  user  Username
+ * @retval     1     Yes, user is a member
+ * @retval     0     No, user is not a member
+ */
+static int
+nacm_proxyuser_member(clixon_handle h,
+                      const char   *user)
+{
+    cvec *cvv = NULL;
+
+    clicon_ptr_get(h, "nacm-proxyuser", (void**)&cvv);
+    if (cvv) {
+        if (cvec_find(cvv, user) != 0)
+            return 1;
+        else
+            return 0;
+    }
+    else
+        return 0;
+}
 
 /*! Match nacm access operations according to RFC8341 3.4.4.  
  *
  * Incoming RPC Message Validation Step 7 (c)
  *  The rule's "access-operations" leaf has the "exec" bit set or
  *  has the special value "*".
- * @param[in] mode  Primary mode, eg read, create, update, delete, exec
- * @param[in] mode2 Secondary mode, eg "write"
- * @retval    1     Match
- * @retval    0     No match
+ * @param[in] accops Access operations
+ * @param[in] mode   Primary mode, eg read, create, update, delete, exec
+ * @param[in] mode2  Secondary mode, eg "write"
+ * @retval    1      Match
+ * @retval    0      No match
  * @note access_operations is bit-fields
  */
 static int
-match_access(char *access_operations,
+match_access(char *accops,
              char *mode,
              char *mode2)
 {
-    if (access_operations==NULL)
+    if (accops==NULL)
         return 0;
-    if (strcmp(access_operations,"*")==0)
+    if (strcmp(accops, "*")==0)
         return 1;
-    if (strstr(access_operations, mode)!=NULL)
+    if (strstr(accops, mode) != NULL)
         return 1;
-    if (mode2 && strstr(access_operations, mode2)!=NULL)
+    if (mode2 && strstr(accops, mode2)!=NULL)
         return 1;
     return 0;
 }
@@ -132,14 +195,14 @@ match_access(char *access_operations,
            has the special value "*".
  */
 static int
-nacm_rule_rpc(char         *rpc,
-              char         *module,
-              cxobj        *xrule)
+nacm_rule_rpc(const char *rpc,
+              const char *module,
+              cxobj      *xrule)
 {
-    int    retval = -1;
-    char  *module_rule; /* rule module name */
-    char  *rpc_rule;
-    char  *access_operations;
+    int   retval = -1;
+    char *module_rule; /* rule module name */
+    char *rpc_rule;
+    char *access_operations;
 
     /*  7a) The rule's "module-name" leaf is "*" or equals the name of
         the YANG module where the protocol operation is defined. */
@@ -172,8 +235,8 @@ nacm_rule_rpc(char         *rpc,
 
 /*! Process nacm incoming RPC message validation steps
  *
- * @param[in]  module   Yang module name
  * @param[in]  rpc      rpc name
+ * @param[in]  module   Yang module name
  * @param[in]  username User name of requestor
  * @param[in]  xnacm    NACM xml tree
  * @param[out] cbret    Cligen buffer result. Set to an error msg if retval=0.
@@ -185,11 +248,11 @@ nacm_rule_rpc(char         *rpc,
  * @see nacm_datanode_read
  */
 int
-nacm_rpc(char         *rpc,
-         char         *module,
-         char         *username,
-         cxobj        *xnacm,
-         cbuf         *cbret)
+nacm_rpc(const char *rpc,
+         const char *module,
+         const char *username,
+         cxobj      *xnacm,
+         cbuf       *cbret)
 {
     int     retval = -1;
     cxobj  *xrule;
@@ -220,9 +283,10 @@ nacm_rpc(char         *rpc,
        making the request.  (If the "enable-external-groups" leaf is
        "true", add to these groups the set of groups provided by the
        transport layer.)               */
-    if (username == NULL)
+    if (username == NULL){
+        clixon_debug(CLIXON_DBG_NACM, "NACM rpc deny: No user in message");
         goto step10;
-
+    }
     /* User's group */
     if (xpath_vec(xnacm, nsc, "groups/group[user-name='%s']", &gvec, &glen, username) < 0)
         goto done;
@@ -268,7 +332,8 @@ nacm_rpc(char         *rpc,
     if (match){
         if ((action = xml_find_body(xrule, "action")) == NULL)
             goto step10;
-        if (strcmp(action, "deny")==0){
+        if (strcmp(action, "deny") == 0){
+            clixon_debug(CLIXON_DBG_NACM, "NACM rpc deny: %s:%s", module, rpc);
             if (netconf_access_denied(cbret, "application", "access denied") < 0)
                 goto done;
             goto deny;
@@ -295,13 +360,15 @@ nacm_rpc(char         *rpc,
     exec_default = xml_find_body(xnacm, "exec-default");
     if (exec_default ==NULL || strcmp(exec_default, "permit")==0)
         goto permit;
+    clixon_debug(CLIXON_DBG_NACM, "NACM rpc default deny");
     if (netconf_access_denied(cbret, "application", "default deny") < 0)
         goto done;
     goto deny;
  permit:
     retval = 1;
  done:
-    clixon_debug(CLIXON_DBG_NACM, "retval:%d (0:deny 1:permit)", retval);
+    clixon_debug(CLIXON_DBG_NACM | CLIXON_DBG_DETAIL, "%s %s:%s: %s",
+                 username, module, rpc, retval==1?"permit":retval==0?"deny":"error");
     if (nsc)
         xml_nsctx_free(nsc);
     if (gvec)
@@ -317,7 +384,10 @@ nacm_rpc(char         *rpc,
     goto done;
 }
 
-/* Local struct for keeping preparation/compiled data in NACM data path code */
+/*! Prepared compiled data for NACM data patch code
+ *
+ * Precomputed rules + paths that apply to user group
+ */
 struct prepvec{
     qelem_t       pv_q;
     cxobj        *pv_xrule;
@@ -326,6 +396,9 @@ struct prepvec{
 typedef struct prepvec prepvec;
 
 /*! Delete all Upgrade callbacks
+ *
+ * @param[in]  pv_list  Precomputed rules + paths that apply to this user group
+ * @retval     0        OK
  */
 int
 prepvec_free(prepvec *pv_list)
@@ -341,9 +414,14 @@ prepvec_free(prepvec *pv_list)
     return 0;
 }
 
+/*! Add rule to prepvec
+ *
+ * @param[in]  pv_list  Precomputed rules + paths that apply to user group
+ * @param[in]  xrule    NACM rule
+ */
 prepvec *
-prepvec_add(prepvec  **pv_listp,
-            cxobj     *xrule)
+prepvec_add(prepvec **pv_listp,
+            cxobj    *xrule)
 {
     prepvec *pv;
 
@@ -366,20 +444,28 @@ prepvec_add(prepvec  **pv_listp,
  *  - user/group
  *  - have read access-op, etc
  * Also make instance-id lookups on top object for each rule. Assume at most one result
- * @param[in] h      Clixon handle
- * @retval    0      OK
- * @retval   -1      Error
+ * @param[in]  h        Clixon handle
+ * @param[in]  xt       XML request root tree with "config" label at top.
+ * @param[in]  access   NACM access of xreq
+ * @param[in]  gvec     Vector of groups
+ * @param[in]  glen     Length of gvec
+ * @param[in]  rlistvec Rule-list entries
+ * @param[in]  rlistlen Length of rlistvec
+ * @param[in]  nsc      Namespace context of rule-list
+ * @param[out] pv_listp Precomputed rules + paths that apply to user group
+ * @retval     0        OK
+ * @retval    -1        Error
  */
 static int
-nacm_datanode_prepare(clixon_handle     h,
-                      cxobj            *xt,
-                      enum nacm_access  access,
-                      cxobj           **gvec,
-                      size_t            glen,
-                      cxobj           **rlistvec,
-                      size_t            rlistlen,
-                      cvec             *nsc,
-                      prepvec         **pv_listp)
+nacm_datanode_prepare(clixon_handle    h,
+                      cxobj           *xt,
+                      enum nacm_access access,
+                      cxobj          **gvec,
+                      size_t           glen,
+                      cxobj          **rlistvec,
+                      size_t           rlistlen,
+                      cvec            *nsc,
+                      prepvec        **pv_listp)
 {
     int        retval = -1;
     cxobj     *rlist;
@@ -398,8 +484,8 @@ nacm_datanode_prepare(clixon_handle     h,
     yang_stmt *yspec;
     cxobj   **xvec = NULL;
     int       xlen = 0;
+    prepvec  *pv;
     int       ret;
-    prepvec *pv;
 
     yspec = clicon_dbspec_yang(h);
     for (i=0; i<rlistlen; i++){         /* Loop through rule list */
@@ -455,7 +541,7 @@ nacm_datanode_prepare(clixon_handle     h,
             }
             /*  6b) Either (1) the rule does not have a "rule-type" defined or
                 (2) the "rule-type" is "data-node" and the "path" matches the
-                requested data node, action node, or notification node. */    
+                requested data node, action node, or notification node. */
             if ((pathobj = xml_find_type(xrule, NULL, "path", CX_ELMNT)) == NULL){
                 if (xml_find_body(xrule, "rpc-name") || xml_find_body(xrule, "notification-name"))
                     continue;
@@ -528,26 +614,29 @@ nacm_datanode_prepare(clixon_handle     h,
 
 /*! Match specific rule to specific requested node
  *
- * @param[in]  xn       XML node (requested node)
- * @param[in]  xrule    NACM rule
- * @param[in]  xp       Xpath match
- * @param[in]  yspec    YANG spec
- * @retval  2  OK and rule matches permit
- * @retval  1  OK and rule matches deny
- * @retval  0  OK and rule does not match
- * @retval -1  Error
+ * @param[in]  xn     XML node (requested node)
+ * @param[in]  xrule  NACM rule
+ * @param[in]  xpathvec XPath match
+ * @param[in]  yspec  YANG spec
+ * @param[out] xpathp If deny, pointer to failing XPath
+ * @retval     2      OK and rule matches permit
+ * @retval     1      OK and rule matches deny
+ * @retval     0      OK and rule does not match
+ * @retval    -1      Error
  */
 static int
 nacm_data_write_xrule_xml(cxobj       *xn,
                           cxobj       *xrule,
                           clixon_xvec *xpathvec,
-                          yang_stmt   *yspec)
+                          yang_stmt   *yspec,
+                          char       **xpathp)
 {
     int        retval = -1;
     yang_stmt *ymod;
     char      *module_pattern; /* rule module name */
     char      *action;
     cxobj     *xp;
+    cxobj     *xpath;
     int        i;
 
     if ((module_pattern = xml_find_body(xrule, "module-name")) == NULL)
@@ -565,18 +654,22 @@ nacm_data_write_xrule_xml(cxobj       *xn,
     action = xml_find_body(xrule, "action"); /* mandatory */
     /*  6b) Either (1) the rule does not have a "rule-type" defined or
         (2) the "rule-type" is "data-node" and the "path" matches the
-        Requested data node, action node, or notification node. */    
-    if (xml_find_type(xrule, NULL, "path", CX_ELMNT) == NULL){
-        if (strcmp(action, "deny")==0)
+        Requested data node, action node, or notification node. */
+    if ((xpath = xml_find_type(xrule, NULL, "path", CX_ELMNT)) == NULL){
+        if (strcmp(action, "deny")==0){
+            *xpathp = NULL;
             goto deny;
+        }
         goto permit;
     }
     for (i=0; i<clixon_xvec_len(xpathvec); i++){
         xp = clixon_xvec_i(xpathvec, i);
         /* Check if ancestor is xp (for every xpathvec?) */
         if (xn == xp || xml_isancestor(xn, xp)){
-            if (strcmp(action, "deny")==0)
+            if (strcmp(action, "deny") == 0){
+                *xpathp = xml_body(xpath);
                 goto deny;
+            }
             goto permit;
         }
     }
@@ -597,11 +690,11 @@ nacm_data_write_xrule_xml(cxobj       *xn,
  *
  * @param[in]  h         Clixon handle
  * @param[in]  xn        XML node (requested node)
- * @param[in]  rulevec   Precomputed rules that apply to this user group
- * @param[in]  xpathvec  Precomputed xpath results that apply to this XML tree
+ * @param[in]  pv_list   Precomputed rules + paths that apply to user group
  * @param[in]  defpermit 0 if default deny, 1 is default permit
  * @param[in]  yspec     YANG spec
  * @param[out] cbret     Error message if retval = 0
+ * @param[out] xpathp    If deny, pointer to failing XPath
  * @retval     1         OK and accept
  * @retval     0         Deny and cbret set
  * @retval    -1         Error
@@ -616,11 +709,13 @@ nacm_datanode_write_recurse(clixon_handle h,
                             prepvec      *pv_list,
                             int           defpermit,
                             yang_stmt    *yspec,
-                            cbuf         *cbret)
+                            cbuf         *cbret,
+                            char        **xpathp)
 {
-    int       retval = -1;
+    int      retval = -1;
     cxobj   *x;
     int      ret = 0;
+    int      ix;
     prepvec *pv;
 
     pv = pv_list;
@@ -628,7 +723,7 @@ nacm_datanode_write_recurse(clixon_handle h,
         do {
             /* return values: -1:Error /0:no match /1: deny /2: permit
              */
-            if ((ret = nacm_data_write_xrule_xml(xn, pv->pv_xrule, pv->pv_xpathvec, yspec)) < 0)
+            if ((ret = nacm_data_write_xrule_xml(xn, pv->pv_xrule, pv->pv_xpathvec, yspec, xpathp)) < 0)
                 goto done;
             switch(ret){
             case 0: /* No match, continue with next rule */
@@ -653,10 +748,10 @@ nacm_datanode_write_recurse(clixon_handle h,
         goto deny;
     }
     /* If node should be purged, dont recurse and defer removal to caller */
-    x = NULL;   /* Recursively check XML */
-    while ((x = xml_child_each(xn, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         if ((ret = nacm_datanode_write_recurse(h, x, pv_list,
-                                               defpermit, yspec, cbret)) < 0)
+                                               defpermit, yspec, cbret, xpathp)) < 0)
             goto done;
         if (ret == 0)
             goto deny;
@@ -674,9 +769,10 @@ nacm_datanode_write_recurse(clixon_handle h,
  * The operations of NACM are: create, read, update, delete, exec
  *  where write is short-hand for create+delete+update
  * @param[in]  h        Clixon handle
- * @param[in]  xreq     XML requestor node (part of xt) for delete it is existing, for others it is new
+ * @param[in]  xreq     XML requestor node (part of xt) for delete it is
+ *                      existing, for others it is new
  * @param[in]  xt       XML request root tree with "config" label at top.
- * @param[in]  op       NACM access of xreq
+ * @param[in]  access   NACM access of xreq
  * @param[in]  username User making access
  * @param[in]  xnacm    NACM xml tree
  * @param[out] cbret    Cligen buffer result. Set to an error msg if retval=0.
@@ -692,7 +788,7 @@ nacm_datanode_write(clixon_handle    h,
                     cxobj           *xreq,
                     cxobj           *xt,
                     enum nacm_access access,
-                    char            *username,
+                    const char      *username,
                     cxobj           *xnacm,
                     cbuf            *cbret)
 {
@@ -704,8 +800,9 @@ nacm_datanode_write(clixon_handle    h,
     cxobj  **rvec = NULL; /* rules */
     char    *write_default = NULL;
     cvec    *nsc = NULL;
-    int      ret;
     prepvec *pv_list = NULL;
+    char    *xpath = NULL;
+    int      ret;
 
     /* Create namespace context for with nacm namespace as default */
     if ((nsc = xml_nsctx_init(NULL, NACM_NS)) == NULL)
@@ -740,11 +837,11 @@ nacm_datanode_write(clixon_handle    h,
      */
     if (nacm_datanode_prepare(h, xt, access, gvec, glen, rlistvec, rlistlen, nsc, &pv_list) < 0)
         goto done;
-    /* Then recursivelyy traverse all requested nodes */
+    /* Then recursively traverse all requested nodes */
     if ((ret = nacm_datanode_write_recurse(h, xreq, pv_list,
                                            strcmp(write_default, "deny"),
                                            clicon_dbspec_yang(h),
-                                           cbret)) < 0)
+                                           cbret, &xpath)) < 0)
         goto done;
     if (ret == 0) /* deny */
         goto deny;
@@ -772,7 +869,9 @@ nacm_datanode_write(clixon_handle    h,
  permit:
     retval = 1;
  done:
-    clixon_debug(CLIXON_DBG_NACM, "retval:%d (0:deny 1:permit)", retval);
+    if (retval != 0)
+        clixon_debug_xml(CLIXON_DBG_NACM | CLIXON_DBG_DETAIL, xreq, "Write %s: %s",
+                         username, retval==1?"permit":retval==0?"deny":"error");
     if (pv_list)
         prepvec_free(pv_list);
     if (nsc)
@@ -785,6 +884,10 @@ nacm_datanode_write(clixon_handle    h,
         free(rvec);
     return retval;
  deny: /* Here, cbret must contain a netconf error msg */
+    if (xpath)
+        clixon_debug_xml(CLIXON_DBG_NACM, xreq, "NACM data node write deny path:%s:", xpath);
+    else
+        clixon_debug(CLIXON_DBG_NACM, "NACM data node write deny");
     assert(cbuf_len(cbret));
     retval = 0;
     goto done;
@@ -796,24 +899,29 @@ nacm_datanode_write(clixon_handle    h,
 
 /*! Perform NACM action: mark if permit, del if deny
  *
- * @param[in] xrule    NACM rule
- * @param[in] xn       XML node (requested node)
- * @retval    0        OK
- * @retval   -1        Error
-
+ * @param[in]  xrule  NACM rule
+ * @param[in]  xn     XML node (requested node)
+ * @retval     0      OK
+ * @retval    -1      Error
  */
 static int
 nacm_data_read_action(cxobj *xrule,
-                      cxobj *xn)
+                      cxobj *xn,
+                      char  *xpath)
 {
     int   retval = -1;
     char *action;
 
     if ((action = xml_find_body(xrule, "action")) != NULL){
-        if (strcmp(action, "deny")==0)
-            xml_flag_set(xn, XML_FLAG_DEL);
+        if (strcmp(action, "deny")==0){
+            if (xpath)
+                clixon_debug_xml(CLIXON_DBG_NACM, xn, "NACM data node read deny path:%s", xpath);
+            else
+                clixon_debug(CLIXON_DBG_NACM, "NACM data node read deny");
+            xml_flag_set(xn, XML_FLAG_DENY);
+        }
         else if (strcmp(action, "permit")==0)
-            xml_flag_set(xn, XML_FLAG_MARK);
+            xml_flag_set(xn, XML_FLAG_ADD);
     }
     retval = 0;
     //done:
@@ -824,6 +932,7 @@ nacm_data_read_action(cxobj *xrule,
  *
  * @param[in]  xn       XML node (requested node)
  * @param[in]  xrule    NACM rule
+ * @param[in]  xpathvec
  * @param[in]  yspec    YANG spec
  * @retval     1        OK and rule matches
  * @retval     0        OK and rule does not match
@@ -835,15 +944,16 @@ nacm_data_read_action(cxobj *xrule,
  *     mark all permit rules and ancestors, remove everything else
  */
 static int
-nacm_data_read_xrule_xml(cxobj        *xn,
-                         cxobj        *xrule,
-                         clixon_xvec  *xpathvec,
-                         yang_stmt    *yspec)
+nacm_data_read_xrule_xml(cxobj       *xn,
+                         cxobj       *xrule,
+                         clixon_xvec *xpathvec,
+                         yang_stmt   *yspec)
 {
     int        retval = -1;
     yang_stmt *ymod;
     char      *module_pattern; /* rule module name */
     cxobj     *xp;
+    cxobj     *xpath;
     int        i;
 
     if ((module_pattern = xml_find_body(xrule, "module-name")) == NULL)
@@ -854,14 +964,14 @@ nacm_data_read_xrule_xml(cxobj        *xn,
     if (strcmp(module_pattern, "*") != 0){
         if (ys_module_by_xml(yspec, xn, &ymod) < 0)
             goto done;
-        if (strcmp(yang_argument_get(ymod), module_pattern) != 0)
+        if (ymod==NULL || strcmp(yang_argument_get(ymod), module_pattern) != 0)
             goto nomatch;
     }
     /*  6b) Either (1) the rule does not have a "rule-type" defined or
         (2) the "rule-type" is "data-node" and the "path" matches the
-        requested data node, action node, or notification node. */    
-    if (xml_find_type(xrule, NULL, "path", CX_ELMNT) == NULL){
-        if (nacm_data_read_action(xrule, xn) < 0)
+        requested data node, action node, or notification node. */
+    if ((xpath = xml_find_type(xrule, NULL, "path", CX_ELMNT)) == NULL){
+        if (nacm_data_read_action(xrule, xn, NULL) < 0)
             goto done;
         goto match;
     }
@@ -869,7 +979,7 @@ nacm_data_read_xrule_xml(cxobj        *xn,
         xp = clixon_xvec_i(xpathvec, i);
         /* Check if ancestor is xp (for every xpathvec?) */
         if (xn == xp || xml_isancestor(xn, xp)){
-            if (nacm_data_read_action(xrule, xn) < 0)
+            if (nacm_data_read_action(xrule, xn, xml_body(xpath)) < 0)
                 goto done;
             goto match;
         }
@@ -883,7 +993,7 @@ nacm_data_read_xrule_xml(cxobj        *xn,
     goto done;
 }
 
-/*! Recursive check for NACM read rules among all XML nodes
+/*! Recursive check and mark with DEL flag for NACM read rules among all XML nodes
  *
  * @param[in]  h        Clixon handle
  * @param[in]  xn       XML node (requested node)
@@ -900,14 +1010,15 @@ nacm_datanode_read_recurse(clixon_handle h,
 {
     int      retval = -1;
     cxobj   *x;
-    cxobj   *xprev;
-    int      ret;
+    int      ix;
     prepvec *pv;
+    int      ret;
 
     if (xml_spec(xn)){ /* Check this node */
         pv = pv_list;
         if (pv){
             do {
+                /* Marks xn with ADD/DENY */
                 if ((ret = nacm_data_read_xrule_xml(xn,
                                                     pv->pv_xrule,
                                                     pv->pv_xpathvec,
@@ -918,28 +1029,13 @@ nacm_datanode_read_recurse(clixon_handle h,
                 pv = NEXTQ(prepvec *, pv);
             } while (pv && pv != pv_list);
         }
-
-#if 0 /* 6(A) in algorithm
-       * If N did not match any rule R, and default rule is deny, remove that subtree */
-        if (strcmp(read_default, "deny") == 0)
-            if (xml_tree_prune_flagged_sub(xt, XML_FLAG_MARK, 1, NULL) < 0)
-                goto done;
-#endif
     }
-
     /* If node should be purged, dont recurse and defer removal to caller */
-    if (xml_flag(xn, XML_FLAG_DEL) == 0){
-        x = NULL;       /* Recursively check XML */
-        xprev = NULL;
-        while ((x = xml_child_each(xn, x, CX_ELMNT)) != NULL) {
+    if (xml_flag(xn, XML_FLAG_DENY) == 0){
+        ix = 0;
+        while ((x = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
             if (nacm_datanode_read_recurse(h, x, pv_list, yspec) < 0)
                 goto done;
-            /* check for delayed remove */
-            if (xml_flag(x, XML_FLAG_DEL)){
-                if (xml_purge(x) < 0)
-                    goto done;
-                x = xprev;
-            }
         }
     }
     retval = 0;
@@ -949,11 +1045,9 @@ nacm_datanode_read_recurse(clixon_handle h,
 
 /*! Make nacm datanode and module rule read access validation
  *
- * Just purge nodes that fail validation (dont send netconf error message)
+ * Mark nodes with XML_FLAG_DENY that fail validation (dont send netconf error message)
  * @param[in]  h        Clixon handle
  * @param[in]  xt       XML root tree with "config" label 
- * @param[in]  xrvec    Vector of requested nodes (sub-part of xt)
- * @param[in]  xrlen    Length of requsted node vector
  * @param[in]  username 
  * @param[in]  xnacm    NACM xml tree
  * @retval     1        Access
@@ -993,27 +1087,27 @@ nacm_datanode_read_recurse(clixon_handle h,
  * 8(B) If default rule is deny, recursively remove all subtrees that are not marked
  *
  * @see RFC8341 3.4.5.  Data Node Access Validation
+ * @see nacm_datanode_prune   Call this function if you actually want to prune DELs
  * @see nacm_datanode_write
  * @see nacm_rpc
  */
 int
-nacm_datanode_read(clixon_handle h,
-                   cxobj        *xt,
-                   cxobj       **xrvec,
-                   size_t        xrlen,
-                   char         *username,
-                   cxobj        *xnacm)
+nacm_datanode_read1(clixon_handle h,
+                    cxobj        *xt,
+                    const char   *username,
+                    cxobj        *xnacm)
 {
-    int             retval = -1;
-    cxobj         **gvec = NULL; /* groups */
-    size_t          glen;
-    cxobj         **rlistvec = NULL; /* rule-list */
-    size_t          rlistlen;
-    int             i;
-    char           *read_default = NULL;
-    cvec           *nsc = NULL;
-    prepvec        *pv_list = NULL;
+    int      retval = -1;
+    cxobj  **gvec = NULL; /* groups */
+    size_t   glen;
+    cxobj  **rlistvec = NULL; /* rule-list */
+    size_t   rlistlen;
+    char    *read_default = NULL;
+    cvec    *nsc = NULL;
+    int      ix;
+    prepvec *pv_list = NULL;
 
+    xml_apply(xt, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset, (void*)(XML_FLAG_DENY|XML_FLAG_ADD));
     /* Create namespace context for with nacm namespace as default */
     if ((nsc = xml_nsctx_init(NULL, NACM_NS)) == NULL)
         goto done;
@@ -1045,38 +1139,43 @@ nacm_datanode_read(clixon_handle h,
      */
     if (nacm_datanode_prepare(h, xt, NACM_READ, gvec, glen, rlistvec, rlistlen, nsc, &pv_list) < 0)
         goto done;
-    /* Then recursivelyy traverse all nodes */
+    /* Then recursively traverse all nodes */
     if (nacm_datanode_read_recurse(h, xt, pv_list, clicon_dbspec_yang(h)) < 0)
         goto done;
-#if 1
     /* Step 8(B) above:
      * If default rule is deny, recursively remove all subtrees that are not marked
      */
-    if (strcmp(read_default, "deny") == 0)
-        if (xml_tree_prune_flagged_sub(xt, XML_FLAG_MARK, 1, NULL) < 0)
+    if (strcmp(read_default, "deny") == 0){
+        /* If default is deny, mark anything that does not have an ADD descendant as DEL */
+        if (xml_tree_mark_flagged_sub(xt, XML_FLAG_ADD, 1, XML_FLAG_DENY, NULL) < 0)
             goto done;
-#endif
-    /* reset flag */
-    if (xml_apply(xt, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset, (void*)XML_FLAG_MARK) < 0)
-        goto done;
-
+    }
+    else{
+        cxobj *x = NULL;
+        /* If default is permit, mark all top-level children is not DEL as ADD
+         */
+        ix = 0;
+        while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+            if (xml_flag(xt, XML_FLAG_DENY) == 0x0)
+                xml_flag_set(x, XML_FLAG_ADD);
+        }
+    }
     goto ok;
     /* 8.   At this point, no matching rule was found in any rule-list
        entry. */
  step9:
-    /*    9.   For a "read" access operation, if the requested data node is
-        defined in a YANG module advertised in the server capabilities
-        and the data definition statement contains a
-        "nacm:default-deny-all" statement, then the requested data node
-        and all its descendants are not included in the reply.
+    /* 9.   For a "read" access operation, if the requested data node is
+       defined in a YANG module advertised in the server capabilities
+       and the data definition statement contains a
+       "nacm:default-deny-all" statement, then the requested data node
+       and all its descendants are not included in the reply.
     */
-    for (i=0; i<xrlen; i++)     /* Loop through requested nodes, safe since vector not children */
-        if (xml_purge(xrvec[i]) < 0)
-            goto done;
+    xml_flag_set(xt, XML_FLAG_DENY);
  ok:
     retval = 0;
  done:
-    clixon_debug(CLIXON_DBG_NACM, "retval:%d", retval);
+    if (xt)
+        xml_apply(xt, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset, (void*)XML_FLAG_ADD);
     if (pv_list)
         prepvec_free(pv_list);
     if (nsc)
@@ -1088,6 +1187,25 @@ nacm_datanode_read(clixon_handle h,
     return retval;
 }
 
+/*! Actually prune tree according to algorithm in nacm_datanode_read
+ *
+ * @param[in]  h   Clixon handle
+ * @param[in]  xt  XML root tree with "config" label
+ * @retval     0   OK
+ * @retval    -1   Error
+ */
+int
+nacm_datanode_read_prune(clixon_handle h,
+                         cxobj        *xt)
+{
+    int      retval = -1;
+
+    if (xml_tree_prune_flags(xt, XML_FLAG_DENY, XML_FLAG_DENY) < 0)
+        goto done;
+    retval = 0;
+ done:
+    return retval;
+}
 
 /*---------------------------------------------------------------
  * NACM pre-procesing
@@ -1118,19 +1236,15 @@ nacm_datanode_read(clixon_handle h,
 static int
 nacm_access_check(clixon_handle h,
                   cxobj        *xnacm,
-                  char         *peername,
-                  char         *username)
+                  const char   *peername,
+                  const char   *username)
 {
-    int     retval = -1;
-    char   *enabled;
-    cxobj  *x;
+    int    retval = -1;
+    char  *enabled;
+    cxobj *x;
     cvec  *nsc = NULL;
     char  *recovery_user;
-#ifdef WITH_RESTCONF
-    char  *wwwuser;
-#endif
 
-    clixon_debug(CLIXON_DBG_NACM, "");
     if ((nsc = xml_nsctx_init(NULL, NACM_NS)) == NULL)
         goto done;
     /* Do initial nacm processing common to all access validation in
@@ -1158,6 +1272,7 @@ nacm_access_check(clixon_handle h,
          *  if cred is EXCEPT/NONE:;
          *   2b) peername is recovery user/root/WWWUSER
          */
+        clixon_debug(CLIXON_DBG_NACM, "recovery-user");
         if (strcmp(peername, recovery_user) == 0)
             goto permit;
         switch(clicon_nacm_credentials(h)){
@@ -1170,12 +1285,8 @@ nacm_access_check(clixon_handle h,
             if (strcmp(username, recovery_user) == 0 &&
                 strcmp(peername, "root") == 0)
                 goto permit;
-#ifdef WITH_RESTCONF
-            wwwuser=clicon_option_str(h,"CLICON_RESTCONF_USER");
-            if (strcmp(username, recovery_user) == 0 &&
-                wwwuser && strcmp(peername, wwwuser) == 0)
+            if (nacm_proxyuser_member(h, recovery_user) == 1)
                 goto permit;
-#endif
             break;
         }
     }
@@ -1183,7 +1294,6 @@ nacm_access_check(clixon_handle h,
  done:
     if (nsc)
         xml_nsctx_free(nsc);
-    clixon_debug(CLIXON_DBG_NACM, "retval:%d (0:deny 1:permit)", retval);
     return retval;
  permit:
     retval = 1;
@@ -1202,7 +1312,7 @@ nacm_access_check(clixon_handle h,
  * @param[out] cbret    Error if ret == 2
  * @retval     2        Failed on reading NACM from running (internal), cbret has error
  * @retval     1        OK permitted. You do not need to do next NACM step.
- * @retval     0        OK but not validated. Need to do NACM step using xnacm
+ * @retval     0        OK but not validated yet. Need to do NACM step using xnacm
  * @retval    -1        Error
  * @code
  *   cxobj *xnacm = NULL;
@@ -1216,11 +1326,11 @@ nacm_access_check(clixon_handle h,
  * @see RFC8341 3.4 Access Control Enforcement Procedures
  */
 int
-nacm_access_pre(clixon_handle  h,
-                char          *peername,
-                char          *username,
-                cxobj        **xnacmp,
-                cbuf          *cbret)
+nacm_access_pre(clixon_handle h,
+                const char   *peername,
+                const char   *username,
+                cxobj       **xnacmp,
+                cbuf         *cbret)
 {
     int    retval = -1;
     char  *mode;
@@ -1274,6 +1384,8 @@ nacm_access_pre(clixon_handle  h,
         xnacm = NULL;
     }
  done:
+    clixon_debug(CLIXON_DBG_NACM | CLIXON_DBG_DETAIL, "%s %s", mode?mode:"NULL",
+                 retval==2?"fail":retval==1?"permit":retval==0?"ok":"error");
     if (nsc)
         xml_nsctx_free(nsc);
     if (xnacm0)
@@ -1310,25 +1422,25 @@ nacm_access_pre(clixon_handle  h,
  * or if cred mode is EXCEPT and one of the following is true
  * - peer user is same as NACM user
  * - peer user is root (can be any NACM user)
- * - peer user is www (can be any NACM user)
+ * - peer user is in the list pf proxyusers (can be any NACM user)
  */
 int
 verify_nacm_user(clixon_handle           h,
                  enum nacm_credentials_t cred,
-                 char                   *peername,
-                 char                   *nacmname,
-                 char                   *rpcname,
+                 const char             *peername,
+                 const char             *nacmname,
+                 const char             *rpcname,
                  cbuf                   *cbret)
 {
     int   retval = -1;
     cbuf *cbmsg = NULL;
-#ifdef WITH_RESTCONF
-    char  *wwwuser;
-#endif
 
     if (cred == NC_NONE)
-        return 1;
+        goto ok;
+    if (strcmp(rpcname, "close-session") == 0)
+        goto ok;
     if (peername == NULL){
+        clixon_debug(CLIXON_DBG_NACM, "NACM user deny: No peer user credentials");
         if (netconf_access_denied(cbret, "application", "No peer user credentials available") < 0)
             goto done;
         goto fail;
@@ -1338,6 +1450,7 @@ verify_nacm_user(clixon_handle           h,
             clixon_err(OE_UNIX, errno, "cbuf_new");
             goto done;
         }
+        clixon_debug(CLIXON_DBG_NACM, "NACM user deny: No user in message");
         cprintf(cbmsg, "No NACM username attribute present in incoming RPC: \"%s\"", rpcname);
         if (netconf_access_denied(cbret, "application", cbuf_get(cbmsg)) < 0)
             goto done;
@@ -1346,11 +1459,10 @@ verify_nacm_user(clixon_handle           h,
     if (cred == NC_EXCEPT){
         if (strcmp(peername, "root") == 0)
             goto ok;
-#ifdef WITH_RESTCONF
-        wwwuser=clicon_option_str(h,"CLICON_RESTCONF_USER");
-        if (wwwuser && strcmp(peername, wwwuser) == 0)
+        if (nacm_proxyuser_member(h, peername) == 1){
+            clixon_debug(CLIXON_DBG_NACM | CLIXON_DBG_DETAIL, "Accept %s as proxy user", peername);
             goto ok;
-#endif
+        }
     }
     if (strcmp(peername, nacmname) != 0){
         if ((cbmsg = cbuf_new()) == NULL){
@@ -1358,6 +1470,7 @@ verify_nacm_user(clixon_handle           h,
             goto done;
         }
         cprintf(cbmsg, "User %s credential not matching NACM user %s", peername, nacmname);
+        clixon_debug(CLIXON_DBG_NACM, "NACM user deny: credentials of user \"%s\" not matching NACM user \"%s\"", peername, nacmname);
         if (netconf_access_denied(cbret, "application", cbuf_get(cbmsg)) < 0)
             goto done;
         goto fail;
@@ -1365,10 +1478,432 @@ verify_nacm_user(clixon_handle           h,
  ok:
     retval  = 1;
  done:
+    clixon_debug(CLIXON_DBG_NACM | CLIXON_DBG_DETAIL, "%s: %s", nacmname, retval==1?"verified":retval==0?"not verified":"Error");
     if (cbmsg)
         cbuf_free(cbmsg);
     return retval;
  fail:
     retval = 0;
     goto done;
+}
+
+/*! Load external NACM file
+ *
+ * @param[in]  h  Clixon handle
+ * @retval     0  OK
+ * @retval    -1  Error
+ */
+static int
+nacm_load_external(clixon_handle h)
+{
+    int         retval = -1;
+    char       *filename; /* NACM config file */
+    yang_stmt  *yspec = NULL;
+    cxobj      *xt = NULL;
+    struct stat st;
+    FILE       *f = NULL;
+
+    filename = clicon_option_str(h, "CLICON_NACM_FILE");
+    if (filename == NULL || strlen(filename)==0){
+        clixon_err(OE_UNIX, errno, "CLICON_NACM_FILE not set in NACM external mode");
+        goto done;
+    }
+    if (stat(filename, &st) < 0){
+        clixon_err(OE_UNIX, errno, "%s", filename);
+        goto done;
+    }
+    if (!S_ISREG(st.st_mode)){
+        clixon_err(OE_UNIX, 0, "%s is not a regular file", filename);
+        goto done;
+    }
+    if ((f = fopen(filename, "r")) == NULL) {
+        clixon_err(OE_UNIX, errno, "configure file: %s", filename);
+        return -1;
+    }
+    if ((yspec = yspec_new1(h, YANG_DOMAIN_TOP, YANG_NACM_TOP)) == NULL)
+        goto done;
+    if (yang_spec_parse_module(h, "ietf-netconf-acm", NULL, yspec) < 0)
+        goto done;
+    /* Read configfile */
+    if (clixon_xml_parse_file(f, YB_MODULE, yspec, &xt, NULL) < 0)
+        goto done;
+    if (xt == NULL){
+        clixon_err(OE_XML, 0, "No xml tree in %s", filename);
+        goto done;
+    }
+    if (clicon_nacm_ext_set(h, xt) < 0)
+        goto done;
+    clixon_debug(CLIXON_DBG_RESTCONF, "Loaded NACM external rules from %s", filename);
+    retval = 0;
+ done:
+    if (f)
+        fclose(f);
+    return retval;
+}
+
+/*! Init NACM module
+ *
+ * Check external mode, if so load NACM file
+ * Add restconf user as NACM proxy user
+ * @param[in]  h   Clixon handle
+ * @retval     0   OK
+ * @retval    -1   Error
+ */
+int
+nacm_init(clixon_handle h)
+{
+    int   retval = -1;
+    char *nacm_mode;
+    char *user;
+
+    /* Check external mode, if so load NACM file
+     * Note, loads yang -> extensions -> plugins
+     */
+    nacm_mode = clicon_option_str(h, "CLICON_NACM_MODE");
+    if (nacm_mode && strcmp(nacm_mode, "external") == 0){
+        if (nacm_load_external(h) < 0)
+            goto done;
+    }
+    /* Add restconf user as NACM proxy user */
+    if ((user = clicon_option_str(h, "CLICON_RESTCONF_USER")) != NULL){
+        if (nacm_proxyuser_add(h, user) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Normalize a NACM path by stripping namespace prefixes
+ *
+ * /oc-sys:contexts/oc-sys:context -> /contexts/context
+ * Paths with predicates are left unchanged (caller should detect and skip)
+ * @param[in]  path0  Input path with optional namespace prefixes
+ * @retval     str    Malloced normalized path string, caller frees
+ * @retval     NULL   Error
+ */
+static char *
+nacm_path_normalize(const char *path0)
+{
+    cbuf       *cb = NULL;
+    char       *path = NULL;
+    char       *str;
+    char       *tok;
+    char       *colon;
+    char       *retval = NULL;
+
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    if ((path = strdup(path0)) == NULL){
+        clixon_err(OE_UNIX, errno, "strdup");
+        goto done;
+    }
+    str = path;
+    while ((tok = strsep(&str, "/")) != NULL){
+        if (*tok == '\0')
+            continue;
+        colon = strchr(tok, ':');
+        cprintf(cb, "/%s", colon ? colon + 1 : tok);
+    }
+    retval = strdup(cbuf_get(cb));
+    if (retval == NULL)
+        clixon_err(OE_UNIX, errno, "strdup");
+ done:
+    if (path)
+        free(path);
+    if (cb)
+        cbuf_free(cb);
+    return retval;
+}
+
+/*! Build autocli NACM filter for a user from the NACM XML tree
+ *
+ * Collects simple NACM read rules (no predicates) for the user's groups.
+ * Rules with XPath predicates (e.g. /x/y[key='v']) are skipped since they
+ * cannot be mapped to YANG schema nodes.
+ *
+ * @param[in]  username  User name
+ * @param[in]  xnacm     Top-level nacm XML element (may be NULL if NACM disabled)
+ * @param[out] nafp      Filter struct (NULL if NACM disabled or no rules), caller frees
+ * @retval     0         OK
+ * @retval    -1         Error
+ * @see nacm_autocli_filter_free
+ */
+int
+nacm_autocli_filter_build(const char             *username,
+                          cxobj                  *xnacm,
+                          nacm_autocli_filter_t **nafp)
+{
+    int                    retval = -1;
+    nacm_autocli_filter_t *naf = NULL;
+    cvec                  *nsc = NULL;
+    char                  *enable_nacm;
+    char                  *read_default;
+    cxobj                **gvec = NULL;
+    size_t                 glen = 0;
+    cxobj                **rlistvec = NULL;
+    size_t                 rlistlen = 0;
+    cxobj                **rvec = NULL;
+    size_t                 rlen = 0;
+    cxobj                 *rlist;
+    cxobj                 *xrule;
+    char                  *path0;
+    char                  *path = NULL;
+    char                  *action;
+    char                  *access_operations;
+    int                    i;
+    int                    j;
+    int                    k;
+    char                  *gname;
+
+    *nafp = NULL;
+    if (xnacm == NULL || username == NULL)
+        goto ok;
+
+    /* Check enable-nacm flag */
+    enable_nacm = xml_find_body(xnacm, "enable-nacm");
+    if (enable_nacm && strcmp(enable_nacm, "false") == 0)
+        goto ok;
+
+    if ((nsc = xml_nsctx_init(NULL, NACM_NS)) == NULL)
+        goto done;
+
+    if ((naf = calloc(1, sizeof(*naf))) == NULL){
+        clixon_err(OE_UNIX, errno, "calloc");
+        goto done;
+    }
+    if ((naf->naf_paths = cvec_new(0)) == NULL){
+        clixon_err(OE_UNIX, errno, "cvec_new");
+        goto done;
+    }
+
+    /* Determine read-default */
+    read_default = xml_find_body(xnacm, "read-default");
+    naf->naf_deny_default = (read_default && strcmp(read_default, "deny") == 0) ? 1 : 0;
+
+    /* 1. Find user's groups */
+    if (xpath_vec(xnacm, nsc, "groups/group[user-name='%s']", &gvec, &glen, username) < 0)
+        goto done;
+
+    /* 2. Find all rule-lists */
+    if (xpath_vec(xnacm, nsc, "rule-list", &rlistvec, &rlistlen) < 0)
+        goto done;
+
+    /* 3. For each rule-list, check if it applies to user's group */
+    for (i = 0; i < (int)rlistlen; i++){
+        rlist = rlistvec[i];
+        /* Check if any user group matches this rule-list's groups */
+        for (j = 0; j < (int)glen; j++){
+            gname = xml_find_body(gvec[j], "name");
+            if (gname == NULL)
+                continue;
+            /* rule-list group may be '*' (all groups) or specific name */
+            if (xpath_first(rlist, nsc, ".[group='*']") != NULL)
+                break;
+            if (xpath_first(rlist, nsc, ".[group='%s']", gname) != NULL)
+                break;
+        }
+        if (j == (int)glen)
+            continue; /* no match */
+
+        /* 4. Iterate rules in this rule-list */
+        if (rvec)
+            free(rvec);
+        rvec = NULL;
+        if (xpath_vec(rlist, nsc, "rule", &rvec, &rlen) < 0)
+            goto done;
+        for (k = 0; k < (int)rlen; k++){
+            xrule = rvec[k];
+            /* Check access-operations includes read */
+            access_operations = xml_find_body(xrule, "access-operations");
+            if (!match_access(access_operations, "read", NULL))
+                continue;
+            /* Get action */
+            action = xml_find_body(xrule, "action");
+            if (action == NULL)
+                continue;
+            /* A rule with no path and permit action grants unrestricted read access:
+             * return NULL (no filter) so the user sees the full CLI tree */
+            path0 = xml_find_body(xrule, "path");
+            if (path0 == NULL){
+                if (strcmp(action, "permit") == 0)
+                    goto ok; /* unrestricted: return naf=NULL */
+                continue;
+            }
+            if (xml_find_body(xrule, "rpc-name") || xml_find_body(xrule, "notification-name"))
+                continue;
+            /* Skip paths with predicates - cannot map to YANG schema */
+            if (strchr(path0, '[') != NULL)
+                continue;
+            /* Normalize path: strip namespace prefixes */
+            if (path)
+                free(path);
+            path = NULL;
+            if ((path = nacm_path_normalize(path0)) == NULL)
+                goto done;
+            /* Add to the appropriate set:
+             * deny_default=0: collect deny paths
+             * deny_default=1: collect permit paths */
+            if ((naf->naf_deny_default == 0 && strcmp(action, "deny") == 0) ||
+                (naf->naf_deny_default == 1 && strcmp(action, "permit") == 0)){
+                cg_var *cv;
+                if ((cv = cvec_add(naf->naf_paths, CGV_STRING)) == NULL){
+                    clixon_err(OE_UNIX, errno, "cvec_add");
+                    goto done;
+                }
+                if (cv_string_set(cv, path) == NULL){
+                    clixon_err(OE_UNIX, errno, "cv_string_set");
+                    goto done;
+                }
+            }
+        }
+    }
+    *nafp = naf;
+    naf = NULL;
+ ok:
+    retval = 0;
+ done:
+    if (path)
+        free(path);
+    if (gvec)
+        free(gvec);
+    if (rlistvec)
+        free(rlistvec);
+    if (rvec)
+        free(rvec);
+    if (nsc)
+        cvec_free(nsc);
+    if (naf)
+        nacm_autocli_filter_free(naf);
+    return retval;
+}
+
+/*! Check if a YANG node should be hidden from CLI autocomplete due to NACM
+ *
+ * The caller is responsible for building node_path incrementally as the YANG
+ * tree is traversed, avoiding repeated parent-chain walks.
+ *
+ * @param[in]  node_path  Schema path of node, local names only, e.g. "/if:interfaces/if:interface"
+ * @param[in]  naf        NACM autocli filter (from nacm_autocli_filter_build)
+ * @param[out] skip       Set to 1 if node should be hidden, 0 if visible
+ * @retval     0          OK
+ * @retval    -1          Error
+ */
+int
+nacm_autocli_yang_skip(const char            *node_path,
+                       nacm_autocli_filter_t *naf,
+                       int                   *skip)
+{
+    cg_var *cv;
+    char   *filter_path;
+    size_t  node_len;
+    size_t  filter_len;
+
+    *skip = 0;
+    if (naf == NULL || node_path == NULL || *node_path == '\0')
+        return 0;
+
+    node_len = strlen(node_path);
+
+    if (naf->naf_deny_default == 0){
+        /* read-default=permit: hide nodes with explicit deny */
+        cv = NULL;
+        while ((cv = cvec_each(naf->naf_paths, cv)) != NULL){
+            filter_path = cv_string_get(cv);
+            if (filter_path && strcmp(filter_path, node_path) == 0){
+                *skip = 1;
+                break;
+            }
+        }
+    }
+    else{
+        /* read-default=deny: show only nodes with explicit permit (or ancestors/descendants) */
+        int visible = 0;
+        cv = NULL;
+        while ((cv = cvec_each(naf->naf_paths, cv)) != NULL){
+            filter_path = cv_string_get(cv);
+            if (filter_path == NULL)
+                continue;
+            filter_len = strlen(filter_path);
+            /* Exact match: this node is explicitly permitted */
+            if (strcmp(filter_path, node_path) == 0){
+                visible = 1;
+                break;
+            }
+            /* node_path is a prefix of filter_path (ancestor of permitted node):
+             * show so user can navigate down to the permitted node */
+            if (node_len < filter_len &&
+                strncmp(filter_path, node_path, node_len) == 0 &&
+                filter_path[node_len] == '/'){
+                visible = 1;
+                break;
+            }
+            /* filter_path is a prefix of node_path (descendant of permitted node):
+             * show because it's under a permitted subtree */
+            if (filter_len < node_len &&
+                strncmp(node_path, filter_path, filter_len) == 0 &&
+                node_path[filter_len] == '/'){
+                visible = 1;
+                break;
+            }
+        }
+        *skip = visible ? 0 : 1;
+    }
+    return 0;
+}
+
+/*! Free NACM autocli filter
+ *
+ * @param[in]  naf  Filter to free (may be NULL)
+ */
+void
+nacm_autocli_filter_free(nacm_autocli_filter_t *naf)
+{
+    if (naf == NULL)
+        return;
+    if (naf->naf_paths)
+        cvec_free(naf->naf_paths);
+    free(naf);
+}
+
+/*! Return non-zero if NACM autocli filter will actually restrict CLI nodes
+ *
+ * A filter is active if:
+ * - read-default is "deny" (all nodes hidden unless explicitly permitted), or
+ * - read-default is "permit" and there is at least one explicit deny path
+ *
+ * @param[in]  naf  NACM autocli filter (may be NULL)
+ * @retval     1    Filter is active: clispec must be generated per-user
+ * @retval     0    Filter is inactive: unfiltered cached clispec may be used
+ */
+int
+nacm_autocli_filter_active(nacm_autocli_filter_t *naf)
+{
+    if (naf == NULL)
+        return 0;
+    if (naf->naf_deny_default)
+        return 1;
+    return cvec_len(naf->naf_paths) > 0;
+}
+
+/*! Exit NACM module
+ *
+ * @param[in]  h   Clixon handle
+ */
+int
+nacm_exit(clixon_handle h)
+{
+    cxobj *x;
+    cvec  *cvv = NULL;
+
+    if ((x = clicon_nacm_ext(h)) != NULL)
+        xml_free(x);
+    if (clicon_ptr_get(h, "nacm-proxyuser", (void**)&cvv) == 0 &&
+        cvv != NULL){
+        cvec_free(cvv);
+        clicon_ptr_del(h, "nacm-proxyuser");
+    }
+    return 0;
 }

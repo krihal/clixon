@@ -103,6 +103,7 @@ module example{
    }
    leaf lstring {
        type tstring;
+       default "somestring";
    }
   /* here follows unlimited ints */
    leaf rint8 {
@@ -165,6 +166,7 @@ cat <<EOF > $dclispec/clispec.cli
    merge @datamodel, cli_merge();
    create @datamodel, cli_create();
    show, cli_show_config("candidate", "text");
+   validate("Validate changes"), cli_validate();
    quit("Quit"), cli_quit();
 EOF
 
@@ -203,7 +205,7 @@ function testbuiltin(){
     new "Netconf set invalid $t leaf"
     expecteof_netconf "$clixon_netconf -qf $cfg" 0 "$DEFAULTHELLO" "<rpc $DEFAULTNS><edit-config><target><candidate/></target><config><r$t xmlns=\"urn:example:clixon\">$val</r$t></config></edit-config></rpc>" "" "<rpc-reply $DEFAULTNS><ok/></rpc-reply>"
 
-    new "netconf validate invalid range"
+    new "netconf validate invalid range 1"
     expecteof_netconf "$clixon_netconf -qf $cfg" 0 "$DEFAULTHELLO" "<rpc $DEFAULTNS><validate><source><candidate/></source></validate></rpc>" "" "<rpc-reply $DEFAULTNS><rpc-error><error-type>application</error-type><error-tag>bad-element</error-tag><error-info><bad-element>r$t</bad-element></error-info><error-severity>error</error-severity><error-message>$errmsg</error-message></rpc-error></rpc-reply>"
 
     new "discard"
@@ -211,10 +213,11 @@ function testbuiltin(){
 }
 
 # Type explicit typed range tests.
-# Parameters: 1: type (eg uint8)
-#             2: val OK
-#             3: eval Invalid value
-#             4: post (eg .000 - special for decimal64, others should have "")
+# Parameters:
+# 1: type (eg uint8)
+# 2: val OK
+# 3: eval Invalid value
+# 4: post (eg .000 - special for decimal64, others should have "")
 function testrange(){
     t=$1
     val=$2
@@ -260,8 +263,8 @@ function testrange(){
     new "netconf get config"
     expecteof_netconf "$clixon_netconf -qf $cfg" 0 "$DEFAULTHELLO" "<rpc $DEFAULTNS><get-config><source><candidate/></source></get-config></rpc>" "" "<rpc-reply $DEFAULTNS><data><l$t xmlns=\"urn:example:clixon\">$eval</l$t></data></rpc-reply>"
 
-    new "netconf validate invalid range"
-    expecteof_netconf "$clixon_netconf -qf $cfg" 0 "$DEFAULTHELLO" "<rpc $DEFAULTNS><validate><source><candidate/></source></validate></rpc>" "" "<rpc-reply $DEFAULTNS><rpc-error><error-type>application</error-type><error-tag>bad-element</error-tag><error-info><bad-element>l$t</bad-element></error-info><error-severity>error</error-severity><error-message>$errmsg</error-message></rpc-error></rpc-reply>"
+    new "netconf validate invalid range 2"
+    expecteof_netconf "$clixon_netconf -qf $cfg" 0 "$DEFAULTHELLO" "<rpc $DEFAULTNS><validate><source><candidate/></source></validate></rpc>" "<rpc-reply $DEFAULTNS><rpc-error><error-type>application</error-type><error-tag>bad-element</error-tag><error-info><bad-element>l$t</bad-element></error-info><error-severity>error</error-severity><error-message>$errmsg"
 
     new "discard"
     expecteof_netconf "$clixon_netconf -qf $cfg" 0 "$DEFAULTHELLO" "<rpc $DEFAULTNS><discard-changes/></rpc>" "" "<rpc-reply $DEFAULTNS><ok/></rpc-reply>"
@@ -316,6 +319,13 @@ testrange decimal64 1 0 ".000"
 
 # test string with lengthlimit
 testrange string "012" "01234567890" ""
+
+# see https://github.com/clicon/clixon/issues/563
+new "Netconf set empty string with 1.. range"
+expectpart "$($clixon_cli -1f $cfg -l o set lstring \"\")" 0 ""
+
+new "Validate expect fail"
+expectpart "$($clixon_cli -1f $cfg -l o validate)" 255 "String length 0 out of range: 1 - 10"
 
 if [ $BE -ne 0 ]; then
     new "Kill backend"

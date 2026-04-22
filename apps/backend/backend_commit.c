@@ -70,6 +70,8 @@
 #include "clixon_backend_client.h"
 #include "backend_handle.h"
 #include "clixon_backend_commit.h"
+#include "backend_state.h"
+#include "backend_get.h"
 #include "backend_client.h"
 
 /*! Key values are checked for validity independent of user-defined callbacks
@@ -89,7 +91,7 @@
  * @retval      0       Validation failed (with cbret set)
  * @retval     -1       Error
  */
-static int
+int
 generic_validate(clixon_handle       h,
                  yang_stmt          *yspec,
                  transaction_data_t *td,
@@ -98,11 +100,11 @@ generic_validate(clixon_handle       h,
     int        retval = -1;
     cxobj     *x2;
     int        i;
-    int        ret;
     cbuf      *cb = NULL;
+    int        ret;
 
     /* All entries */
-    if ((ret = xml_yang_validate_all_top(h, td->td_target, xret)) < 0)
+    if ((ret = xml_yang_validate_all_state(h, td->td_target, 0, xret)) < 0)
         goto done;
     if (ret == 0)
         goto fail;
@@ -132,6 +134,63 @@ generic_validate(clixon_handle       h,
  fail:
     retval = 0;
     goto done;
+}
+
+/*! Given a transaction src/target, compute diffs and set flags
+ *
+ * @param[in]  h       Clixon handle
+ * @param[in]  td      Transaction data
+ * @retval     0   OK
+ * @retval    -1   Error
+ */
+static int
+compute_diffs(clixon_handle       h,
+              transaction_data_t *td)
+{
+    int    retval = -1;
+    int    i;
+    cxobj *xn;
+
+    /* Clear flags xpath for get */
+    xml_apply0(td->td_src, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
+               (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE));
+    /* 3. Compute differences */
+    if (xml_diff(td->td_src,
+                 td->td_target,
+                 &td->td_dvec,      /* removed: only in running */
+                 &td->td_dlen,
+                 &td->td_avec,      /* added: only in candidate */
+                 &td->td_alen,
+                 &td->td_scvec,     /* changed: original values */
+                 &td->td_tcvec,     /* changed: wanted values */
+                 &td->td_clen) < 0)
+        goto done;
+    if (clixon_debug_get() & CLIXON_DBG_DETAIL)
+        transaction_dbg(h, CLIXON_DBG_DETAIL, td, __func__);
+    /* Mark as changed in tree */
+    for (i=0; i<td->td_dlen; i++){ /* Also down */
+        xn = td->td_dvec[i];
+        xml_flag_set(xn, XML_FLAG_DEL);
+        xml_apply(xn, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_DEL);
+        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
+    }
+    for (i=0; i<td->td_alen; i++){ /* Also down */
+        xn = td->td_avec[i];
+        xml_flag_set(xn, XML_FLAG_ADD);
+        xml_apply(xn, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_ADD);
+        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
+    }
+    for (i=0; i<td->td_clen; i++){ /* Also up */
+        xn = td->td_scvec[i];
+        xml_flag_set(xn, XML_FLAG_CHANGE);
+        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
+        xn = td->td_tcvec[i];
+        xml_flag_set(xn, XML_FLAG_CHANGE);
+        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
+    }
+    retval = 0;
+ done:
+    return retval;
 }
 
 /*! Common startup validation
@@ -165,22 +224,21 @@ startup_common(clixon_handle       h,
 {
     int                 retval = -1;
     yang_stmt          *yspec;
-    int                 ret;
-    modstate_diff_t    *msdiff = NULL;
     cxobj              *xt = NULL;
-    cxobj              *x;
     cxobj              *xret = NULL;
     cxobj              *xerr = NULL;
+    int                 ret;
 
-    /* If CLICON_XMLDB_MODSTATE is enabled, then get the db XML with 
-     * potentially non-matching module-state in msdiff
-     */
-    if (clicon_option_bool(h, "CLICON_XMLDB_MODSTATE"))
-        if ((msdiff = modstate_diff_new()) == NULL)
-            goto done;
     clixon_debug(CLIXON_DBG_BACKEND, "Reading initial config from %s", db);
+    /* Add system-only config to running */
+    if ((td->td_src = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
+        goto done;
+    if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")){
+        if (xmldb_system_only_config(h, "/", NULL, &td->td_src) < 0)
+            goto done;
+    }
     if (clicon_option_bool(h, "CLICON_XMLDB_UPGRADE_CHECKOLD")){
-        if ((ret = xmldb_get0(h, db, YB_MODULE, NULL, "/", 0, 0, &xt, msdiff, &xerr)) < 0)
+        if ((ret = xmldb_get0(h, db, YB_MODULE, NULL, "/", 0, 0, &xt, NULL, &xerr)) < 0)
             goto done;
         if (ret == 0){     /* ret should not be 0 */
             /* Print upgraded db: -q backend switch for debugging/ showing upgraded config only */
@@ -191,7 +249,7 @@ startup_common(clixon_handle       h,
                            * See similar clause below
                            */
             }
-            if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
             goto fail;
         }
@@ -200,15 +258,15 @@ startup_common(clixon_handle       h,
         /* Get the startup datastore WITHOUT binding to YANG, sorting and default setting.
          * It is done below, later in this function
          */
-        if (xmldb_get0(h, db, YB_NONE, NULL, "/", 0, 0, &xt, msdiff, &xerr) < 0)
+        if ((ret = xmldb_get0(h, db, YB_NONE, NULL, "/", 0, 0, &xt, NULL, &xerr)) < 0)
             goto done;
+        if (ret == 0){
+            if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
+                goto done;
+            goto fail;
+        }
     }
     clixon_debug_xml(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, xt, "startup");
-    if (msdiff && msdiff->md_status == 0){ // Possibly check for CLICON_XMLDB_MODSTATE
-        clixon_log(h, LOG_WARNING, "Modstate expected in startup datastore but not found\n"
-                   "This may indicate that the datastore is not initialized corrrectly, such as copy/pasted.\n"
-                   "It may also be normal bootstrapping since module state will be written on next datastore save");
-    }
     if ((yspec = clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_YANG, 0, "Yang spec not set");
         goto done;
@@ -217,24 +275,10 @@ startup_common(clixon_handle       h,
     /* Clear flags xpath for get */
     xml_apply0(xt, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
                (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE));
-    /* Here xt is old syntax */
-    /* General purpose datastore upgrade */
-    if (clixon_plugin_datastore_upgrade_all(h, db, xt, msdiff) < 0)
-       goto done;
-    /* Module-specific upgrade callbacks */
-    if (msdiff){
-        if ((ret = clixon_module_upgrade(h, xt, msdiff, cbret)) < 0)
-            goto done;
-        if (ret == 0){
-            if (cbuf_len(cbret) == 0)
-                cprintf(cbret, "Module-set upgrade function returned failure but lacks reason (cbret is not set)");
-            goto fail;
-        }
-    }
     /* Print upgraded db: -q backend switch for debugging/ showing upgraded config only */
     if (clicon_quit_upgrade_get(h) == 1){
         /* bind yang */
-        if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec, &xret)) < 1){
+        if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec, 0, &xret)) < 1){
             if (ret == 0){
                 /* invalid */
                 clixon_err(OE_XML, EFAULT, "invalid configuration");
@@ -249,9 +293,8 @@ startup_common(clixon_handle       h,
             clixon_err(OE_XML, EFAULT, "Yang sort error");
         }
         /* clear XML tree of defaults */
-        if (xml_tree_prune_flagged(xt, XML_FLAG_DEFAULT, 1) < 0)
+        if (xml_tree_prune_flags(xt, XML_FLAG_DEFAULT, XML_FLAG_DEFAULT) < 0)
             goto done;
-
         if (xmldb_dump(h, stdout, xt, FORMAT_XML,
                        clicon_option_bool(h, "CLICON_XMLDB_PRETTY"),
                        WITHDEFAULTS_REPORT_ALL, 0, NULL) < 0)
@@ -268,10 +311,10 @@ startup_common(clixon_handle       h,
         goto ok;
     }
     /* After upgrading, XML tree needs to be sorted and yang spec populated */
-    if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec, &xret)) < 0)
+    if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec, 0, &xret)) < 0)
         goto done;
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail;
     }
@@ -279,7 +322,7 @@ startup_common(clixon_handle       h,
     if ((ret = xml_non_config_data(xt, &xret)) < 0)
         goto done;
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail;
     }
@@ -292,17 +335,11 @@ startup_common(clixon_handle       h,
     /* Apply default values (removed in clear function) */
     if (xml_default_recurse(xt, 0, 0) < 0)
         goto done;
-
     /* Handcraft transition with with only add tree */
     td->td_target = xt;
     xt = NULL;
-    x = NULL;
-    while ((x = xml_child_each(td->td_target, x, CX_ELMNT)) != NULL){
-        xml_apply0(x, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_ADD);
-        if (cxvec_append(x, &td->td_avec, &td->td_alen) < 0)
-            goto done;
-    }
-
+    if (compute_diffs(h, td) < 0)
+        goto done;
     /* 4. Call plugin transaction start callbacks */
     if (plugin_transaction_begin_all(h, td) < 0)
         goto done;
@@ -313,7 +350,7 @@ startup_common(clixon_handle       h,
     if ((ret = generic_validate(h, yspec, td, &xret)) < 0)
         goto done;
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail; /* STARTUP_INVALID */
     }
@@ -333,8 +370,6 @@ startup_common(clixon_handle       h,
         xml_free(xret);
     if (xt)
         xml_free(xt);
-    if (msdiff)
-        modstate_diff_free(msdiff);
     return retval;
  fail:
     retval = 0;
@@ -352,14 +387,14 @@ startup_common(clixon_handle       h,
  * @retval    -1       Error - or validation failed (but cbret not set)
  */
 int
-startup_validate(clixon_handle  h,
-                 char          *db,
-                 cxobj        **xtr,
-                 cbuf          *cbret)
+startup_validate(clixon_handle h,
+                 char         *db,
+                 cxobj       **xtr,
+                 cbuf         *cbret)
 {
     int                 retval = -1;
-    int                 ret;
     transaction_data_t *td = NULL;
+    int                 ret;
 
     /* Handcraft a transition with only target and add trees */
     if ((td = transaction_new()) == NULL)
@@ -379,9 +414,8 @@ startup_validate(clixon_handle  h,
     }
     retval = 1;
  done:
-     if (td){
-         transaction_free(td);
-     }
+     if (td)
+         transaction_free1(td, 1);
     return retval;
  fail: /* cbret should be set */
     retval = 0;
@@ -399,13 +433,16 @@ startup_validate(clixon_handle  h,
  * Only called from startup_mode_startup
  */
 int
-startup_commit(clixon_handle  h,
-               char          *db,
-               cbuf          *cbret)
+startup_commit(clixon_handle h,
+               char         *db,
+               cbuf         *cbret)
 {
     int                 retval = -1;
-    int                 ret;
     transaction_data_t *td = NULL;
+#ifdef STARTUP_COMMIT_REORDER
+    cxobj              *xt = NULL;
+#endif
+    int                 ret;
 
     if (strcmp(db,"running")==0){
         clixon_err(OE_FATAL, 0, "Invalid startup db: %s", db);
@@ -424,9 +461,6 @@ startup_commit(clixon_handle  h,
     /* After commit, make a post-commit call (sure that all plugins have committed) */
     if (plugin_transaction_commit_done_all(h, td) < 0)
         goto done;
-    /* Remove global defaults and empty non-presence containers */
-    if (xml_default_nopresence(td->td_target, 2, 0) < 0)
-        goto done;
     /* [Delete and] create running db */
     if (xmldb_exists(h, "running") == 1){
         if (xmldb_delete(h, "running") != 0 && errno != ENOENT)
@@ -438,21 +472,43 @@ startup_commit(clixon_handle  h,
      * XXX note here startup is copied to candidate, which may confuse everything
      * XXX default values are overwritten
      */
-    if (td->td_target)
-        /* target is datastore, but is here transformed to mimic an incoming 
-         * edit-config
-         */
+    if (td->td_target){
+#ifdef STARTUP_COMMIT_REORDER
+        if ((xt = xml_dup(td->td_target)) == NULL)
+            goto done;
+        /* Remove global defaults and empty non-presence containers */
+        if (xml_default_nopresence(xt, 2, 0) < 0)
+            goto done;
+        xml_name_set(xt,  NETCONF_INPUT_CONFIG);
+        if ((ret = xmldb_put(h, "running", OP_REPLACE, xt,
+                             clicon_username_get(h), cbret)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+#else
+        /* Remove global defaults and empty non-presence containers */
+        if (xml_default_nopresence(td->td_target, 2, 0) < 0) // XXX
+            goto done;
+        /* target is datastore, but is here transformed to mimic an incoming edit-config */
         xml_name_set(td->td_target,  NETCONF_INPUT_CONFIG);
-
-    if ((ret = xmldb_put(h, "running", OP_REPLACE, td->td_target,
-                         clicon_username_get(h), cbret)) < 0)
-        goto done;
-    if (ret == 0)
-        goto fail;
-    /* 10. Call plugin transaction end callbacks */
+        if ((ret = xmldb_put(h, "running", OP_REPLACE, td->td_target,
+                             clicon_username_get(h), cbret)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+#endif
+    }
+    /* 10. Call plugin transaction end callbacks
+     * XXX Issue: diff may include default values, but these are removed ^
+     * If diff is read by end callback, they may reference freed nodes.
+     */
     plugin_transaction_end_all(h, td);
     retval = 1;
  done:
+#ifdef STARTUP_COMMIT_REORDER
+    if (xt)
+        xml_free(xt);
+#endif
     if (td){
         if (retval < 1)
             plugin_transaction_abort_all(h, td);
@@ -481,31 +537,43 @@ startup_commit(clixon_handle  h,
  */
 static int
 validate_common(clixon_handle       h,
-                char               *db,
+                const char         *db,
                 transaction_data_t *td,
                 cxobj             **xret)
 {
     int         retval = -1;
     yang_stmt  *yspec;
-    int         i;
-    cxobj      *xn;
+    db_elmnt   *de;
     int         ret;
 
     if ((yspec = clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_FATAL, 0, "No DB_SPEC");
         goto done;
     }
-    if (xmldb_cache_get(h, db) != NULL){
+    /* This is mysterious: If cache, then populate it,.. */
+    if ((de = xmldb_find(h, db)) != NULL &&
+        xmldb_cache_get(de) != NULL){
         if (xmldb_populate(h, db) < 0)
             goto done;
-        if (xmldb_write_cache2file(h, db) < 0)
-            goto done;
+        if (xmldb_cache_status_get(de) != XMLDB_CACHE_INMEM){
+            if (xmldb_write_cache2file(h, db) < 0)
+                goto done;
+            }
     }
     /* This is the state we are going to */
     if ((ret = xmldb_get0(h, db, YB_MODULE, NULL, "/", 0, 0, &td->td_target, NULL, xret)) < 0)
         goto done;
     if (ret == 0)
         goto fail;
+    /* Include state in target for validation, mainly for including state leafrefs, see #632
+     * This may incur an performance overhead
+     */
+    if (clicon_option_bool(h, "CLICON_VALIDATE_TARGET_STATE")) {
+        if ((ret = merge_state_data(h, td->td_target, yspec, xret)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
     /* Clear flags xpath for get */
     xml_apply0(td->td_target, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
                (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE));
@@ -515,43 +583,8 @@ validate_common(clixon_handle       h,
         goto done;
     if (ret == 0)
         goto fail;
-    /* Clear flags xpath for get */
-    xml_apply0(td->td_src, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
-               (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE));
-    /* 3. Compute differences */
-    if (xml_diff(td->td_src,
-                 td->td_target,
-                 &td->td_dvec,      /* removed: only in running */
-                 &td->td_dlen,
-                 &td->td_avec,      /* added: only in candidate */
-                 &td->td_alen,
-                 &td->td_scvec,     /* changed: original values */
-                 &td->td_tcvec,     /* changed: wanted values */
-                 &td->td_clen) < 0)
+    if (compute_diffs(h, td) < 0)
         goto done;
-    if (clixon_debug_get() & CLIXON_DBG_DETAIL)
-        transaction_dbg(h, CLIXON_DBG_DETAIL, td, __FUNCTION__);
-    /* Mark as changed in tree */
-    for (i=0; i<td->td_dlen; i++){ /* Also down */
-        xn = td->td_dvec[i];
-        xml_flag_set(xn, XML_FLAG_DEL);
-        xml_apply(xn, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_DEL);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-    }
-    for (i=0; i<td->td_alen; i++){ /* Also down */
-        xn = td->td_avec[i];
-        xml_flag_set(xn, XML_FLAG_ADD);
-        xml_apply(xn, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_ADD);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-    }
-    for (i=0; i<td->td_clen; i++){ /* Also up */
-        xn = td->td_scvec[i];
-        xml_flag_set(xn, XML_FLAG_CHANGE);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-        xn = td->td_tcvec[i];
-        xml_flag_set(xn, XML_FLAG_CHANGE);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-    }
     /* 4. Call plugin transaction start callbacks */
     if (plugin_transaction_begin_all(h, td) < 0)
         goto done;
@@ -613,7 +646,7 @@ candidate_validate(clixon_handle h,
          * TODO: -1 return should be fatal error, not failed validation
          */
         if (!cbuf_len(cbret) &&
-            netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+            clixon_plugin_report_err(h, cbret) < 0)
             goto done;
         goto fail;
     }
@@ -622,10 +655,10 @@ candidate_validate(clixon_handle h,
             clixon_err(OE_CFG, EINVAL, "xret is NULL");
             goto done;
         }
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         if (!cbuf_len(cbret) &&
-            netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+            netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
             goto done;
         goto fail;
     }
@@ -637,7 +670,7 @@ candidate_validate(clixon_handle h,
      if (td){
          if (retval < 1)
              plugin_transaction_abort_all(h, td);
-         transaction_free(td);
+        transaction_free1(td, 1);
      }
     return retval;
  fail:
@@ -659,20 +692,23 @@ candidate_validate(clixon_handle h,
  * @retval     1          Validation OK       
  * @retval     0          Validation failed (with cbret set)
  * @retval    -1          Error - or validation failed 
+ * @see startup_commit  for commit on startup
+ * @note db should be a candidate with loaded cache
  */
 int
 candidate_commit(clixon_handle  h,
                  cxobj         *xe,
-                 char          *db,
+                 const char    *db,
                  uint32_t       myid,
                  validate_level vlev, // obsolete
                  cbuf          *cbret)
 {
     int                 retval = -1;
     transaction_data_t *td = NULL;
-    int                 ret;
     cxobj              *xret = NULL;
     yang_stmt          *yspec;
+    db_elmnt           *de;
+    int                 ret;
 
     clixon_debug(CLIXON_DBG_DATASTORE, "db: %s", db);
     /* 1. Start transaction */
@@ -699,14 +735,14 @@ candidate_commit(clixon_handle  h,
         clixon_err(OE_YANG, ENOENT, "No yang spec");
         goto done;
     }
-    if (if_feature(yspec, "ietf-netconf", "confirmed-commit")
+    if (if_feature(h, "ietf-netconf", "confirmed-commit")
         && confirmed_commit_state_get(h) != ROLLBACK
         && xe != NULL){
         if (handle_confirmed_commit(h, xe, myid) < 0)
             goto done;
     }
     if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail;
     }
@@ -716,11 +752,22 @@ candidate_commit(clixon_handle  h,
     /* After commit, make a post-commit call (sure that all plugins have committed) */
     if (plugin_transaction_commit_done_all(h, td) < 0)
         goto done;
-    /* 8. Success: Copy candidate to running 
+    /* 8. Success: Copy candidate to running
      */
     if (xmldb_copy(h, db, "running") < 0)
         goto done;
-    xmldb_modified_set(h, db, 0); /* reset dirty bit */
+    /* Remove system-only-config data from destination cache */
+    if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG")){
+        xmldb_clear(h, "running");
+#ifdef SYSTEM_ONLY_CONFIG_CANDIDATE_CLEAR
+        xmldb_clear(h, db);
+#endif
+    }
+    if ((de = xmldb_find(h, db)) == NULL){
+        clixon_err(OE_DB, 0, "DB not found %s", db);
+        goto done;
+    }
+    xmldb_modified_set(de, 0); /* reset dirty bit */
     /* Here pointers to old (source) tree are obsolete */
     if (td->td_dvec){
         td->td_dlen = 0;
@@ -731,7 +778,6 @@ candidate_commit(clixon_handle  h,
         free(td->td_scvec);
         td->td_scvec = NULL;
     }
-
     /* 9. Call plugin transaction end callbacks */
     plugin_transaction_end_all(h, td);
     retval = 1;
@@ -740,10 +786,100 @@ candidate_commit(clixon_handle  h,
     if (td){
         if (retval < 1)
             plugin_transaction_abort_all(h, td);
-        transaction_free(td);
+        transaction_free1(td, 1);
     }
     if (xret)
         xml_free(xret);
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Check private candidate, rebase to running if no conflict
+ *
+ * @param[in]   h     Clixon handle
+ * @param[in]   ceid  Client id
+ * @param[in]   de1   Datastore entry of candidate
+ * @param[out]  cbret Reply msg if retval=0
+ * @retval      1     OK
+ * @retval      0     Validation failed (with cbret set)
+ * @retval     -1     Error
+ */
+int
+backend_update(clixon_handle h,
+               uint32_t      ceid,
+               db_elmnt     *de1,
+               cbuf         *cbret)
+{
+    int            retval = -1;
+    db_elmnt      *de0 = NULL;
+    cxobj         *xorig = NULL;
+    char          *db0 = NULL;
+    cxobj         *xcand = NULL;
+    char          *db1;
+    cxobj         *xrun = NULL;
+    int            conflict = 0;
+    diff_rebase_t *dr = NULL;
+
+    /* Original candidate */
+    if (xmldb_candidate_find(h, "candidate-orig", ceid, &de0, &db0) < 0)
+        goto done;
+    if (de0 == NULL){
+        clixon_err(OE_DB, 0, "candidate-orig de not found");
+        goto done;
+    }
+    if ((xorig = xmldb_cache_get(de0)) == NULL){
+        clixon_err(OE_DB, 0, "candidate-orig cache not found");
+        goto done;
+    }
+    /* Private candidate */
+    if ((xcand = xmldb_cache_get(de1)) == NULL){
+        clixon_err(OE_DB, 0, "candidate cache not found");
+        goto done;
+    }
+    db1 = xmldb_name_get(de1);
+    /* Running */
+    if (xmldb_get_cache(h, "running", &xrun, NULL) < 0)
+        goto done;
+    if ((dr = diff_rebase_new()) == NULL)
+        goto done;
+    if (xml_rebase(h, xorig, xcand, xrun, &conflict, cbret, dr) < 0)
+        goto done;
+    if (conflict == 0){
+        /* Rebase candidate, step 1 of 4.8.2.1.  <commit>
+         * Apply all changes of xorig->xrun to xcand
+         * 1. run xml_diff(xorig, xrun) and apply to xcand (see device_create_edit_config_diff())
+         *   Hm no, how to do actual mod from a diff vector?
+         * 2. adjust xml_rebase_check to do the actual modification of xcand
+         */
+        if (diff_rebase_exec(dr) < 0)
+            goto done;
+        if (xml_sort_recurse(xcand) < 0)
+            goto done;
+        if (xmldb_populate(h, db1) < 0) // ??
+            goto done;
+        if (xmldb_cache_status_get(de1) != XMLDB_CACHE_INMEM)
+            if (xmldb_write_cache2file(h, db1) < 0)
+                goto done;
+        /* Reset candidate-orig to running */
+        if (xmldb_copy(h, "running", db0) < 0){
+            if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
+                goto done;
+            goto fail;
+        }
+    }
+    else{
+        if (cbuf_len(cbret) == 0){
+            clixon_err(OE_NETCONF, 0, "NETCONF error message missing: Internal error");
+            goto done;
+        }
+        goto fail;
+    }
+    retval = 1;
+ done:
+    if (dr)
+        diff_rebase_free(dr);
     return retval;
  fail:
     retval = 0;
@@ -777,70 +913,104 @@ candidate_commit(clixon_handle  h,
  *   If the RPC does bear another <confirmed/> element, that will be handled in phase two, from within the
  *   candidate_commit() method.
  */
-int
+static int
 from_client_commit(clixon_handle h,
                    cxobj        *xe,
                    cbuf         *cbret,
                    void         *arg,
                    void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    uint32_t             myid = ce->ce_id;
-    uint32_t             iddb;
-    cbuf                *cbx = NULL; /* Assist cbuf */
-    int                  ret;
-    yang_stmt           *yspec;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    uint32_t      myid = ce->ce_id;
+    uint32_t      iddb;
+    cbuf         *cbm = NULL; /* netconf error message */
+    yang_stmt    *yspec;
+    db_elmnt     *de;
+    char         *db = NULL;
+    client_entry *ce1;
+    int           ret;
 
     if ((yspec = clicon_dbspec_yang(h)) == NULL) {
         clixon_err(OE_YANG, ENOENT, "No yang spec");
         goto done;
     }
-    if (if_feature(yspec, "ietf-netconf", "confirmed-commit")) {
+    if (if_feature(h, "ietf-netconf", "confirmed-commit")) {
         if ((ret = from_client_confirmed_commit(h, xe, myid, cbret)) < 0)
             goto done;
         if (ret == 0)
             goto ok;
     }
-    /* Check if target locked by other client */
-    iddb = xmldb_islocked(h, "candidate");
+    if (xmldb_find_create(h, "candidate", ce->ce_id, &de, &db) < 0)
+        goto done;
+    iddb = xmldb_islocked(h, db);
+    /* Is candidate locked? */
     if (iddb && myid != iddb){
-        if ((cbx = cbuf_new()) == NULL){
+        if ((cbm = cbuf_new()) == NULL){
             clixon_err(OE_XML, errno, "cbuf_new");
             goto done;
         }
-        if (netconf_in_use(cbret, "protocol", "Operation failed, lock is already held") < 0)
+        cprintf(cbm, "Operation failed at commit, candidate is locked by client %u", iddb);
+        if ((ce1 = backend_client_find(h, iddb)) != NULL){
+            cprintf(cbm, " by user:%s", ce1->ce_username);
+            if (ce1->ce_transport)
+                cprintf(cbm, " on transport:%s", ce1->ce_transport);
+        }
+        if (netconf_in_use(cbret, "protocol", cbuf_get(cbm)) < 0)
             goto done;
         goto ok;
     }
     iddb = xmldb_islocked(h, "running");
     if (iddb && myid != iddb){
-        if ((cbx = cbuf_new()) == NULL){
+        if ((cbm = cbuf_new()) == NULL){
             clixon_err(OE_XML, errno, "cbuf_new");
             goto done;
         }
-        if (netconf_in_use(cbret, "protocol", "Operation failed, lock is already held") < 0)
+        cprintf(cbm, "Operation failed at commit, running is locked by client %u", iddb);
+        if ((ce1 = backend_client_find(h, iddb)) != NULL){
+            cprintf(cbm, " by user:%s", ce1->ce_username);
+            if (ce1->ce_transport)
+                cprintf(cbm, " on transport:%s", ce1->ce_transport);
+        }
+        if (netconf_in_use(cbret, "protocol", cbuf_get(cbm)) < 0)
             goto done;
         goto ok;
     }
-    if ((ret = candidate_commit(h, xe, "candidate", myid, 0, cbret)) < 0){ /* Assume validation fail, nofatal */
+    if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        if ((ret = candidate_validate(h, db, cbret)) < 0)
+            goto done;
+        clixon_debug(CLIXON_DBG_BACKEND, "Commit candidate failed");
+        if (ret == 0)
+            goto ok;
+        /* First step, rebase private candidate with running */
+        if ((ret = backend_update(h, ce->ce_id, de, cbret)) < 0)
+            goto done;
+        if (ret == 0)
+            goto ok;
+    }
+    if ((ret = candidate_commit(h, xe, db, myid, 0, cbret)) < 0){ /* Assume validation fail, nofatal */
         clixon_debug(CLIXON_DBG_BACKEND, "Commit candidate failed");
         if (ret < 0)
-            if (netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+            if (clixon_plugin_report_err(h, cbret) < 0)
                 goto done;
         goto ok;
     }
-    if (clicon_option_bool(h, "CLICON_AUTOLOCK"))
-        xmldb_unlock(h, "candidate");
-    if (ret == 0)
+    if (ret == 1){
+        if (xmldb_post_commit(h, ce->ce_id) < 0)
+            goto done;
+        if (clicon_option_bool(h, "CLICON_AUTOLOCK"))
+            xmldb_unlock(h, db);
+    }
+    if (ret == 0){
         clixon_debug(CLIXON_DBG_BACKEND, "Commit candidate failed");
+    }
     else
         cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
  ok:
     retval = 0;
  done:
-    if (cbx)
-        cbuf_free(cbx);
+    if (cbm)
+        cbuf_free(cbm);
     return retval; /* may be zero if we ignoring errors from commit */
 } /* from_client_commit */
 
@@ -855,46 +1025,81 @@ from_client_commit(clixon_handle h,
  * @retval    -1       Error
  * NACM: No datastore permissions are needed.
  */
-int
+static int
 from_client_discard_changes(clixon_handle h,
                             cxobj        *xe,
                             cbuf         *cbret,
                             void         *arg,
                             void         *regarg)
 {
-    int                  retval = -1;
-    struct client_entry *ce = (struct client_entry *)arg;
-    uint32_t             myid = ce->ce_id;
-    uint32_t             iddb;
-    cbuf                *cbx = NULL; /* Assist cbuf */
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    uint32_t      myid = ce->ce_id;
+    uint32_t      iddb;
+    cbuf         *cbi = NULL; /* netconf error info */
+    cbuf         *cbm = NULL; /* netconf error message */
+    db_elmnt     *de;
+    char         *db;
+    char         *db0 = NULL;
+    client_entry *ce1;
 
-    /* Check if target locked by other client */
-    iddb = xmldb_islocked(h, "candidate");
+    if (xmldb_find_create(h, "candidate", ce->ce_id, &de, &db) < 0)
+        goto done;
+    iddb = xmldb_islocked(h, db);
     if (iddb && myid != iddb){
-        if ((cbx = cbuf_new()) == NULL){
+        if ((cbi = cbuf_new()) == NULL){
             clixon_err(OE_XML, errno, "cbuf_new");
             goto done;
         }
-        cprintf(cbx, "<session-id>%u</session-id>", iddb);
-        if (netconf_lock_denied(cbret, cbuf_get(cbx), "Operation failed, lock is already held") < 0)
+        cprintf(cbi, "<session-id>%u</session-id>", iddb);
+        cprintf(cbi, "<db>%s</db>", db);
+        if ((cbm = cbuf_new()) == NULL){
+            clixon_err(OE_XML, errno, "cbuf_new");
+            goto done;
+        }
+        cprintf(cbm, "Operation failed at discard, candidate is locked by client:%u", iddb);
+        if ((ce1 = backend_client_find(h, iddb)) != NULL){
+            cprintf(cbm, " by user:%s", ce1->ce_username);
+            if (ce1->ce_transport)
+                cprintf(cbm, " on transport:%s", ce1->ce_transport);
+        }
+        if (netconf_lock_denied(cbret, cbuf_get(cbi), cbuf_get(cbm)) < 0)
             goto done;
         goto ok;
     }
-    if (xmldb_copy(h, "running", "candidate") < 0){
-        if (netconf_operation_failed(cbret, "application", clixon_err_reason())< 0)
+    if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        /* The behaviour of the <discard-changes> operation is updated such that
+         * discarding the changes in a private candidate will reset it to the
+         * state it was when it was initially created, or to the state following
+         * the latest <update> operation, whichever is most recent.
+         */
+        if (xmldb_candidate_find(h, "candidate-orig", ce->ce_id, NULL, &db0) < 0)
+            goto done;
+        if (db0 != NULL){
+            if (xmldb_copy(h, db0, db) < 0){
+                if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
+                    goto done;
+                goto ok;
+            }
+        }
+    }
+    else if (xmldb_copy(h, "running", db) < 0){
+        if (netconf_operation_failed(cbret, "application", "%s", clixon_err_reason())< 0)
             goto done;
         goto ok;
     }
-    xmldb_modified_set(h, "candidate", 0); /* reset dirty bit */
+    xmldb_modified_set(de, 0); /* reset dirty bit */
     if (clicon_option_bool(h, "CLICON_AUTOLOCK")){
-        xmldb_unlock(h, "candidate");
+        xmldb_unlock(h, db);
     }
     cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
  ok:
     retval = 0;
  done:
-    if (cbx)
-        cbuf_free(cbx);
+    if (cbi)
+        cbuf_free(cbi);
+    if (cbm)
+        cbuf_free(cbm);
     return retval; /* may be zero if we ignoring errors from commit */
 }
 
@@ -905,27 +1110,29 @@ from_client_discard_changes(clixon_handle h,
  * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
  * @param[in]  arg     client-entry
  * @param[in]  regarg  User argument given at rpc_callback_register()
- * @retval     0       OK. This may indicate both ok and err msg back to client 
+ * @retval     0       OK. This may indicate both ok and err msg back to client
  *                     (eg invalid)
  * @retval    -1       Error
  */
-int
+static int
 from_client_validate(clixon_handle h,
                      cxobj        *xe,
                      cbuf         *cbret,
                      void         *arg,
                      void         *regarg)
 {
-    int   retval = -1;
-    int   ret;
-    char *db;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    char         *db;
+    db_elmnt     *de;
+    int           ret;
 
     clixon_debug(CLIXON_DBG_BACKEND, "");
-    if ((db = netconf_db_find(xe, "source")) == NULL){
-        if (netconf_missing_element(cbret, "protocol", "source", NULL) < 0)
-            goto done;
+    if ((ret = xmldb_netconf_name_find(h, xe, "source", ce, 1, &de, cbret)) < 0)
+        goto done;
+    if (ret == 0)
         goto ok;
-    }
+    db = xmldb_name_get(de);
     if ((ret = candidate_validate(h, db, cbret)) < 0)
         goto done;
     if (ret == 1)
@@ -936,126 +1143,68 @@ from_client_validate(clixon_handle h,
     return retval;
 } /* from_client_validate */
 
-/*! Restart specific backend plugins without full backend restart
+/*! Updates the private candidate from the running configuration.
  *
- * @note, depending on plugin callbacks, there may be other dependencies which may make this
- * difficult in the general case.
+ * @param[in]  h       Clixon handle
+ * @param[in]  xe      Request: <rpc><xn></rpc>
+ * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
+ * @param[in]  arg     client-entry
+ * @param[in]  regarg  User argument given at rpc_callback_register()
+ * @retval     0       OK
+ * @retval    -1       Error
+ * @see draft-ietf-netconf-privcand
+ * XXX Merge dont work properly
  */
-int
-from_client_restart_one(clixon_handle    h,
-                        clixon_plugin_t *cp,
-                        cbuf            *cbret)
+static int
+from_client_update(clixon_handle h,
+                   cxobj        *xe,
+                   cbuf         *cbret,
+                   void         *arg,
+                   void         *regarg)
 {
-    int                 retval = -1;
-    char               *db = "tmp";
-    transaction_data_t *td = NULL;
-    plgreset_t         *resetfn;          /* Plugin auth */
-    int                 ret;
-    cxobj              *xerr = NULL;
-    yang_stmt          *yspec;
-    int                 i;
-    cxobj              *xn;
-    void               *wh = NULL;
+    int                      retval = -1;
+    client_entry            *ce = (client_entry *)arg;
+    yang_stmt               *yspec;
+    enum privcand_resolution resolution = PR_REVERT;
+    cxobj                   *xres;
+    db_elmnt                *de;
+    int                      ret;
 
-    yspec =  clicon_dbspec_yang(h);
-    if (xmldb_db_reset(h, db) < 0)
+    clixon_debug(CLIXON_DBG_BACKEND, "");
+    if ((yspec =  clicon_dbspec_yang(h)) == NULL){
+        clixon_err(OE_YANG, ENOENT, "No yang spec9");
         goto done;
-    /* Application may define extra xml in its reset function*/
-    if ((resetfn = clixon_plugin_api_get(cp)->ca_reset) != NULL){
-        wh = NULL;
-        if (clixon_resource_check(h, &wh, clixon_plugin_name_get(cp), __FUNCTION__) < 0)
-            goto done;
-        if ((retval = resetfn(h, db)) < 0) {
-            clixon_debug(CLIXON_DBG_BACKEND, "plugin_start() failed");
-            goto done;
+    }
+    if ((xres = xml_find(xe, "resolution-mode")) != NULL){
+        if ((resolution = privcand_res_str2key(xml_body(xres))) < 0){
+            if (netconf_invalid_value(cbret, "protocol", "Unrecognized resolution value") < 0)
+                goto done;
+            goto ok;
         }
-        if (clixon_resource_check(h, &wh, clixon_plugin_name_get(cp), __FUNCTION__) < 0)
+    }
+    switch (resolution){
+    case PR_REVERT:
+        break;
+    case PR_PREFCAND:
+    case PR_PREFRUN:
+        if (netconf_operation_not_supported(cbret, "application", "Resolution mode not supported") < 0)
             goto done;
+        goto ok;
+        break;
+    default:
+        break;
     }
-    /* 1. Start transaction */
-    if ((td = transaction_new()) == NULL)
+    if (xmldb_find_create(h, "candidate", ce->ce_id, &de, NULL) < 0)
         goto done;
-    /* This is the state we are going to */
-    if ((ret = xmldb_get0(h, "running", YB_MODULE, NULL, "/", 0, 0, &td->td_target, NULL, &xerr)) < 0)
+    if ((ret = backend_update(h, ce->ce_id, de, cbret)) < 0)
         goto done;
-    if (ret == 1 && (ret = xml_yang_validate_all_top(h, td->td_target, &xerr)) < 0)
-        goto done;
-    if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
-            goto done;
-        goto fail;
-    }
-    /* This is the state we are going from */
-    if (xmldb_get0(h, db, YB_NONE, NULL, "/", 0, 0, &td->td_src, NULL, NULL) < 0)
-        goto done;
-
-    /* 3. Compute differences */
-    if (xml_diff(td->td_src,
-                 td->td_target,
-                 &td->td_dvec,      /* removed: only in running */
-                 &td->td_dlen,
-                 &td->td_avec,      /* added: only in candidate */
-                 &td->td_alen,
-                 &td->td_scvec,     /* changed: original values */
-                 &td->td_tcvec,     /* changed: wanted values */
-                 &td->td_clen) < 0)
-        goto done;
-
-    /* Mark as changed in tree */
-    for (i=0; i<td->td_dlen; i++){ /* Also down */
-        xn = td->td_dvec[i];
-        xml_flag_set(xn, XML_FLAG_DEL);
-        xml_apply(xn, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_DEL);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-    }
-    for (i=0; i<td->td_alen; i++){ /* Also down */
-        xn = td->td_avec[i];
-        xml_flag_set(xn, XML_FLAG_ADD);
-        xml_apply(xn, CX_ELMNT, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_ADD);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-    }
-    for (i=0; i<td->td_clen; i++){ /* Also up */
-        xn = td->td_scvec[i];
-        xml_flag_set(xn, XML_FLAG_CHANGE);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-        xn = td->td_tcvec[i];
-        xml_flag_set(xn, XML_FLAG_CHANGE);
-        xml_apply_ancestor(xn, (xml_applyfn_t*)xml_flag_set, (void*)XML_FLAG_CHANGE);
-    }
-    /* Call plugin transaction start callbacks */
-    if (plugin_transaction_begin_one(cp, h, td) < 0)
-        goto fail;
-    /* Make generic validation on all new or changed data.
-       Note this is only call that uses 3-values */
-    if ((ret = generic_validate(h, yspec, td, &xerr)) < 0)
-        goto done;
-    if (ret == 0){
-        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
-            goto done;
-        goto fail;
-    }
-    /* Call validate callback in this plugin */
-    if (plugin_transaction_validate_one(cp, h, td) < 0)
-        goto fail;
-    if (plugin_transaction_complete_one(cp, h, td) < 0)
-        goto fail;
-    /* Call commit callback in this plugin */
-    if (plugin_transaction_commit_one(cp, h, td) < 0)
-        goto fail;
-    if (plugin_transaction_commit_done_one(cp, h, td) < 0)
-        goto fail;
-    /* Finalize */
-    if (plugin_transaction_end_one(cp, h, td) < 0)
-        goto fail;
-    retval = 1;
- done:
-    if (td){
-         transaction_free(td);
-     }
-    return retval;
- fail:
+    if (ret == 0)
+        goto ok;
+    cprintf(cbret, "<rpc-reply xmlns=\"%s\"><ok/></rpc-reply>", NETCONF_BASE_NAMESPACE);
+ ok:
     retval = 0;
-    goto done;
+ done:
+    return retval;
 }
 
 /*! Reset running and start in failsafe mode. If no failsafe then quit.
@@ -1075,12 +1224,11 @@ load_failsafe(clixon_handle h,
               char         *phase)
 {
     int   retval = -1;
-    int   ret;
     char *db = "failsafe";
     cbuf *cbret = NULL;
+    int   ret;
 
     phase = phase == NULL ? "(unknown)" : phase;
-
     if ((cbret = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
@@ -1111,5 +1259,248 @@ load_failsafe(clixon_handle h,
  done:
     if (cbret)
         cbuf_free(cbret);
+    return retval;
+}
+
+/*! Add system-only data to db
+ *
+ * @param[in]  h   Clixon handle
+ * @param[in]  db  Datastore
+ * @retval     0   OK
+ * @retval    -1   Error
+ */
+int
+system_only_data_add(clixon_handle h,
+                     char         *db)
+{
+    int       retval = -1;
+    db_elmnt *de;
+    cxobj    *x;
+
+    if ((de = xmldb_find(h, db)) != NULL &&
+        (x = xmldb_cache_get(de)) != NULL){
+        if (xmldb_system_only_config(h, "/", NULL, &x) < 0)
+            goto done;
+    }
+    else{ // XXX extra complexity
+        if ((x = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
+            goto done;
+        xml_flag_set(x, XML_FLAG_TOP);
+        if (xmldb_system_only_config(h, "/", NULL, &x) < 0)
+            goto done;
+        if (xml_child_nr(x)){
+            db_elmnt *de;
+            if ((de = xmldb_find(h, db)) != NULL)
+                xmldb_cache_set(de, x);
+        }
+        else
+            xml_free(x);
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Find datastore given name, create if not exist and copy cache from running if candidate
+ *
+ * @param[in]  h      Clixon handle
+ * @param[in]  db     Name of datastore (or NULL)
+ * @param[in]  ceid   Client/session id
+ * @param[out] dep    Returned datastore-element
+ * @param[out] dbp    Datastore name if given, pointer into dep
+ * @retval     0      OK, datastore element returned in dep
+ * @retval    -1      Error
+ */
+int
+xmldb_find_create(clixon_handle h,
+                  const char   *db,
+                  uint32_t      ceid,
+                  db_elmnt    **dep,
+                  char        **dbp)
+{
+    int       retval = -1;
+    db_elmnt *de = NULL;
+    db_elmnt *de_orig = NULL;
+
+    if (strcmp(db, "candidate") == 0){
+        if (clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+            if (xmldb_candidate_find(h, "candidate", ceid, &de, NULL) < 0)
+                goto done;
+            if (de == NULL){
+                if ((de = xmldb_candidate_new(h, "candidate", ceid)) == NULL)
+                    goto done;
+            }
+            if (xmldb_cache_get(de) == NULL){
+                if (xmldb_copy(h, "running", xmldb_name_get(de)) < 0)
+                    goto done;
+            }
+            /* Save original candidate for rebasing match, see from_client_update */
+            if (xmldb_candidate_find(h, "candidate-orig", ceid, &de_orig, NULL) < 0)
+                goto done;
+            if (de_orig == NULL){
+                if ((de_orig = xmldb_candidate_new(h, "candidate-orig", ceid)) == NULL)
+                    goto done;
+            }
+            if (xmldb_cache_get(de_orig) == NULL){
+                if (xmldb_copy(h, "running", xmldb_name_get(de_orig)) < 0)
+                    goto done;
+            }
+        }
+        else if (xmldb_candidate_find(h, "candidate", ceid, &de, NULL) < 0)
+            goto done;
+    }
+    else if ((de = xmldb_find(h, db)) == NULL){
+        if ((de = xmldb_new(h, db)) == NULL)
+            goto done;
+    }
+    if (de){
+        if (dep)
+            *dep = de;
+        if (dbp)
+            *dbp = xmldb_name_get(de);
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Find datastore in incoming NETCONF request
+ *
+ * @param[in]  h       Clixon handle
+ * @param[in]  xn      Request: <rpc><xn></rpc>
+ * @param[in]  name    Name of NETCONF reference to datastore (eg "target") (or NULL)
+ * @param[in]  ce      Client entry
+ * @param[in]  create  if db is candidate and not exists: 0: use running, 1: create
+ * @param[out] dep     Returned datastore-element
+ * @param[out] cbret   Return xml tree, eg <rpc-reply>..., <rpc-error..
+ * @retval     1       OK, datastore element returned in dep
+ * @retval     0       Datastore not found, error returned in cbret
+ * @retval    -1       Error
+ */
+int
+xmldb_netconf_name_find(clixon_handle h,
+                        cxobj        *xn,
+                        const char   *name,
+                        client_entry *ce,
+                        int           create,
+                        db_elmnt    **dep,
+                        cbuf         *cbret)
+{
+    int   retval = -1;
+    char *db;
+
+    if ((db = netconf_db_find(xn, name)) == NULL){
+        if (netconf_missing_element(cbret, "protocol", name, NULL) < 0)
+            goto done;
+        goto fail;
+    }
+    if (!create && strcmp(db, "candidate") == 0 && clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        /* if privcand does not exist, return running */
+        db_elmnt *de = NULL;
+        if (xmldb_candidate_find(h, "candidate", ce->ce_id, &de, NULL) < 0)
+            goto done;
+        if (de == NULL){
+            if ((de = xmldb_find(h, "running")) != NULL){
+                *dep = de;
+                goto ok;
+            }
+        }
+    }
+    if (xmldb_find_create(h, db, ce->ce_id, dep, NULL) < 0)
+        goto done;
+ ok:
+    retval = 1;
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Create candidate datastore
+ *
+ * If ce is given, a private candidate is created, if ceid=0 a shared is created
+ * Cache is created from running
+ * @param[in]  h     Clixon handle
+ * @param[in]  name  Name prefix, typically "candidate" (but could be eg "failsafe")
+ * @param[in]  ceid  If set, assume private candidate and session-id
+ * @retval     de    Datastore element
+ * @retval     NULL  Error
+ */
+db_elmnt*
+xmldb_candidate_new(clixon_handle h,
+                    const char   *name,
+                    uint32_t      ceid)
+{
+    cbuf      *cb = NULL;
+    char      *db;
+    db_elmnt  *de = NULL;
+    cxobj     *xt;
+    yang_stmt *yspec;
+    int        ret;
+
+    yspec = clicon_dbspec_yang(h);
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_XML, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "%s", name);
+    if (ceid)
+        cprintf(cb, ".%u", ceid);
+    db = cbuf_get(cb);
+    if ((de = xmldb_new(h, db)) == NULL)
+        goto done;
+    xmldb_candidate_set(de, 1);
+    if (xmldb_copy(h, "running", db) < 0)
+        goto done;
+    if (xmldb_modified_set(de, 0) < 0)
+        goto done;
+    if ((xt = xmldb_cache_get(de)) == NULL){
+        if ((xt = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
+            goto done;
+        xml_flag_set(xt, XML_FLAG_TOP);
+    }
+    if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec, 0, NULL)) < 0)
+        goto done;
+    if (ret == 1){
+        if (xml_global_defaults(h, xt, NULL, "/", yspec, 0) < 0)
+            goto done;
+        if (xml_default_recurse(xt, 0, 0) < 0)
+            goto done;
+    }
+    xmldb_cache_set(de, xt);
+ done:
+    if (cb)
+        cbuf_free(cb);
+    return de;
+}
+
+/*! Init backend commit: Set up commit-related netconf rpc callbacks
+ *
+ * @param[in]  h     Clixon handle
+ * @retval     0     OK
+ * @retval    -1     Error (fatal)
+ */
+int
+backend_commit_init(clixon_handle h)
+{
+    int retval = -1;
+
+    if (rpc_callback_register(h, from_client_commit, NULL,
+                      NETCONF_BASE_NAMESPACE, "commit") < 0)
+        goto done;
+    if (rpc_callback_register(h, from_client_discard_changes, NULL,
+                      NETCONF_BASE_NAMESPACE, "discard-changes") < 0)
+        goto done;
+    /* if-feature validate */
+    if (rpc_callback_register(h, from_client_validate, NULL,
+                      NETCONF_BASE_NAMESPACE, "validate") < 0)
+        goto done;
+    /* draft-ietf-netconf-privcand */
+    if (rpc_callback_register(h, from_client_update, NULL,
+                              NETCONF_PRIVCAND_NAMESPACE, "update") < 0)
+        goto done;
+    retval = 0;
+ done:
     return retval;
 }

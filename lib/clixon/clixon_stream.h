@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC (Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -45,7 +45,7 @@
 /*
  * Types
  */
-/*! Subscription callback 
+/*! Subscription callback
  *
  * @param[in]  h     Clicon handle
  * @param[in]  op    Operation: 0 OK, 1 Close
@@ -95,17 +95,18 @@ int stream_delete_all(clixon_handle h, int force);
 int stream_get_xml(clixon_handle h, int access, cbuf *cb);
 int stream_timer_setup(int fd, void *arg);
 /* Subscriptions */
-struct stream_subscription *stream_ss_add(clixon_handle h, char *stream,
-                  char *xpath, struct timeval *start, struct timeval *stop,
-                  stream_fn_t fn, void *arg);
+struct stream_subscription *stream_ss_add(clixon_handle h, const char *stream,
+                                          const char *xpath, struct timeval *start, struct timeval *stop,
+                                          stream_fn_t fn, void *arg);
 int stream_ss_rm(clixon_handle h, event_stream_t *es, struct stream_subscription *ss, int force);
+int stream_ss_rm_all(clixon_handle h, const char *stream);
 struct stream_subscription *stream_ss_find(event_stream_t *es,
                                            stream_fn_t fn, void *arg);
 int stream_ss_delete_all(clixon_handle h, stream_fn_t fn, void *arg);
-int stream_ss_delete(clixon_handle h, char *name, stream_fn_t fn, void *arg);
+int stream_ss_delete(clixon_handle h, const char *name, stream_fn_t fn, void *arg);
 
-int stream_notify_xml(clixon_handle h, char *stream, cxobj *xml);
-int stream_notify(clixon_handle h, char *stream, const char *event, ...)  __attribute__ ((format (printf, 3, 4)));
+int stream_notify_xml(clixon_handle h, const char *stream, cxobj *xml);
+int stream_notify(clixon_handle h, const char *stream, const char *event, ...)  __attribute__ ((format (printf, 3, 4)));
 
 /* Replay */
 int stream_replay_add(event_stream_t *es, struct timeval *tv, cxobj *xv);

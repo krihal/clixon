@@ -85,15 +85,15 @@
  * @see struct clixon_handle, struct cli_handle
  */
 struct backend_handle {
-    int                      bh_magic;     /* magic (HDR)*/
-    clicon_hash_t           *bh_copt;      /* clicon option list (HDR) */
-    clicon_hash_t           *bh_data;      /* internal clicon data (HDR) */
-    clicon_hash_t           *ch_db_elmnt;  /* xml datastore element cache data */
-    event_stream_t          *bh_stream;    /* notification streams, see clixon_stream.[ch] */
+    int             bh_magic;     /* magic (HDR)*/
+    clicon_hash_t  *bh_copt;      /* clicon option list (HDR) */
+    clicon_hash_t  *bh_data;      /* internal clicon data (HDR) */
+    clicon_hash_t  *ch_db_elmnt;  /* xml datastore element cache data */
+    event_stream_t *bh_stream;    /* notification streams, see clixon_stream.[ch] */
 
     /* ------ end of common handle ------ */
-    struct client_entry     *bh_ce_list;   /* The client list */
-    int                      bh_ce_nr;     /* Number of clients, just increment */
+    client_entry   *bh_ce_list;   /* The client list */
+    int             bh_ce_nr;     /* Number of clients, just increment */
 };
 
 /*! Creates and returns a clicon config handle for other CLICON API calls
@@ -116,7 +116,7 @@ backend_handle_init(void)
 int
 backend_handle_exit(clixon_handle h)
 {
-    struct client_entry   *ce;
+    client_entry *ce;
 
     /* only delete client structs, not close sockets, etc, see backend_client_rm WHY NOT? */
     while ((ce = backend_client_list(h)) != NULL){
@@ -132,19 +132,20 @@ backend_handle_exit(clixon_handle h)
 
 /*! Add new client, typically frontend such as cli, netconf, restconf
  *
+ * Increment backend session-id counter
  * @param[in]  h        Clixon handle
  * @param[in]  addr     Address of client
  * @retval     ce       Client entry
  * @retval     NULL     Error
  */
-struct client_entry *
+client_entry *
 backend_client_add(clixon_handle    h,
                    struct sockaddr *addr)
 {
     struct backend_handle *bh = handle(h);
-    struct client_entry   *ce = NULL;
+    client_entry          *ce = NULL;
 
-    if ((ce = (struct client_entry *)malloc(sizeof(*ce))) == NULL){
+    if ((ce = (client_entry *)malloc(sizeof(*ce))) == NULL){
         clixon_err(OE_PLUGIN, errno, "malloc");
         return NULL;
     }
@@ -157,6 +158,7 @@ backend_client_add(clixon_handle    h,
         free(ce);
         return NULL;
     }
+    clixon_debug(CLIXON_DBG_BACKEND, "New session id:%u", ce->ce_id);
     clicon_session_id_set(h, ce->ce_id + 1);
     gettimeofday(&ce->ce_time, NULL);
     netconf_monitoring_counter_inc(h, "in-sessions");
@@ -170,7 +172,7 @@ backend_client_add(clixon_handle    h,
  * @param[in]  h        Clixon handle
  * @retval     ce_list  Client entry list (all sessions)
  */
-struct client_entry *
+client_entry *
 backend_client_list(clixon_handle h)
 {
     struct backend_handle *bh = handle(h);
@@ -185,11 +187,11 @@ backend_client_list(clixon_handle h)
  * @see backend_client_rm which is more high-level
  */
 int
-backend_client_delete(clixon_handle        h,
-                      struct client_entry *ce)
+backend_client_delete(clixon_handle h,
+                      client_entry *ce)
 {
-    struct client_entry   *c;
-    struct client_entry  **ce_prev;
+    client_entry          *c;
+    client_entry         **ce_prev;
     struct backend_handle *bh = handle(h);
 
     ce_prev = &bh->bh_ce_list;
@@ -211,6 +213,26 @@ backend_client_delete(clixon_handle        h,
     return 0;
 }
 
+/*! Find client entry given id
+ *
+ * @param[in]  h    Clixon handle
+ * @param[in]  id   Client/session id
+ * @retval     ce   Client entry
+ * @retval     NULL Not found
+ */
+client_entry *
+backend_client_find(clixon_handle h,
+                    uint32_t      id)
+{
+    client_entry *ce_list = backend_client_list(h);
+    client_entry *ce = NULL;
+
+    for (ce = ce_list; ce; ce = ce->ce_next)
+        if (ce->ce_id == id)
+            break;
+    return ce;
+}
+
 /*! Debug print backend clients
  *
  * @param[in]  h   Clixon handle
@@ -221,7 +243,7 @@ backend_client_print(clixon_handle h,
                      FILE         *f)
 {
     struct backend_handle *bh = handle(h);
-    struct client_entry   *ce;
+    client_entry          *ce;
 
     for (ce = bh->bh_ce_list; ce; ce = ce->ce_next){
         fprintf(f, "Client:     %d\n", ce->ce_nr);
@@ -234,4 +256,3 @@ backend_client_print(clixon_handle h,
     }
     return 0;
 }
-

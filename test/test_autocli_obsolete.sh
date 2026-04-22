@@ -8,8 +8,6 @@ s="$_" ; . ./lib.sh || if [ "$s" = $0 ]; then exit 0; else return 0; fi
 
 APPNAME=example
 
-echo "AUTOCLI:$AUTOCLI"
-
 # include err() and new() functions and creates $dir
 
 cfg=$dir/conf_yang.xml
@@ -118,7 +116,7 @@ CLICON_PLUGIN="example_cli";
 set @datamodel, cli_auto_set();
 merge @datamodel, cli_auto_merge();
 create @datamodel, cli_auto_create();
-delete("Delete a configuration item") @datamodel, cli_auto_del();
+delete("Delete a configuration item") @datamodel, @add:leafref-no-refer, cli_auto_del();
 validate("Validate changes"), cli_validate();
 commit("Commit the changes"), cli_commit();
 quit("Quit"), cli_quit();
@@ -152,7 +150,6 @@ cat <<EOF > $cfg
   ${AUTOCLI}
 </clixon-config>
 EOF
-
 
 new "test params: -f $cfg"
 if [ $BE -ne 0 ]; then
@@ -210,7 +207,6 @@ expectpart "$(echo "set leaf-deprecated ? " | $clixon_cli -f $cfg 2>&1)" 0 "para
 
 new "check leaf deprecated ?"
 expectpart "$(echo "set leaf-deprecated parameter x ? " | $clixon_cli -f $cfg 2>&1)" 0 --not-- value
-
 
 if [ $BE -ne 0 ]; then
     new "Kill backend"

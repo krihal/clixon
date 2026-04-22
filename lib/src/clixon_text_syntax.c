@@ -67,6 +67,7 @@
 #include "clixon_xml_sort.h"
 #include "clixon_xml_nsctx.h"
 #include "clixon_xml_bind.h"
+#include "clixon_xml_default.h"
 #include "clixon_text_syntax.h"
 #include "clixon_text_syntax_parse.h"
 
@@ -82,7 +83,7 @@
 /* Forward */
 static int text_diff2cbuf(cbuf *cb, cxobj *x0, cxobj *x1, int level, int skiptop);
 
-/*! x is element and has eactly one child which in turn has none 
+/*! x is element and has eactly one child which in turn has none
  *
  * @see child_type in clixon_json.c
  */
@@ -90,19 +91,104 @@ static int
 tleaf(cxobj *x)
 {
     cxobj *xc;
+    int    ix;
 
     if (xml_type(x) != CX_ELMNT)
         return 0;
     if (xml_child_nr_notype(x, CX_ATTR) != 1)
         return 0;
     /* From here exactly one noattr child, get it */
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, -1)) != NULL)
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, -1)) != NULL)
         if (xml_type(xc) != CX_ATTR)
             break;
     if (xc == NULL)
         return -1; /* n/a */
     return (xml_child_nr_notype(xc, CX_ATTR) == 0);
+}
+
+/*! For text2 output: compute with-defaults: if object should be printed or not
+ *
+ * @param[in]   x    Clixon xml tree
+ * @param[in]   y    YANG of x
+ * @param[in]   wdef With-defaults parameter, default is WITHDEFAULTS_REPORT_ALL
+ * @retval      1    Keep it
+ * @retval      0    Remove it
+ * @retval     -1    Error
+ * XXX xml2output_wdef make common function
+ */
+static int
+text_wdef(cxobj            *x,
+          yang_stmt        *y,
+          withdefaults_type wdef)
+{
+    int        retval = -1;
+    int        keep = 1;
+    cg_var    *cv;
+    char      *yv = NULL;
+    char      *body;
+    cxobj     *xc;
+    yang_stmt *yc;
+    int        config;
+    int        ix;
+    int        ret;
+
+    switch (wdef){
+    case WITHDEFAULTS_EXPLICIT:
+    case WITHDEFAULTS_TRIM:
+        /* inline of xml_default_nopresence()
+           and xml_flag_state_default_value()
+        */
+        switch(yang_keyword_get(y)){
+        case Y_CONTAINER:
+            if (yang_find(y, Y_PRESENCE, NULL) == NULL){
+                keep = 0;
+                /* Loop thru children */
+                ix = 0;
+                while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
+                    if ((yc = xml_spec(xc)) != NULL){
+                        if ((ret = text_wdef(xc, yc, wdef)) < 0)
+                            goto done;
+                        if (ret == 1)
+                            keep = 1;
+                    }
+                }
+            }
+            break;
+        case Y_LEAF:
+            config = yang_config_ancestor(y);
+            if (xml_flag(x, XML_FLAG_DEFAULT)) {
+                /* RFC 6243: Any value set by the NETCONF server [eg: state-data] that is not the schema
+                   defined default value is also considered explicitly set data.*/
+                if (!config && wdef == WITHDEFAULTS_EXPLICIT)
+                    ;
+                else
+                    keep = 0;
+            }
+            else if (wdef == WITHDEFAULTS_TRIM &&
+                     (cv = yang_cv_get(y)) != NULL &&
+                     (body = xml_body(x)) != NULL){
+                if ((yv = cv2str_dup(cv)) == NULL)
+                    goto done;
+                if (body && strcmp(body, yv) == 0)
+                    keep = 0;
+            }
+            break;
+        default:
+            break;
+        }
+        break;
+    case WITHDEFAULTS_REPORT_ALL:
+    case WITHDEFAULTS_REPORT_ALL_TAGGED:
+        break;
+    default:
+        break;
+    }
+    retval = keep;
+ done:
+    if (yv)
+        free(yv);
+    return retval;
 }
 
 /*! Translate XML to a "pseudo-code" textual format using a callback - internal function
@@ -112,14 +198,16 @@ tleaf(cxobj *x)
  * @param[in]     f        File to print to
  * @param[in]     level    Print PRETTYPRINT_INDENT spaces per level in front of each line
  * @param[in]     autocliext How to handle autocli extensions: 0: ignore 1: follow
+ * @param[in]     wdef     With-defaults parameter
  * @param[in,out] leafl    Leaflist state for keeping track of when [] ends
- * @param[in,out] leaflname Leaflist state for [] 
+ * @param[in,out] leaflname Leaflist state for []
  * @retval        0        OK
  * @retval       -1        Error
  * leaflist state:
  * 0: No leaflist
  * 1: In leaflist
  * @see text2cbuf to buffer (slower)
+ * XXX No with-defaults support as in xml2cbuf
  */
 static int
 text2file(cxobj            *xn,
@@ -127,6 +215,7 @@ text2file(cxobj            *xn,
           FILE             *f,
           int               level,
           int               autocliext,
+          withdefaults_type wdef,
           int              *leafl,
           char            **leaflname)
 
@@ -134,27 +223,34 @@ text2file(cxobj            *xn,
     int        retval = -1;
     cxobj     *xc = NULL;
     int        children=0;
-    int        exist = 0;
     yang_stmt *yn;
     char      *value;
     cg_var    *cvi;
     cvec      *cvk = NULL; /* vector of index keys */
     cbuf      *cbb = NULL;
+    int        ix;
 #ifndef TEXT_SYNTAX_NOPREFIX
     yang_stmt *yp = NULL;
     yang_stmt *ymod;
     yang_stmt *ypmod;
     char      *prefix = NULL;
 #endif
+    int        ret;
+
     if (xn == NULL || fn == NULL){
         clixon_err(OE_XML, EINVAL, "xn or fn is NULL");
         goto done;
     }
     if ((yn = xml_spec(xn)) != NULL){
+        if ((ret = text_wdef(xn, yn, wdef)) < 0)
+            goto done;
+        if (ret == 0)
+            goto ok;
         if (autocliext){
-            if (yang_extension_value(yn, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
+            ret = 0;
+            if (yang_extension_value(yn, "hide-show", CLIXON_AUTOCLI_NS, &ret, NULL) < 0)
                 goto done;
-            if (exist)
+            if (ret)
                 goto ok;
         }
 #ifndef TEXT_SYNTAX_NOPREFIX
@@ -184,11 +280,11 @@ text2file(cxobj            *xn,
         else{
             *leafl = 0;
             *leaflname = NULL;
-            (*fn)(f, "%*s\n", PRETTYPRINT_INDENT*(level), "]");
+            (*fn)(f, "%*s]\n", PRETTYPRINT_INDENT*(level), "");
         }
     }
-    xc = NULL;     /* count children (elements and bodies, not attributes) */
-    while ((xc = xml_child_each(xn, xc, -1)) != NULL)
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, -1)) != NULL)
         if (xml_type(xc) == CX_ELMNT || xml_type(xc) == CX_BODY)
             children++;
     if (children == 0){ /* If no children print line */
@@ -248,19 +344,19 @@ text2file(cxobj            *xn,
         (*fn)(f, " {\n");
     else
         (*fn)(f, " ");
-    xc = NULL;
-    while ((xc = xml_child_each(xn, xc, -1)) != NULL){
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, -1)) != NULL) {
         if (xml_type(xc) == CX_ELMNT || xml_type(xc) == CX_BODY){
             if (yn && yang_key_match(yn, xml_name(xc), NULL))
                 continue; /* Skip keys, already printed */
-            if (text2file(xc, fn, f, level+1, autocliext, leafl, leaflname) < 0)
+            if (text2file(xc, fn, f, level+1, autocliext, wdef, leafl, leaflname) < 0)
                 break;
         }
     }
     /* Stop leaf-list printing (ie []) if no longer leaflist and same name */
     if (yn && yang_keyword_get(yn) != Y_LEAF_LIST && *leafl != 0){
         *leafl = 0;
-        (*fn)(f, "%*s\n", PRETTYPRINT_INDENT*(level+1), "]");
+        (*fn)(f, "%*s]\n", PRETTYPRINT_INDENT*(level+1), "");
     }
     if (!tleaf(xn))
         (*fn)(f, "%*s}\n", PRETTYPRINT_INDENT*level, "");
@@ -305,28 +401,30 @@ get_prefix(yang_stmt *yn)
  * @param[in]     level    Print PRETTYPRINT_INDENT spaces per level in front of each line
  * @param[in]     prefix   Add string to beginning of each line (or NULL)
  * @param[in]     autocliext How to handle autocli extensions: 0: ignore 1: follow
+ * @param[in]     wdef     With-defaults parameter
  * @param[in,out] leafl    Leaflist state for keeping track of when [] ends
- * @param[in,out] leaflname Leaflist state for [] 
+ * @param[in,out] leaflname Leaflist state for []
  * @retval        0        OK
  * @retval       -1        Error
  * leaflist state:
  * 0: No leaflist
  * 1: In leaflist
  * @see text2file but to file (faster)
+ * @see xml2cbuf_recurse
  */
 static int
-text2cbuf(cbuf  *cb,
-          cxobj *xn,
-          int    level,
-          char   *prepend,
-          int    autocliext,
-          int   *leafl,
-          char **leaflname)
+text2cbuf(cbuf             *cb,
+          cxobj            *xn,
+          int               level,
+          char             *prepend,
+          int               autocliext,
+          withdefaults_type wdef,
+          int              *leafl,
+          char            **leaflname)
 {
     int        retval = -1;
     cxobj     *xc = NULL;
     int        children=0;
-    int        exist = 0;
     yang_stmt *yn;
     char      *value;
     cg_var    *cvi;
@@ -334,6 +432,8 @@ text2cbuf(cbuf  *cb,
     cbuf      *cbb = NULL;
     int        level1;
     char      *prefix = NULL;
+    int        ix;
+    int        ret;
 
     if (xn == NULL || cb == NULL){
         clixon_err(OE_XML, EINVAL, "xn or cb is NULL");
@@ -343,10 +443,15 @@ text2cbuf(cbuf  *cb,
     if (prepend)
         level1 -= strlen(prepend);
     if ((yn = xml_spec(xn)) != NULL){
+        if ((ret = text_wdef(xn, yn, wdef)) < 0)
+            goto done;
+        if (ret == 0)
+            goto ok;
         if (autocliext){
-            if (yang_extension_value(yn, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
+            ret = 0;
+            if (yang_extension_value(yn, "hide-show", CLIXON_AUTOCLI_NS, &ret, NULL) < 0)
                 goto done;
-            if (exist)
+            if (ret)
                 goto ok;
         }
 #ifndef TEXT_SYNTAX_NOPREFIX
@@ -370,8 +475,8 @@ text2cbuf(cbuf  *cb,
             cprintf(cb, "%*s\n", level1, "]");
         }
     }
-    xc = NULL;     /* count children (elements and bodies, not attributes) */
-    while ((xc = xml_child_each(xn, xc, -1)) != NULL)
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, -1)) != NULL)
         if (xml_type(xc) == CX_ELMNT || xml_type(xc) == CX_BODY)
             children++;
     if (children == 0){ /* If no children print line */
@@ -436,12 +541,12 @@ text2cbuf(cbuf  *cb,
         cprintf(cb, " {\n");
     else
         cprintf(cb, " ");
-    xc = NULL;
-    while ((xc = xml_child_each(xn, xc, -1)) != NULL){
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, -1)) != NULL) {
         if (xml_type(xc) == CX_ELMNT || xml_type(xc) == CX_BODY){
             if (yn && yang_key_match(yn, xml_name(xc), NULL))
                 continue; /* Skip keys, already printed */
-            if (text2cbuf(cb, xc, level+1, prepend, autocliext, leafl, leaflname) < 0)
+            if (text2cbuf(cb, xc, level+1, prepend, autocliext, wdef, leafl, leaflname) < 0)
                 break;
         }
     }
@@ -471,7 +576,7 @@ text2cbuf(cbuf  *cb,
  * @param[in]  xn       XML object to print
  * @param[in]  level    Print PRETTYPRINT_INDENT spaces per level in front of each line
  * @param[in]  fn       File print function (if NULL, use fprintf)
- * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children, 
+ * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children,
  * @param[in]  autocliext How to handle autocli extensions: 0: ignore 1: follow
  * @retval     0        OK
  * @retval    -1        Error
@@ -488,17 +593,18 @@ clixon_text2file(FILE             *f,
     cxobj *xc;
     int    leafl = 0;
     char  *leaflname = NULL;
+    int    ix;
 
     if (fn == NULL)
         fn = fprintf;
     if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL)
-            if (text2file(xc, fn, f, level, autocliext, &leafl, &leaflname) < 0)
+        ix = 0;
+        while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL)
+            if (text2file(xc, fn, f, level, autocliext, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                 goto done;
     }
     else {
-        if (text2file(xn, fn, f, level, autocliext, &leafl, &leaflname) < 0)
+        if (text2file(xn, fn, f, level, autocliext, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
             goto done;
     }
     retval = 0;
@@ -511,7 +617,7 @@ clixon_text2file(FILE             *f,
  * @param[out] cb      Cligen buffer to write to
  * @param[in]  xn       XML object to print
  * @param[in]  level    Print PRETTYPRINT_INDENT spaces per level in front of each line
- * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children, 
+ * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children,
  * @param[in]  autocliext How to handle autocli extensions: 0: ignore 1: follow
  * @retval     0        OK
  * @retval    -1        Error
@@ -527,15 +633,16 @@ clixon_text2cbuf(cbuf             *cb,
     cxobj *xc;
     int    leafl = 0;
     char  *leaflname = NULL;
+    int    ix;
 
     if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL)
-            if (text2cbuf(cb, xc, level, NULL, autocliext, &leafl, &leaflname) < 0)
+        ix = 0;
+        while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL)
+            if (text2cbuf(cb, xc, level, NULL, autocliext, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                 goto done;
     }
     else {
-        if (text2cbuf(cb, xn, level, NULL, autocliext, &leafl, &leaflname) < 0)
+        if (text2cbuf(cb, xn, level, NULL, autocliext, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
             goto done;
     }
     retval = 0;
@@ -576,7 +683,7 @@ text_diff_keys(cbuf      *cb,
  * @param[in]  x1c     Start of sublist in second XML tree
  * @param[in]  yc      Yang of x0c/x1c
  * @param[in]  level   How many spaces to insert before each line
- * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children, 
+ * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children,
  * @retval     0       Ok
  * @retval    -1       Error
  * @see xml_diff_ordered_by_user
@@ -588,6 +695,8 @@ text_diff2cbuf_ordered_by_user(cbuf      *cb,
                                cxobj     *x1,
                                cxobj     *x0c,
                                cxobj     *x1c,
+                               int        ix0c,
+                               int        ix1c,
                                yang_stmt *yc,
                                int        level,
                                int        skiptop)
@@ -595,17 +704,22 @@ text_diff2cbuf_ordered_by_user(cbuf      *cb,
     int    retval = 1;
     cxobj *xi;
     cxobj *xj;
+    int    ixi;
+    int    ixj;
 
     xj = x1c;
+    ixj = ix1c;
     do {
         xml_flag_set(xj, XML_FLAG_ADD);
-    } while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
+    } while ((xj = xml_child_iter(x1, &ixj, CX_ELMNT)) != NULL &&
              xml_spec(xj) == yc);
     /* If in both sets, unmark add/del */
     xi = x0c;
+    ixi = ix0c;
     do {
         xml_flag_set(xi, XML_FLAG_DEL);
         xj = x1c;
+        ixj = ix1c;
         do {
             if (xml_flag(xj, XML_FLAG_ADD) &&
                 xml_cmp(xi, xj, 0, 0, NULL) == 0){
@@ -617,10 +731,10 @@ text_diff2cbuf_ordered_by_user(cbuf      *cb,
                 break;
             }
         }
-        while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
+        while ((xj = xml_child_iter(x1, &ixj, CX_ELMNT)) != NULL &&
                xml_spec(xj) == yc);
     }
-    while ((xi = xml_child_each(x0, xi, CX_ELMNT)) != NULL &&
+    while ((xi = xml_child_iter(x0, &ixi, CX_ELMNT)) != NULL &&
            xml_spec(xi) == yc);
 
     retval = 0;
@@ -630,17 +744,19 @@ text_diff2cbuf_ordered_by_user(cbuf      *cb,
 
 /*! Print TEXT diff of two cxobj trees into a cbuf
  *
- * YANG dependent
+ * YANG dependent,
+ * Skip objects marked with XML_FLAG_DENY
  * @param[out] cb      CLIgen buffer
  * @param[in]  x0      First XML tree
  * @param[in]  x1      Second XML tree
  * @param[in]  level   How many spaces to insert before each line
- * @param[in]  skiptop  0: Include top object 1: Skip top-object, only children, 
+ * @param[in]  skiptop 0: Include top object 1: Skip top-object, only children,
+
  * @retval     0       OK
  * @retval    -1       Error
  * @cod
  *    cbuf *cb = cbuf_new();
- *    if (clixon_text_diff2cbuf(cb, 0, x0, x1) < 0)
+ *    if (clixon_text_diff2cbuf(cb, 0, x0, x1, 0) < 0)
  *       err();
  * @endcode
  * @see clixon_xml_diff2cbuf
@@ -660,11 +776,11 @@ text_diff2cbuf_ordered_by_user(cbuf      *cb,
  * @see xml_diff       Diff sets
  */
 static int
-text_diff2cbuf(cbuf  *cb,
-               cxobj *x0,
-               cxobj *x1,
-               int    level,
-               int    skiptop)
+text_diff2cbuf(cbuf             *cb,
+               cxobj            *x0,
+               cxobj            *x1,
+               int               level,
+               int               skiptop)
 {
     int        retval = -1;
     cxobj     *x0c = NULL; /* x0 child */
@@ -683,6 +799,10 @@ text_diff2cbuf(cbuf  *cb,
     cxobj     *xi;
     cxobj     *xj;
     int        extflag;
+    int        ix0c;
+    int        ix1c;
+    int        ixi;
+    int        ixj;
 
     level1 = level*PRETTYPRINT_INDENT;
     if ((y0 = xml_spec(x0)) != NULL){
@@ -691,13 +811,22 @@ text_diff2cbuf(cbuf  *cb,
 #endif
     }
     /* Traverse x0 and x1 in lock-step */
-    x0c = x1c = NULL;
-    x0c = xml_child_each(x0, x0c, CX_ELMNT);
-    x1c = xml_child_each(x1, x1c, CX_ELMNT);
+    ix0c = ix1c = 0;
+    x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
+    x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
     for (;;) {
         /* Check if one or both subtrees are NULL */
         if (x0c == NULL && x1c == NULL)
             goto ok;
+        /* Skip if marked as DENY */
+        if (x0c && xml_flag(x0c, XML_FLAG_DENY) != 0){
+            x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
+            continue;
+        }
+        else if (x1c && xml_flag(x1c, XML_FLAG_DENY) != 0){
+            x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
+            continue;
+        }
         y0c = NULL;
         y1c = NULL;
         /* If cl:ignore-compare extension, skip */
@@ -705,7 +834,7 @@ text_diff2cbuf(cbuf  *cb,
             if (yang_extension_value(y0c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
                 goto done;
             if (extflag){ /* skip */
-                x0c = xml_child_each(x0, x0c, CX_ELMNT);
+                x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
                 continue;
             }
         }
@@ -713,7 +842,7 @@ text_diff2cbuf(cbuf  *cb,
             if (yang_extension_value(y1c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
                 goto done;
             if (extflag){ /* skip */
-                x1c = xml_child_each(x1, x1c, CX_ELMNT);
+                x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
                 continue;
             }
         }
@@ -727,9 +856,9 @@ text_diff2cbuf(cbuf  *cb,
                 cprintf(cb, " {\n");
                 nr++;
             }
-            if (text2cbuf(cb, x1c, level+1, "+", 0, &leafl, &leaflname) < 0)
+            if (text2cbuf(cb, x1c, level+1, "+", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                 goto done;
-            x1c = xml_child_each(x1, x1c, CX_ELMNT);
+            x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
             continue;
         }
         else if (x1c == NULL){
@@ -742,9 +871,9 @@ text_diff2cbuf(cbuf  *cb,
                 cprintf(cb, "{\n");
                 nr++;
             }
-            if (text2cbuf(cb, x0c, level+1, "-", 0, &leafl, &leaflname) < 0)
+            if (text2cbuf(cb, x0c, level+1, "-", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                 goto done;
-            x0c = xml_child_each(x0, x0c, CX_ELMNT);
+            x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
             continue;
         }
         /* Both x0c and x1c exists, check if they are yang-equal. */
@@ -752,13 +881,14 @@ text_diff2cbuf(cbuf  *cb,
         b0 = xml_body(x0c);
         b1 = xml_body(x1c);
         if (eq && y0c && y1c && y0c == y1c && yang_find(y0c, Y_ORDERED_BY, "user")){
-            if (text_diff2cbuf_ordered_by_user(cb, x0, x1, x0c, x1c, y0c,
+            if (text_diff2cbuf_ordered_by_user(cb, x0, x1, x0c, x1c, ix0c, ix1c, y0c,
                                                level, skiptop) < 0)
                 goto done;
-            /* Add all in x0 marked as DELETE in x0vec 
+            /* Add all in x0 marked as DELETE in x0vec
              * Flags can remain: XXX should apply to all
              */
             xi = x0c;
+            ixi = ix0c;
             do {
                 if (xml_flag(xi, XML_FLAG_DEL)){
                     xml_flag_reset(xi, XML_FLAG_DEL);
@@ -771,16 +901,18 @@ text_diff2cbuf(cbuf  *cb,
                         cprintf(cb, " {\n");
                         nr++;
                     }
-                    if (text2cbuf(cb, xi, level+1, "-", 0, &leafl, &leaflname) < 0)
+                    if (text2cbuf(cb, xi, level+1, "-", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                         goto done;
                 }
             }
-            while ((xi = xml_child_each(x0, xi, CX_ELMNT)) != NULL &&
+            while ((xi = xml_child_iter(x0, &ixi, CX_ELMNT)) != NULL &&
                    xml_spec(xi) == y0c);
             x0c = xi;
+            ix0c = ixi;
 
             /* Add all in x1 marked as ADD in x1vec */
             xj = x1c;
+            ixj = ix1c;
             do {
                 if (xml_flag(xj, XML_FLAG_ADD)){
                     xml_flag_reset(xj, XML_FLAG_ADD);
@@ -793,13 +925,14 @@ text_diff2cbuf(cbuf  *cb,
                         cprintf(cb, " {\n");
                         nr++;
                     }
-                    if (text2cbuf(cb, xj, level+1, "+", 0, &leafl, &leaflname) < 0)
+                    if (text2cbuf(cb, xj, level+1, "+", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                         goto done;
                 }
             }
-            while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
+            while ((xj = xml_child_iter(x1, &ixj, CX_ELMNT)) != NULL &&
                    xml_spec(xj) == y1c);
             x1c = xj;
+            ix1c = ixj;
             continue;
         }
         else if (eq < 0){
@@ -812,9 +945,9 @@ text_diff2cbuf(cbuf  *cb,
                 cprintf(cb, " {\n");
                 nr++;
             }
-            if (text2cbuf(cb, x0c, level+1, "-", 0, &leafl, &leaflname) < 0)
+            if (text2cbuf(cb, x0c, level+1, "-", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                 goto done;
-            x0c = xml_child_each(x0, x0c, CX_ELMNT);
+            x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
             continue;
         }
         else if (eq > 0){
@@ -827,9 +960,9 @@ text_diff2cbuf(cbuf  *cb,
                 cprintf(cb, " {\n");
                 nr++;
             }
-            if (text2cbuf(cb, x1c, level+1, "+", 0, &leafl, &leaflname) < 0)
+            if (text2cbuf(cb, x1c, level+1, "+", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                 goto done;
-            x1c = xml_child_each(x1, x1c, CX_ELMNT);
+            x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
             continue;
         }
         else{ /* equal */
@@ -841,9 +974,9 @@ text_diff2cbuf(cbuf  *cb,
                     cprintf(cb, "%s {\n", xml_name(x0));
                     nr++;
                 }
-                if (text2cbuf(cb, x0c, level+1, "-", 0, &leafl, &leaflname) < 0)
+                if (text2cbuf(cb, x0c, level+1, "-", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                     goto done;
-                if (text2cbuf(cb, x1c, level+1, "+", 0, &leafl, &leaflname) < 0)
+                if (text2cbuf(cb, x1c, level+1, "+", 0, WITHDEFAULTS_EXPLICIT, &leafl, &leaflname) < 0)
                     goto done;
             }
             else if (y0c && yang_keyword_get(y0c) == Y_LEAF){
@@ -883,8 +1016,8 @@ text_diff2cbuf(cbuf  *cb,
                 goto done;
         }
         /* Get next */
-        x0c = xml_child_each(x0, x0c, CX_ELMNT);
-        x1c = xml_child_each(x1, x1c, CX_ELMNT);
+        x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
+        x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
     } /* for */
  ok:
     if (nr)
@@ -941,12 +1074,13 @@ text_populate_list(cxobj *xn)
     cvec      *cvk; /* vector of index keys */
     cg_var    *cvi = NULL;
     char      *namei;
+    int        ix;
 
     if ((yn = xml_spec(xn)) == NULL)
         goto ok;
     if (yang_keyword_get(yn) == Y_LIST){
         cvk = yang_cvec_get(yn);
-        /* Loop over bodies and keys and create key leafs 
+        /* Loop over bodies and keys and create key leafs
          */
         cvi = NULL;
         xb = NULL;
@@ -970,8 +1104,8 @@ text_populate_list(cxobj *xn)
         if (xml_sort(xn) < 0)
             goto done;
     }
-    xc = NULL;
-    while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         if (text_populate_list(xc) < 0)
             goto done;
     }
@@ -988,7 +1122,7 @@ text_populate_list(cxobj *xn)
  * @param[in]  yb     How to bind yang to XML top-level when parsing (if rfc7951)
  * @param[in]  yspec  Yang specification (if rfc 7951)
  * @param[out] xt     XML top of tree typically w/o children on entry (but created)
- * @param[out] xerr   Reason for invalid returned as netconf err msg 
+ * @param[out] xerr   Reason for invalid returned as netconf err msg
  * @retval     1      OK and valid
  * @retval     0      Invalid (only if yang spec)
  * @retval    -1      Error
@@ -996,21 +1130,26 @@ text_populate_list(cxobj *xn)
  * @note Parsing requires YANG, which means yb must be YB_MODULE/_NEXT
  */
 static int
-_text_syntax_parse(char      *str,
-                   yang_bind  yb,
-                   yang_stmt *yspec,
-                   cxobj     *xt,
-                   cxobj    **xerr)
+_text_syntax_parse(const char *str,
+                   yang_bind   yb,
+                   yang_stmt  *yspec,
+                   cxobj      *xt,
+                   cxobj     **xerr)
 {
     int                     retval = -1;
     clixon_text_syntax_yacc ts = {0,};
-    int                     ret;
     cxobj                  *x;
     cbuf                   *cberr = NULL;
     int                     failed = 0; /* yang assignment */
     cxobj                  *xc;
+    int                     ix;
+    int                     ixc;
+    int                     ret;
 
-    clixon_debug(CLIXON_DBG_PARSE, "%s", str);
+    if (clixon_debug_get() & CLIXON_DBG_DETAIL)
+        clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_DETAIL, "%s", str);
+    else
+        clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_TRUNC, "%s", str);
     if (yb != YB_MODULE && yb != YB_MODULE_NEXT){
         clixon_err(OE_YANG, EINVAL, "yb must be YB_MODULE or YB_MODULE_NEXT");
         return -1;
@@ -1027,14 +1166,13 @@ _text_syntax_parse(char      *str,
             clixon_err(OE_JSON, 0, "TEXT SYNTAX parser error with no error code (should not happen)");
         goto done;
     }
-
-    x = NULL;
-    while ((x = xml_child_each(ts.ts_xtop, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(ts.ts_xtop, &ix, CX_ELMNT)) != NULL) {
         /* Populate, ie associate xml nodes with yang specs
          */
         switch (yb){
         case YB_MODULE_NEXT:
-            if ((ret = xml_bind_yang(NULL, x, YB_MODULE, yspec, xerr)) < 0)
+            if ((ret = xml_bind_yang(NULL, x, YB_MODULE, yspec, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
@@ -1043,7 +1181,7 @@ _text_syntax_parse(char      *str,
             /* xt:<top>     nospec
              * x:   <a> <-- populate from modules
              */
-            if ((ret = xml_bind_yang0(NULL, x, YB_MODULE, yspec, xerr)) < 0)
+            if ((ret = xml_bind_yang0(NULL, x, YB_MODULE, yspec, 0, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
@@ -1052,22 +1190,22 @@ _text_syntax_parse(char      *str,
             break;
         } /* switch */
         /* Look for YANG lists nodes and convert bodies to keys */
-        xc = NULL;
-        while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL)
+        ixc = 0;
+        while ((xc = xml_child_iter(x, &ixc, CX_ELMNT)) != NULL)
             if (text_populate_list(xc) < 0)
                 goto done;
     }
     if (failed)
         goto fail;
 
-    /* Sort the complete tree after parsing. Sorting is not really meaningful if Yang 
+    /* Sort the complete tree after parsing. Sorting is not really meaningful if Yang
        not bound */
     if (yb != YB_NONE)
         if (xml_sort_recurse(xt) < 0)
             goto done;
     retval = 1;
  done:
-    clixon_debug(CLIXON_DBG_PARSE, "retval:%d", retval);
+    clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_DETAIL, "retval:%d", retval);
     if (cberr)
         cbuf_free(cberr);
     clixon_text_syntax_parsel_exit(&ts);
@@ -1083,7 +1221,7 @@ _text_syntax_parse(char      *str,
  * @param[in]     yb    How to bind yang to XML top-level when parsing
  * @param[in]     yspec Yang specification, mandatory to make module->xmlns translation
  * @param[in,out] xt    Top object, if not exists, on success it is created with name 'top'
- * @param[out]    xerr  Reason for invalid returned as netconf err msg 
+ * @param[out]    xerr  Reason for invalid returned as netconf err msg
  * @retval        1     OK and valid
  * @retval        0     Invalid (only if yang spec) w xerr set
  * @retval       -1     Error
@@ -1097,11 +1235,11 @@ _text_syntax_parse(char      *str,
  * @see clixon_text_syntax_parse_file   From a file
  */
 int
-clixon_text_syntax_parse_string(char      *str,
-                                yang_bind  yb,
-                                yang_stmt *yspec,
-                                cxobj    **xt,
-                                cxobj    **xerr)
+clixon_text_syntax_parse_string(const char *str,
+                                yang_bind   yb,
+                                yang_stmt  *yspec,
+                                cxobj     **xt,
+                                cxobj     **xerr)
 {
     clixon_debug(CLIXON_DBG_DEFAULT, "");
     if (xt==NULL){
@@ -1115,18 +1253,18 @@ clixon_text_syntax_parse_string(char      *str,
     return _text_syntax_parse(str, yb, yspec, *xt, xerr);
 }
 
-/*! Read a TEXT syntax definition from file and parse it into a parse-tree. 
+/*! Read a TEXT syntax definition from file and parse it into a parse-tree.
  *
  * File will be parsed as follows:
  *   (1) parsed according to TEXT syntax; # Only this check if yspec is NULL
- *   (2) sanity checked wrt yang  
+ *   (2) sanity checked wrt yang
  *   (4) an xml parse tree will be returned
- * 
+ *
  * @param[in]     fp    File descriptor to the TEXT syntax file
  * @param[in]     yb    How to bind yang to XML top-level when parsing
  * @param[in]     yspec Yang specification, or NULL
  * @param[in,out] xt    Pointer to (XML) parse tree. If empty, create.
- * @param[out]    xerr  Reason for invalid returned as netconf err msg 
+ * @param[out]    xerr  Reason for invalid returned as netconf err msg
  * @retval        1     OK and valid
  * @retval        0     Invalid (only if yang spec) w xerr set
  * @retval       -1     Error
@@ -1152,13 +1290,14 @@ clixon_text_syntax_parse_file(FILE      *fp,
                               cxobj    **xerr)
 {
     int       retval = -1;
-    int       ret;
     char     *textbuf = NULL;
     int       textbuflen = BUFLEN; /* start size */
     int       oldtextbuflen;
     char     *ptr;
     char      ch;
     int       len = 0;
+    size_t    sz;
+    int       ret;
 
     if (xt == NULL){
         clixon_err(OE_XML, EINVAL, "xt is NULL");
@@ -1171,13 +1310,11 @@ clixon_text_syntax_parse_file(FILE      *fp,
     memset(textbuf, 0, textbuflen);
     ptr = textbuf;
     while (1){
-        if ((ret = fread(&ch, 1, 1, fp)) < 0){
-            clixon_err(OE_XML, errno, "read");
-            break;
-        }
-        if (ret != 0)
+        sz = fread(&ch, 1, 1, fp);
+        if (sz == 1){
             textbuf[len++] = ch;
-        if (ret == 0){
+        }
+        else if (sz == 0 && feof(fp)){
             if (*xt == NULL)
                 if ((*xt = xml_new(TEXT_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
                     goto done;
@@ -1188,6 +1325,10 @@ clixon_text_syntax_parse_file(FILE      *fp,
                     goto fail;
             }
             break;
+        }
+        else {
+            clixon_err(OE_XML, 0, "fread %lu", sz);
+            goto done;
         }
         if (len >= textbuflen-1){ /* Space: one for the null character */
             oldtextbuflen = textbuflen;

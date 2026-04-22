@@ -120,8 +120,9 @@ xml2output_wdef(cxobj            *x,
     char      *body;
     cxobj     *xc;
     yang_stmt *y;
-    int        ret;
     int        config;
+    int        ix;
+    int        ret;
 
     if ((y = xml_spec(x)) == NULL)
         goto ok;
@@ -136,8 +137,8 @@ xml2output_wdef(cxobj            *x,
             if (yang_find(y, Y_PRESENCE, NULL) == NULL){
                 keep = 0;
                 /* Loop thru children */
-                xc = NULL;
-                while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL) {
+                ix = 0;
+                while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
                     if ((ret = xml2output_wdef(xc, wdef, NULL)) < 0)
                         goto done;
                     if (ret == 1)
@@ -164,12 +165,31 @@ xml2output_wdef(cxobj            *x,
                     keep = 0;
             }
             break;
+        case Y_LEAF_LIST:
+            config = yang_config_ancestor(y);
+            if (xml_flag(x, XML_FLAG_DEFAULT)) {
+                /* RFC 6243: Any value set by the NETCONF server [eg: state-data] that is not the schema
+                   defined default value is also considered explicitly set data.*/
+                if (!config && wdef == WITHDEFAULTS_EXPLICIT)
+                    ;
+                else
+                    keep = 0;
+            }
+            else if (wdef == WITHDEFAULTS_TRIM &&
+                     (cv = yang_cv_get(y)) != NULL &&
+                     (body = xml_body(x)) != NULL){
+                if ((yv = cv2str_dup(cv)) == NULL)
+                    goto done;
+                if (body && strcmp(body, yv) == 0)
+                    keep = 0;
+            }
+            break;
         default:
             break;
         }
         break;
     case WITHDEFAULTS_REPORT_ALL_TAGGED:
-        if (tag && yang_keyword_get(y) == Y_LEAF){
+        if (tag && (yang_keyword_get(y) == Y_LEAF || yang_keyword_get(y) == Y_LEAF_LIST)){
             if (xml_flag(x, XML_FLAG_DEFAULT))
                 *tag = 1;
             else if ((cv = yang_cv_get(y)) != NULL &&
@@ -203,6 +223,7 @@ xml2output_wdef(cxobj            *x,
  * @param[in]   autocliext How to handle autocli extensions: 0: ignore 1: follow
  * @param[in]   wdef       With-defaults parameter, default is WITHDEFAULTS_REPORT_ALL
  * @param[in]   multi      Multi-file split datastore, see CLICON_XMLDB_MULTI
+ * @param[in]   system_only Enable checks for system-only-config extension
  * @retval      0          OK
  * @retval     -1          Error
  * One can use clixon_xml2cbuf to get common code, but using fprintf is
@@ -212,43 +233,55 @@ xml2output_wdef(cxobj            *x,
  * - WITHDEFAULTS_TRIM              - remove defaults + equal value, and no-presence
  * - WITHDEFAULTS_EXPLICIT          - remove defaults and no-presence
  * - WITHDEFAULTS_REPORT_ALL_TAGGED
- * @see xml2cbuf_recurse  same with cbuf
+ * @see xml2cbuf_recurse same with cbuf
  */
 static int
 xml2file_recurse(FILE                *f,
                  cxobj               *x,
                  int                  level,
                  int                  pretty,
-                 char                *prefix,
+                 const char          *prefix,
                  clicon_output_cb    *fn,
                  int                  autocliext,
                  withdefaults_type    wdef,
-                 int                  multi)
+                 int                  multi,
+                 int                  system_only)
 {
-    int           retval = -1;
-    char         *name;
-    char         *namespace;
-    cxobj        *xc;
-    int           hasbody;
-    int           haselement;
-    char         *val;
-    char         *encstr = NULL; /* xml encoded string */
-    int           exist = 0;
-    yang_stmt    *y;
-    int           level1;
-    int           tag = 0;
-    int           ret;
-    int           subfile = 0;   /* File is split into subfile */
-    char         *xpath = NULL;
-    char         *hexstr = NULL;
+    int        retval = -1;
+    char      *name;
+    char      *namespace;
+    cxobj     *xc;
+    int        hasbody;
+    int        haselement;
+    char      *val;
+    char      *encstr = NULL; /* xml encoded string */
+    int        exist;
+    yang_stmt *y;
+    int        level1;
+    int        tag = 0;
+    int        subfile = 0;   /* File is split into subfile */
+    char      *xpath = NULL;
+    char      *hexstr = NULL;
+    int        ix;
+    int        ret;
 
     if (x == NULL)
         goto ok;
+    y = xml_spec(x);
+    /* Check if system-only, then do not write to datastore
+     */
+    if (y != NULL && system_only){
+        exist = 0;
+        if (yang_extension_value(y, "system-only-config", CLIXON_LIB_NS, &exist, NULL) < 0)
+            goto done;
+        if (exist){
+            goto ok;
+        }
+    }
     level1 = level*PRETTYPRINT_INDENT;
-    if (prefix)
-        level1 -= strlen(prefix);
-    if ((y = xml_spec(x)) != NULL){
+    if (y != NULL){
         if (autocliext){
+            exist = 0;
             if (yang_extension_value(y, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
                 goto done;
             if (exist)
@@ -286,12 +319,12 @@ xml2file_recurse(FILE                *f,
             (*fn)(f, " wd:default=\"true\"");
         hasbody = 0;
         haselement = 0;
-        xc = NULL;
         /* print attributes only */
-        while ((xc = xml_child_each(x, xc, -1)) != NULL) {
+        ix = 0;
+        while ((xc = xml_child_iter(x, &ix, -1)) != NULL) {
             switch (xml_type(xc)){
             case CX_ATTR:
-                if (xml2file_recurse(f, xc, level+1, pretty, prefix, fn, autocliext, wdef, multi) < 0)
+                if (xml2file_recurse(f, xc, level+1, pretty, prefix, fn, autocliext, wdef, multi, system_only) < 0)
                     goto done;
                 break;
             case CX_BODY:
@@ -331,8 +364,8 @@ xml2file_recurse(FILE                *f,
                     (*fn)(f, "\n");
                 }
             }
-            xc = NULL;
-            while ((xc = xml_child_each(x, xc, -1)) != NULL) {
+            ix = 0;
+            while ((xc = xml_child_iter(x, &ix, -1)) != NULL) {
                 cxobj *xa = NULL;
                 char  *ns = NULL;
 
@@ -349,7 +382,7 @@ xml2file_recurse(FILE                *f,
                 }
                 if (xml_type(xc) != CX_ATTR && !subfile)
                         if (xml2file_recurse(f, xc, level+1, pretty, prefix,
-                                             fn, autocliext, wdef, multi) <0)
+                                             fn, autocliext, wdef, multi, system_only) <0)
                             goto done;
                 if (xa){
                     if (xml_purge(xa) < 0)
@@ -401,6 +434,7 @@ xml2file_recurse(FILE                *f,
  * @param[in]  autocliext How to handle autocli extensions: 0: ignore 1: follow
  * @param[in]  wdef       With-defaults parameter, default is WITHDEFAULTS_REPORT_ALL
  * @param[in]  multi      Multi-file split datastore, see CLICON_XMLDB_MULTI
+ * @param[in]  system_only Enable checks for system-only-config extension
  * @retval     0          OK
  * @retval    -1          Error
  * @see clixon_xml2cbuf print to a cbuf string
@@ -412,26 +446,28 @@ clixon_xml2file1(FILE                *f,
                  cxobj               *xn,
                  int                  level,
                  int                  pretty,
-                 char                *prefix,
+                 const char          *prefix,
                  clicon_output_cb    *fn,
                  int                  skiptop,
                  int                  autocliext,
                  withdefaults_type    wdef,
-                 int                  multi)
+                 int                  multi,
+                 int                  system_only)
 {
-    int   retval = 1;
+    int    retval = 1;
     cxobj *xc;
+    int    ix;
 
     if (fn == NULL)
         fn = fprintf;
     if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL)
-            if (xml2file_recurse(f, xc, level, pretty, prefix, fn, autocliext, wdef, multi) < 0)
+        ix = 0;
+        while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL)
+            if (xml2file_recurse(f, xc, level, pretty, prefix, fn, autocliext, wdef, multi, system_only) < 0)
                 goto done;
     }
     else {
-        if (xml2file_recurse(f, xn, level, pretty, prefix, fn, autocliext, wdef, multi) < 0)
+        if (xml2file_recurse(f, xn, level, pretty, prefix, fn, autocliext, wdef, multi, system_only) < 0)
             goto done;
     }
     retval = 0;
@@ -462,12 +498,12 @@ clixon_xml2file(FILE             *f,
                 cxobj            *xn,
                 int               level,
                 int               pretty,
-                char             *prefix,
+                const char       *prefix,
                 clicon_output_cb *fn,
                 int               skiptop,
                 int               autocliext)
 {
-    return clixon_xml2file1(f, xn, level, pretty, prefix, fn, skiptop, autocliext, 0, 0);
+    return clixon_xml2file1(f, xn, level, pretty, prefix, fn, skiptop, autocliext, 0, 0, 0);
 }
 
 /*! Print an XML tree structure to an output stream
@@ -482,7 +518,41 @@ int
 xml_print(FILE  *f,
           cxobj *x)
 {
-    return xml2file_recurse(f, x, 0, 1, NULL, fprintf, 0, WITHDEFAULTS_REPORT_ALL, 0);
+    return xml2file_recurse(f, x, 0, 1, NULL, fprintf, 0, WITHDEFAULTS_REPORT_ALL, 0, 0);
+}
+
+/*! Print one-level XML tree
+ *
+ * Special pretty-print one-level XML tree for very large trees
+ * @param[in]  f   File to print to.
+ * @param[in]  xd  XML node to print
+ */
+int
+xml_print1(FILE  *f,
+           cxobj *xn)
+{
+    cxobj *xc;
+    int    ix;
+
+    fprintf(f, "<%s>\n", xml_name(xn));
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, -1)) != NULL) {
+        switch(xml_type(xc)){
+        case CX_BODY:
+            fprintf(stderr, "   %s\n", xml_value(xc));
+            break;
+        case CX_ATTR:
+            fprintf(stderr, "   %s=\"%s\"\n", xml_name(xc), xml_value(xc));
+            break;
+        case CX_ELMNT:
+            fprintf(f, "   <%s/>\n", xml_name(xc));
+            break;
+        default:
+            break;
+        }
+    }
+    fprintf(f, "</%s>\n", xml_name(xn));
+    return 0;
 }
 
 /*! Dump cxobj structure with pointers and flags for debugging, internal function
@@ -493,6 +563,7 @@ xml_dump1(FILE  *f,
           int    indent)
 {
     cxobj *xc;
+    int    ix;
 
     if (xml_type(x) != CX_ELMNT)
         return 0;
@@ -507,11 +578,17 @@ xml_dump1(FILE  *f,
         fprintf(f, " delete");
     if (xml_flag(x, XML_FLAG_CHANGE))
         fprintf(f, " change");
+    if (xml_flag(x, XML_FLAG_NONE))
+        fprintf(f, " none");
     if (xml_flag(x, XML_FLAG_MARK))
         fprintf(f, " mark");
+    if (xml_flag(x, XML_FLAG_DENY))
+        fprintf(f, " deny");
+    if (xml_flag(x, XML_FLAG_CACHE_DIRTY))
+        fprintf(f, " cache-dirty");
     fprintf(f, "\n");
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, -1)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, -1)) != NULL) {
         xml_dump1(f, xc, indent+1);
     }
     return 0;
@@ -530,7 +607,7 @@ xml_dump(FILE  *f,
     return xml_dump1(f, x, 0);
 }
 
-/*! Internal: print  XML tree structure to a cligen buffer and encode chars "<>&"
+/*! Internal: print XML tree structure to a cligen buffer and encode chars "<>&"
  *
  * @param[in,out] cb       Cligen buffer to write to
  * @param[in]     xn       Clixon xml tree
@@ -538,6 +615,7 @@ xml_dump(FILE  *f,
  * @param[in]     pretty   Insert \n and spaces to make the xml more readable.
  * @param[in]     prefix   Add string to beginning of each line (if pretty)
  * @param[in]     depth    Limit levels of child resources: -1 is all, 0 is none, 1 is node itself
+ * @param[in]     cli_aware How to handle autocli extensions: 0: ignore 1: follow
  * @param[in]     wdef     With-defaults parameter, default is WITHDEFAULTS_REPORT_ALL
  * @retval        0        OK
  * @retval       -1        Error
@@ -553,8 +631,9 @@ xml2cbuf_recurse(cbuf             *cb,
                  cxobj            *x,
                  int               level,
                  int               pretty,
-                 char             *prefix,
+                 const char       *prefix,
                  int32_t           depth,
+                 int               cli_aware,
                  withdefaults_type wdef)
 {
     int        retval = -1;
@@ -567,11 +646,19 @@ xml2cbuf_recurse(cbuf             *cb,
     int        level1;
     yang_stmt *y;
     int        tag = 0;
+    int        ix;
     int        ret;
 
     if (depth == 0)
         goto ok;
     if ((y = xml_spec(x)) != NULL){
+        if (cli_aware){
+            int exist = 0;
+            if (yang_extension_value(y, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
+                goto done;
+            if (exist)
+                goto ok;
+        }
         /* with-defaults: if object should be printed or not */
         if ((ret = xml2output_wdef(x, wdef, &tag)) < 0)
             goto done;
@@ -579,8 +666,6 @@ xml2cbuf_recurse(cbuf             *cb,
             goto ok;
     }
     level1 = level*PRETTYPRINT_INDENT;
-    if (prefix)
-        level1 -= strlen(prefix);
     name = xml_name(x);
     namespace = xml_prefix(x);
     switch(xml_type(x)){
@@ -615,12 +700,12 @@ xml2cbuf_recurse(cbuf             *cb,
             cbuf_append_str(cb, " wd:default=\"true\"");
         hasbody = 0;
         haselement = 0;
-        xc = NULL;
         /* print attributes only */
-        while ((xc = xml_child_each(x, xc, -1)) != NULL)
+        ix = 0;
+        while ((xc = xml_child_iter(x, &ix, -1)) != NULL)
             switch (xml_type(xc)){
             case CX_ATTR:
-                if (xml2cbuf_recurse(cb, xc, level+1, pretty, prefix, -1, wdef) < 0)
+                if (xml2cbuf_recurse(cb, xc, level+1, pretty, prefix, -1, cli_aware, wdef) < 0)
                     goto done;
                 break;
             case CX_BODY:
@@ -639,8 +724,8 @@ xml2cbuf_recurse(cbuf             *cb,
             cbuf_append_str(cb, ">");
             if (pretty && hasbody == 0)
                 cbuf_append_str(cb, "\n");
-            xc = NULL;
-            while ((xc = xml_child_each(x, xc, -1)) != NULL)
+            ix = 0;
+            while ((xc = xml_child_iter(x, &ix, -1)) != NULL)
                 if (xml_type(xc) != CX_ATTR){
                     cxobj *xa = NULL;
                     char  *ns = NULL;
@@ -657,7 +742,7 @@ xml2cbuf_recurse(cbuf             *cb,
                             xa = xml_find_type(xc, IETF_NETCONF_WITH_DEFAULTS_ATTR_PREFIX, IETF_NETCONF_WITH_DEFAULTS_ATTR_NAMESPACE, CX_ATTR);
                         }
                     }
-                    if (xml2cbuf_recurse(cb, xc, level+1, pretty, prefix, depth-1, wdef) < 0)
+                    if (xml2cbuf_recurse(cb, xc, level+1, pretty, prefix, depth-1, cli_aware, wdef) < 0)
                         goto done;
                     if (xa){
                         if (xml_purge(xa) < 0)
@@ -689,7 +774,7 @@ xml2cbuf_recurse(cbuf             *cb,
     return retval;
 }
 
-/*! Print an XML tree structure to a cligen buffer and encode chars "<>&" 
+/*! Print an XML tree structure to a cligen buffer and encode chars "<>&"
  *
  * Extended version with with-defaults
  * @param[in,out] cb      Cligen buffer to write to
@@ -699,6 +784,7 @@ xml2cbuf_recurse(cbuf             *cb,
  * @param[in]     prefix  Add string to beginning of each line (or NULL) (if pretty)
  * @param[in]     depth   Limit levels of child resources: -1: all, 0: none, 1: node itself
  * @param[in]     skiptop 0: Include top object 1: Skip top-object, only children,
+ * @param[in]     cli_aware How to handle autocli extensions: 0: ignore 1: follow
  * @param[in]     wdef    With-defaults parameter, default is WITHDEFAULTS_REPORT_ALL
  * @retval        0       OK
  * @retval       -1       Error
@@ -713,26 +799,28 @@ xml2cbuf_recurse(cbuf             *cb,
  * @see  clixon_xml2file  to file, which is faster
  */
 int
-clixon_xml2cbuf1(cbuf                *cb,
-                 cxobj               *xn,
-                 int                  level,
-                 int                  pretty,
-                 char                *prefix,
-                 int32_t              depth,
-                 int                  skiptop,
-                 withdefaults_type    wdef)
+clixon_xml2cbuf1(cbuf             *cb,
+                 cxobj            *xn,
+                 int               level,
+                 int               pretty,
+                 const char       *prefix,
+                 int32_t           depth,
+                 int               skiptop,
+                 int               cli_aware,
+                 withdefaults_type wdef)
 {
     int    retval = -1;
     cxobj *xc;
+    int    ix;
 
     if (skiptop){
-        xc = NULL;
-        while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL)
-            if (xml2cbuf_recurse(cb, xc, level, pretty, prefix, depth, wdef) < 0)
+        ix = 0;
+        while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL)
+            if (xml2cbuf_recurse(cb, xc, level, pretty, prefix, depth, cli_aware, wdef) < 0)
                 goto done;
     }
     else {
-        if (xml2cbuf_recurse(cb, xn, level, pretty, prefix, depth, wdef) < 0)
+        if (xml2cbuf_recurse(cb, xn, level, pretty, prefix, depth, cli_aware, wdef) < 0)
             goto done;
     }
     retval = 0;
@@ -743,7 +831,7 @@ clixon_xml2cbuf1(cbuf                *cb,
 /*! Print an XML tree structure to a cligen buffer and encode chars "<>&"
  *
  * @param[in,out] cb      Cligen buffer to write to
- * @param[in]     xn      Top-level xml object
+ * @Param[in]     xn      Top-level xml object
  * @param[in]     level   Indentation level for pretty
  * @param[in]     pretty  Insert \n and spaces to make the xml more readable.
  * @param[in]     prefix  Add string to beginning of each line (or NULL) (if pretty)
@@ -762,17 +850,6 @@ clixon_xml2cbuf1(cbuf                *cb,
  * @see  clixon_xml2file  to file, which is faster
  * @see  clixon_xml2cbuf1 for extended version with wdef
  */
-int
-clixon_xml2cbuf(cbuf   *cb,
-                cxobj  *xn,
-                int     level,
-                int     pretty,
-                char   *prefix,
-                int32_t depth,
-                int     skiptop)
-{
-    return clixon_xml2cbuf1(cb, xn, level, pretty, prefix, depth, skiptop, 0);
-}
 
 /*! Print actual xml tree datastructures (not xml), mainly for debugging
  *
@@ -787,6 +864,7 @@ xmltree2cbuf(cbuf  *cb,
 {
     cxobj *xc;
     int    i;
+    int    ix;
 
     for (i=0; i<level*PRETTYPRINT_INDENT; i++)
         cprintf(cb, " ");
@@ -803,8 +881,8 @@ xmltree2cbuf(cbuf  *cb,
     if (xml_child_nr(x))
         cprintf(cb, " {");
     cprintf(cb, "\n");
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, -1)) != NULL)
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, -1)) != NULL)
         xmltree2cbuf(cb, xc, level+1);
     if (xml_child_nr(x)){
         for (i=0; i<level*PRETTYPRINT_INDENT; i++)
@@ -820,6 +898,7 @@ xmltree2cbuf(cbuf  *cb,
 /*! Common internal xml parsing function string to parse-tree
  *
  * Given a string containing XML, parse into existing XML tree and return
+ * @param[in]     h     Clixon handle sometimes NULL
  * @param[in]     str   Pointer to string containing XML definition.
  * @param[in]     yb    How to bind yang to XML top-level when parsing
  * @param[in]     yspec Yang specification (only if bind is TOP or CONFIG)
@@ -844,20 +923,24 @@ xmltree2cbuf(cbuf  *cb,
  * @note yang-binding over schema mount-points do not work, you need to make a separate bind call
  */
 static int
-_xml_parse(const char *str,
-           yang_bind   yb,
-           yang_stmt  *yspec,
-           cxobj      *xt,
-           cxobj     **xerr)
+_xml_parse(clixon_handle h,
+           const char   *str,
+           yang_bind     yb,
+           yang_stmt    *yspec,
+           cxobj        *xt,
+           cxobj       **xerr)
 {
     int             retval = -1;
     clixon_xml_yacc xy = {0,};
     cxobj          *x;
-    int             ret;
     int             failed = 0; /* yang assignment */
     int             i;
+    int             ret;
 
-    clixon_debug(CLIXON_DBG_PARSE, "%s", str);
+    if (clixon_debug_get() & CLIXON_DBG_DETAIL)
+        clixon_debug(CLIXON_DBG_PARSE | CLIXON_DBG_DETAIL, "%s", str);
+    else
+        clixon_debug(CLIXON_DBG_PARSE & CLIXON_DBG_TRUNC, "%s", str);
     if (strlen(str) == 0){
         return 1; /* OK */
     }
@@ -871,7 +954,6 @@ _xml_parse(const char *str,
     }
     xy.xy_xtop = xt;
     xy.xy_xparent = xt;
-    xy.xy_yspec = yspec;
     if (clixon_xml_parsel_init(&xy) < 0)
         goto done;
     if (clixon_xml_parseparse(&xy) != 0)  /* yacc returns 1 on error */
@@ -895,13 +977,13 @@ _xml_parse(const char *str,
             /* xt:n         Has spec
              * x:   <a> <-- populate from parent
              */
-            if ((ret = xml_bind_yang0(NULL, x, YB_PARENT, NULL, xerr)) < 0)
+            if ((ret = xml_bind_yang0(h, x, YB_PARENT, NULL, 0, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
             break;
         case YB_MODULE_NEXT:
-            if ((ret = xml_bind_yang(NULL, x, YB_MODULE, yspec, xerr)) < 0)
+            if ((ret = xml_bind_yang(h, x, YB_MODULE, yspec, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
@@ -910,13 +992,13 @@ _xml_parse(const char *str,
             /* xt:<top>     nospec
              * x:   <a> <-- populate from modules
              */
-            if ((ret = xml_bind_yang0(NULL, x, YB_MODULE, yspec, xerr)) < 0)
+            if ((ret = xml_bind_yang0(h, x, YB_MODULE, yspec, 0, 0, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
             break;
         case YB_RPC:
-            if ((ret = xml_bind_yang_rpc(NULL, x, yspec, xerr)) < 0)
+            if ((ret = xml_bind_yang_rpc(h, x, yspec, xerr)) < 0)
                 goto done;
             if (ret == 0){ /* Add message-id */
                 if (*xerr && clixon_xml_attr_copy(x, *xerr, "message-id") < 0)
@@ -935,7 +1017,7 @@ _xml_parse(const char *str,
             goto done;
     retval = 1;
  done:
-    clixon_debug(CLIXON_DBG_PARSE, "retval:%d", retval);
+    clixon_debug(CLIXON_DBG_PARSE | CLIXON_DBG_DETAIL, "retval:%d", retval);
     clixon_xml_parsel_exit(&xy);
     if (xy.xy_parse_string != NULL)
         free(xy.xy_parse_string);
@@ -981,7 +1063,6 @@ clixon_xml_parse_file(FILE      *fp,
                       cxobj    **xerr)
 {
     int   retval = -1;
-    int   ret;
     int   len = 0;
     char  ch;
     char *xmlbuf = NULL;
@@ -990,6 +1071,8 @@ clixon_xml_parse_file(FILE      *fp,
     int   oldxmlbuflen;
     int   failed = 0;
     int   xtempty; /* empty on entry */
+    size_t sz;
+    int   ret;
 
     if (xt == NULL || fp == NULL){
         clixon_err(OE_XML, EINVAL, "arg is NULL");
@@ -1007,22 +1090,23 @@ clixon_xml_parse_file(FILE      *fp,
     memset(xmlbuf, 0, xmlbuflen);
     ptr = xmlbuf;
     while (1){
-        if ((ret = fread(&ch, 1, 1, fp)) < 0){
-            clixon_err(OE_XML, errno, "read");
-            break;
-        }
-        if (ret != 0){
+        sz = fread(&ch, 1, 1, fp);
+        if (sz == 1){
             xmlbuf[len++] = ch;
         }
-        if (ret == 0) {
+        else if (sz == 0 && feof(fp)) {
             if (*xt == NULL)
                 if ((*xt = xml_new(XML_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
                     goto done;
-            if ((ret = _xml_parse(ptr, yb, yspec, *xt, xerr)) < 0)
+            if ((ret = _xml_parse(NULL, ptr, yb, yspec, *xt, xerr)) < 0)
                 goto done;
             if (ret == 0)
                 failed++;
             break;
+        }
+        else {
+            clixon_err(OE_XML, 0, "fread %lu", sz);
+            goto done;
         }
         if (len >= xmlbuflen-1){ /* Space: one for the null character */
             oldxmlbuflen = xmlbuflen;
@@ -1048,6 +1132,8 @@ clixon_xml_parse_file(FILE      *fp,
 
 /*! Read an XML definition from string and parse it into a parse-tree, advanced API
  *
+ * @param[in]     h     Clixon handle sometimes NULL
+ * @param[in]     str   String containing XML definition.
  * @param[in]     str   String containing XML definition.
  * @param[in]     yb    How to bind yang to XML top-level when parsing
  * @param[in]     yspec Yang specification, or NULL
@@ -1060,7 +1146,7 @@ clixon_xml_parse_file(FILE      *fp,
  * @code
  *  cxobj *xt = NULL;
  *  cxobj *xerr = NULL;
- *  if ((ret = clixon_xml_parse_string(str, YB_MODULE, yspec, &xt, &xerr)) < 0)
+ *  if ((ret = clixon_xml_parse_string1(h, str, YB_MODULE, yspec, &xt, &xerr)) < 0)
  *    err;
  *  if (ret == 0)
  *    // use xerr
@@ -1073,11 +1159,12 @@ clixon_xml_parse_file(FILE      *fp,
  * @note If empty on entry, a new TOP xml will be created named "top"
  */
 int
-clixon_xml_parse_string(const char *str,
-                        yang_bind   yb,
-                        yang_stmt  *yspec,
-                        cxobj     **xt,
-                        cxobj     **xerr)
+clixon_xml_parse_string1(clixon_handle h,
+                         const char   *str,
+                         yang_bind     yb,
+                         yang_stmt    *yspec,
+                         cxobj       **xt,
+                         cxobj       **xerr)
 {
     if (xt==NULL){
         clixon_err(OE_XML, EINVAL, "xt is NULL");
@@ -1091,7 +1178,7 @@ clixon_xml_parse_string(const char *str,
         if ((*xt = xml_new(XML_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
             return -1;
     }
-    return _xml_parse(str, yb, yspec, *xt, xerr);
+    return _xml_parse(h, str, yb, yspec, *xt, xerr);
 }
 
 /*! Read XML from var-arg list and parse it into xml tree
@@ -1161,9 +1248,9 @@ clixon_xml_parse_va(yang_bind   yb,
  * @endcode
  */
 int
-clixon_xml_attr_copy(cxobj *xin,
-                     cxobj *xout,
-                     char  *name)
+clixon_xml_attr_copy(cxobj      *xin,
+                     cxobj      *xout,
+                     const char *name)
 {
     int    retval = -1;
     char  *msgid;
@@ -1260,23 +1347,30 @@ xml_diff2cbuf_ordered_by_user(cbuf      *cb,
                               cxobj     *x1,
                               cxobj     *x0c,
                               cxobj     *x1c,
+                              int        ix0c,
+                              int        ix1c,
                               yang_stmt *yc,
                               int        level)
 {
     int    retval = 1;
     cxobj *xi;
     cxobj *xj;
+    int    ixi;
+    int    ixj;
 
     xj = x1c;
+    ixj = ix1c;
     do { /* Mark all  x1 as ADD */
         xml_flag_set(xj, XML_FLAG_ADD);
-    } while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
+    } while ((xj = xml_child_iter(x1, &ixj, CX_ELMNT)) != NULL &&
              xml_spec(xj) == yc);
     /* If in both sets, unmark add/del */
     xi = x0c;
+    ixi = ix0c;
     do {
         xml_flag_set(xi, XML_FLAG_DEL);
         xj = x1c;
+        ixj = ix1c;
         do {
             if (xml_flag(xj, XML_FLAG_ADD) &&
                 xml_cmp(xi, xj, 0, 0, NULL) == 0){
@@ -1288,10 +1382,10 @@ xml_diff2cbuf_ordered_by_user(cbuf      *cb,
                 break;
             }
         }
-        while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
+        while ((xj = xml_child_iter(x1, &ixj, CX_ELMNT)) != NULL &&
                xml_spec(xj) == yc);
     }
-    while ((xi = xml_child_each(x0, xi, CX_ELMNT)) != NULL &&
+    while ((xi = xml_child_iter(x0, &ixi, CX_ELMNT)) != NULL &&
            xml_spec(xi) == yc);
 
     retval = 0;
@@ -1367,7 +1461,8 @@ xml_diff2cbuf_leaf(cbuf      *cb,
 
 /*! Print XML diff of two cxobj trees into a cbuf
  *
- * YANG dependent
+ * YANG dependent,
+ * Skip objects marked with XML_FLAG_DENY
  * Uses underlying XML diff algorithm with better result than clixon_compare_xmls
  * @param[out] cb      CLIgen buffer
  * @param[in]  x0      First XML tree
@@ -1409,16 +1504,29 @@ xml_diff2cbuf(cbuf  *cb,
     cxobj     *xi;
     cxobj     *xj;
     int        extflag;
+    int        ix0c;
+    int        ix1c;
+    int        ixi;
+    int        ixj;
 
     level1 = level*PRETTYPRINT_INDENT;
     y0 = xml_spec(x0);
     /* Traverse x0 and x1 in lock-step */
-    x0c = x1c = NULL;
-    x0c = xml_child_each(x0, x0c, CX_ELMNT);
-    x1c = xml_child_each(x1, x1c, CX_ELMNT);
+    ix0c = ix1c = 0;
+    x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
+    x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
     for (;;){
         if (x0c == NULL && x1c == NULL)
             goto ok;
+        /* Skip if marked as DENY by NACM */
+        if (x0c && xml_flag(x0c, XML_FLAG_DENY) != 0){
+            x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
+            continue;
+        }
+        else if (x1c && xml_flag(x1c, XML_FLAG_DENY) != 0){
+            x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
+            continue;
+        }
         y0c = NULL;
         y1c = NULL;
         /* If cl:ignore-compare extension, skip */
@@ -1426,7 +1534,7 @@ xml_diff2cbuf(cbuf  *cb,
             if (yang_extension_value(y0c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
                 goto done;
             if (extflag){ /* skip */
-                x0c = xml_child_each(x0, x0c, CX_ELMNT);
+                x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
                 continue;
             }
         }
@@ -1434,7 +1542,7 @@ xml_diff2cbuf(cbuf  *cb,
             if (yang_extension_value(y1c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
                 goto done;
             if (extflag){ /* skip */
-                x1c = xml_child_each(x1, x1c, CX_ELMNT);
+                x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
                 continue;
             }
         }
@@ -1445,9 +1553,9 @@ xml_diff2cbuf(cbuf  *cb,
                 xml_diff_keys(cb, x1, y0, (level+1)*PRETTYPRINT_INDENT);
                 nr++;
             }
-            if (clixon_xml2cbuf(cb, x1c, level+1, 1, "+", -1, 0) < 0)
+            if (clixon_xml2cbuf1(cb, x1c, level+1, 1, "+", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                 goto done;
-            x1c = xml_child_each(x1, x1c, CX_ELMNT);
+            x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
             continue;
         }
         else if (x1c == NULL){
@@ -1456,9 +1564,9 @@ xml_diff2cbuf(cbuf  *cb,
                 xml_diff_keys(cb, x0, y0, (level+1)*PRETTYPRINT_INDENT);
                 nr++;
             }
-            if (clixon_xml2cbuf(cb, x0c, level+1, 1, "-", -1, 0) < 0)
+            if (clixon_xml2cbuf1(cb, x0c, level+1, 1, "-", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                 goto done;
-            x0c = xml_child_each(x0, x0c, CX_ELMNT);
+            x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
             continue;
         }
         /* Both x0c and x1c exists, check if yang equal */
@@ -1466,11 +1574,12 @@ xml_diff2cbuf(cbuf  *cb,
         b0 = xml_body(x0c);
         b1 = xml_body(x1c);
         if (eq && y0c && y1c && y0c == y1c && yang_find(y0c, Y_ORDERED_BY, "user")){
-            if (xml_diff2cbuf_ordered_by_user(cb, x0, x1, x0c, x1c, y0c, level) < 0)
+            if (xml_diff2cbuf_ordered_by_user(cb, x0, x1, x0c, x1c, ix0c, ix1c, y0c, level) < 0)
                 goto done;
             /* Show all marked as DELETE as - entries
              */
             xi = x0c;
+            ixi = ix0c;
             do {
                 if (xml_flag(xi, XML_FLAG_DEL)){
                     xml_flag_reset(xi, XML_FLAG_DEL);
@@ -1479,16 +1588,18 @@ xml_diff2cbuf(cbuf  *cb,
                         xml_diff_keys(cb, x0, y0, (level+1)*PRETTYPRINT_INDENT);
                         nr++;
                     }
-                    if (clixon_xml2cbuf(cb, xi, level+1, 1, "-", -1, 0) < 0)
+                    if (clixon_xml2cbuf1(cb, xi, level+1, 1, "-", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                         goto done;
                 }
             }
-            while ((xi = xml_child_each(x0, xi, CX_ELMNT)) != NULL &&
+            while ((xi = xml_child_iter(x0, &ixi, CX_ELMNT)) != NULL &&
                    xml_spec(xi) == y0c);
             x0c = xi; /* skip entries in this yang class */
+            ix0c = ixi;
             /* Show all marked as ADD as + entries
              */
             xj = x1c;
+            ixj = ix1c;
             do {
                 if (xml_flag(xj, XML_FLAG_ADD)){
                     xml_flag_reset(xj, XML_FLAG_ADD);
@@ -1497,13 +1608,14 @@ xml_diff2cbuf(cbuf  *cb,
                         xml_diff_keys(cb, x1, y0, (level+1)*PRETTYPRINT_INDENT);
                         nr++;
                     }
-                    if (clixon_xml2cbuf(cb, xj, level+1, 1, "+", -1, 0) < 0)
+                    if (clixon_xml2cbuf1(cb, xj, level+1, 1, "+", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                         goto done;
                 }
             }
-            while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
+            while ((xj = xml_child_iter(x1, &ixj, CX_ELMNT)) != NULL &&
                    xml_spec(xj) == y1c);
             x1c = xj;
+            ix1c = ixj;
             continue;
         } /* ordered-by user */
         else if (eq < 0){
@@ -1512,9 +1624,9 @@ xml_diff2cbuf(cbuf  *cb,
                 xml_diff_keys(cb, x0, y0, (level+1)*PRETTYPRINT_INDENT);
                 nr++;
             }
-            if (clixon_xml2cbuf(cb, x0c, level+1, 1, "-", -1, 0) < 0)
+            if (clixon_xml2cbuf1(cb, x0c, level+1, 1, "-", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                 goto done;
-            x0c = xml_child_each(x0, x0c, CX_ELMNT);
+            x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
             continue;
         }
         else if (eq > 0){
@@ -1523,9 +1635,9 @@ xml_diff2cbuf(cbuf  *cb,
                 xml_diff_keys(cb, x1, y0, (level+1)*PRETTYPRINT_INDENT);
                 nr++;
             }
-            if (clixon_xml2cbuf(cb, x1c, level+1, 1, "+", -1, 0) < 0)
+            if (clixon_xml2cbuf1(cb, x1c, level+1, 1, "+", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                 goto done;
-            x1c = xml_child_each(x1, x1c, CX_ELMNT);
+            x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
             continue;
         }
         else{ /* equal */
@@ -1538,9 +1650,9 @@ xml_diff2cbuf(cbuf  *cb,
                     xml_diff_keys(cb, x0, y0, (level+1)*PRETTYPRINT_INDENT);
                     nr++;
                 }
-                if (clixon_xml2cbuf(cb, x0c, level+1, 1, "-", -1, 0) < 0)
+                if (clixon_xml2cbuf1(cb, x0c, level+1, 1, "-", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                     goto done;
-                if (clixon_xml2cbuf(cb, x1c, level+1, 1, "+", -1, 0) < 0)
+                if (clixon_xml2cbuf1(cb, x1c, level+1, 1, "+", -1, 0, 0, WITHDEFAULTS_EXPLICIT) < 0)
                     goto done;
             }
             else if (y0c && yang_keyword_get(y0c) == Y_LEAF){
@@ -1565,8 +1677,8 @@ xml_diff2cbuf(cbuf  *cb,
 
         }
         /* Get next */
-        x0c = xml_child_each(x0, x0c, CX_ELMNT);
-        x1c = xml_child_each(x1, x1c, CX_ELMNT);
+        x0c = xml_child_iter(x0, &ix0c, CX_ELMNT);
+        x1c = xml_child_iter(x1, &ix1c, CX_ELMNT);
     } /* for */
  ok:
     if (nr)
@@ -1596,9 +1708,9 @@ xml_diff2cbuf(cbuf  *cb,
  * @see clixon_text_diff2cbuf
  */
 int
-clixon_xml_diff2cbuf(cbuf    *cb,
-                     cxobj   *x0,
-                     cxobj   *x1)
+clixon_xml_diff2cbuf(cbuf  *cb,
+                     cxobj *x0,
+                     cxobj *x1)
 {
     return xml_diff2cbuf(cb, x0, x1, 0, 1);
 }

@@ -41,6 +41,18 @@ module clixon-autocli{
 
        ***** END LICENSE BLOCK *****";
 
+    revision 2025-12-01 {
+        description
+            "Added explicit enabled option
+             Deprecated clispec-cache,
+             Changed clispec-cache-dir to apply to backend dir
+             Released in Clixon 7.7";
+    }
+    revision 2025-05-01 {
+        description
+            "Added clispec-cache and clispec-cache-dir
+             Released in Clixon 7.5";
+    }
     revision 2024-08-01 {
         description
             "Added disable operation for module rules
@@ -172,8 +184,39 @@ module clixon-autocli{
            bit leaf; /* Also leaf-list (NYI) */
        }
     }
+    typedef cache-type {
+        description
+            "Autocli generated clispec cache behviour";
+        type enumeration {
+            enum disabled {
+                description
+                   "Do not use cache";
+            }
+            enum read {
+                description
+                   "If clispec file exists, read from cache, if not found, generate";
+            }
+            enum write {
+                status obsolete;
+                description
+                   "Generate clispec and write to cache unconditionally";
+            }
+            enum readwrite {
+                status obsolete;
+                description
+                   "If clispec file exists, read from cache,
+                    if not found, generate and write cache file";
+            }
+        }
+    }
     grouping clixon-autocli{
         /* options */
+        leaf enabled {
+            description
+                "Enable autocli generation";
+            type boolean;
+            default true;
+        }
         leaf module-default {
             description
                 "Include YANG modules for generation of autocli.
@@ -193,6 +236,7 @@ module clixon-autocli{
         leaf treeref-state-default {
             description
                 "If 'true', generate CLI from YANG state/non-config statements as well, not only config data.
+                 This can be useful for show state commands
                  Many specs have very large state parts, for example openconfig has ca 10 times
                  larger state than config parts, see for example openconfig-isis.yang.";
             type boolean;
@@ -232,6 +276,27 @@ module clixon-autocli{
                  This option was introduced in Clixon 6.3";
             type boolean;
             default false;
+        }
+        leaf clispec-cache{
+            description
+                "Autocli cache to save generated autocli specs between runs.
+                 Client-side option: either disabled or read (write is deprecated)
+                 If enabled, query backend of clispecs from YANG, where a cached clispec is returned
+                 and if miss, generate and save.
+                 Note, disabled may not work across mount-points, use read instead
+                 If read then CLICON_AUTOCLI_CACHE_DIR must also be set.";
+            type cache-type;
+            default disabled;
+        }
+        leaf clispec-cache-dir {
+            type string;
+            description
+                "Directory for generated clispecs by backend
+                 Only relevant if clispec-cache is set (not disabled)
+                 The directory is further partitioned into domains.
+                 Directory is created if it does not exist.
+                 Deprecated, see backend implementation using CLICON_AUTOCLI_CACHE_DIR";
+            status deprecated;
         }
         /* rules */
         list rule {

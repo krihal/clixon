@@ -60,12 +60,12 @@ typedef struct {
     cxobj     *td_src;      /* Source database xml tree */
     cxobj     *td_target;   /* Target database xml tree */
     cxobj    **td_dvec;     /* Delete xml vector */
-    int        td_dlen;     /* Delete xml vector length */
+    size_t     td_dlen;     /* Delete xml vector length */
     cxobj    **td_avec;     /* Add xml vector */
-    int        td_alen;     /* Add xml vector length */
+    size_t     td_alen;     /* Add xml vector length */
     cxobj    **td_scvec;    /* Source changed xml vector */
     cxobj    **td_tcvec;    /* Target changed xml vector */
-    int        td_clen;     /* Changed xml vector length */
+    size_t     td_clen;     /* Changed xml vector length */
 } transaction_data_t;
 
 /*! Pagination userdata 
@@ -111,6 +111,7 @@ int clixon_pagination_free(clixon_handle h);
 
 transaction_data_t * transaction_new(void);
 int transaction_free(transaction_data_t *);
+int transaction_free1(transaction_data_t *, int copy);
 
 int plugin_transaction_begin_one(clixon_plugin_t *cp, clixon_handle h, transaction_data_t *td);
 int plugin_transaction_begin_all(clixon_handle h, transaction_data_t *td);

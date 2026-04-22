@@ -13,7 +13,7 @@ Clixon uses semantic versioning (https://semver.org).
 
 Try to keep a single master branch always working. Currently testing is made using [Travis CI](https://travis-ci.org/clicon/clixon).
 
-However, releases are made periodically (ca every 1 month) which is more tested.
+However, releases are made periodically (ca every 3 months) which are tested more.
 
 A release branch can be made, eg release-4.0 where 4.0.0, 4.0.1 are tagged
 
@@ -170,34 +170,33 @@ What to think about when doing a new release.
 * Review CHANGELOG, write one-liner
   * Draft a new release and review generated release notes and use info to update CHANGELOG
 * Review README.md 
+* Build packages: scripts/build_deb.sh
 * New yang/clicon/clixon-config@XXX.yang revision?
-* In configure.ac, for minor releases change CLIXON_VERSION in configure.ac to eg: (minor should have been bumped) (OBSOLETE):
-```
-  CLIXON_VERSION="\"${CLIXON_VERSION_MAJOR}.${CLIXON_VERSION_MINOR}.${CLIXON_VERSION_PATCH}\""
-```
-* For patch releases change CLIXON_VERSION_PATCH
 * Run autoconf
 * Git stuff:
 ```
-  git tag -a <version>
+  git tag -a <version> # eg 5.3.0
   git push origin <version>
 ```
-
 * Add a github release and copy release info from CHANGELOG
+* Tag associated repos:
+  * cligen
+  * clixon-example
+  * clixon-docs
+  * clixon-controller
+* Build and push docker releases
 
 After release:
-* Bump minor version.
-```
-  CLIXON_VERSION_MINOR="10" ++
-  CLIXON_VERSION="\"${CLIXON_VERSION_MAJOR}.${CLIXON_VERSION_MINOR}.${CLIXON_VERSION_PATCH}\""
-```
 * Run autoconf
+
+### Optional release branch
 
 Create release branch:
 ```
   git checkout -b release-4.2 4.2.0
   git push origin release-4.2
 ```
+
 * Add release branch to .github/workflows/ci.yml
 
 Merge a branch back:

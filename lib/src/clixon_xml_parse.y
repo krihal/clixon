@@ -123,7 +123,6 @@ xml_parse_content(clixon_xml_yacc *xy,
     cxobj *xn = xy->xy_xelement;
     cxobj *xp = xy->xy_xparent;
 
-
     xy->xy_xelement = NULL; /* init */
     if (xn == NULL){
         if ((xn = xml_new("body", xp, CX_BODY)) == NULL)
@@ -307,6 +306,7 @@ xml_parse_bslash(clixon_xml_yacc *xy,
     cxobj *xc;
     char  *prefix0;
     char  *name0;
+    int    ix;
 
     /* These are existing tags */
     prefix0 = xml_prefix(x);
@@ -327,8 +327,8 @@ xml_parse_bslash(clixon_xml_yacc *xy,
      * But there is more: when YANG is assigned, if not leaf/leaf-lists, then all contents should
      * be stripped, see xml_bind_yang()
      */
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL)
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL)
         break;
     if (xc != NULL){ /* at least one element */
         if (xml_rm_children(x, CX_BODY) < 0) /* remove all bodies */
@@ -486,7 +486,6 @@ pi          : BQMARK NAME EQMARK {_PARSE_DEBUG("pi -> <? NAME ?>"); free($2); }
             | BQMARK NAME STRING EQMARK
                 { _PARSE_DEBUG("pi -> <? NAME STRING ?>"); free($2); free($3);}
             ;
-
 
 attrs       : attrs attr { _PARSE_DEBUG("attrs -> attrs attr"); }
             |            { _PARSE_DEBUG("attrs ->"); }

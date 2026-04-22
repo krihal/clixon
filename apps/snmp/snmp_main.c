@@ -69,6 +69,7 @@
 #include "snmp_lib.h"
 #include "snmp_register.h"
 #include "snmp_stream.h"
+#include "snmp_handler.h"
 
 /* Command line options to be passed to getopt(3) */
 #define SNMP_OPTS "hVD:f:l:C:o:z"
@@ -92,7 +93,7 @@ static void
 clixon_snmp_sig_term(int arg)
 {
     clixon_log(NULL, LOG_NOTICE, "%s: %s: pid: %u Signal %d",
-               __PROGRAM__, __FUNCTION__, getpid(), arg);
+               __PROGRAM__, __func__, getpid(), arg);
     /* This should ensure no more accepts or incoming packets are processed because next time eventloop
      * is entered, it will terminate.
      * However there may be a case of sockets closing rather abruptly for clients
@@ -113,14 +114,16 @@ snmp_terminate(clixon_handle h)
     char      *pidfile = clicon_snmp_pidfile(h);
 
     clixon_snmp_stream_shutdown(h);
-    snmp_shutdown(__FUNCTION__);
+    snmp_shutdown(__func__);
     shutdown_agent();
     clixon_snmp_api_agent_cleanup();
     if (clicon_ptr_get(h, "snmp-rowstatus-tree", (void**)&x) == 0 && x){
         xml_free(x);
         x = NULL;
     }
+    clixon_snmp_table_exit(h);
     clicon_rpc_close_session(h);
+    xml_exit(h);
     yang_exit(h);
     if ((nsctx = clicon_nsctx_global_get(h)) != NULL)
         cvec_free(nsctx);
@@ -129,6 +132,7 @@ snmp_terminate(clixon_handle h)
     xpath_optimize_exit();
     clixon_event_exit();
     clixon_handle_exit(h);
+    clixon_debug_exit();
     clixon_err_exit();
     clixon_log_exit();
     if (pidfile)
@@ -341,7 +345,8 @@ main(int    argc,
     char          *argv0 = argv[0];
     clixon_handle  h;
     int            logdst = CLIXON_LOG_STDERR;
-    struct passwd *pw;
+    struct passwd  pw = {0,};
+    struct passwd *pwresult = NULL;
     yang_stmt     *yspec = NULL;
     char          *str;
     uint32_t       id;
@@ -358,6 +363,9 @@ main(int    argc,
     enum format_enum config_dump_format = FORMAT_XML;
     int              print_version = 0;
     int32_t          d;
+    char            *buf = NULL;
+    size_t           bufsize = 0;
+    int              ret;
 
     /* Create handle */
     if ((h = clixon_handle_init()) == NULL)
@@ -369,11 +377,23 @@ main(int    argc,
         goto done;
 
     /* Set username to clixon handle. Use in all communication to backend */
-    if ((pw = getpwuid(getuid())) == NULL){
-        clixon_err(OE_UNIX, errno, "getpwuid");
+    bufsize = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (bufsize == -1){
+        bufsize = 16384;
+    }
+    if ((buf = malloc(bufsize)) == NULL){
+        clixon_err(OE_UNIX, errno, "malloc");
         goto done;
     }
-    if (clicon_username_set(h, pw->pw_name) < 0)
+    ret = getpwuid_r(getuid(), &pw, buf, bufsize, &pwresult);
+    if (pwresult == NULL) {
+        if (ret == 0)
+            clixon_err(OE_UNIX, errno, "getpwuid_r");
+        else
+            clixon_err(OE_UNIX, ret, "getpwuid_r");
+        goto done;
+    }
+    if (clicon_username_set(h, pw.pw_name) < 0)
         goto done;
     while ((c = getopt(argc, argv, SNMP_OPTS)) != -1)
         switch (c) {
@@ -387,11 +407,15 @@ main(int    argc,
         case 'D' : { /* debug */
             int32_t d = 0;
             /* Try first symbolic, then numeric match */
-            if ((d = clixon_debug_str2key(optarg)) < 0 &&
-                sscanf(optarg, "%d", &d) != 1){
-                usage(h, argv[0]);
+            if ((d = clixon_debug_str2key(optarg)) < 0){
+                uint32_t u;
+                if (parse_uint32(optarg, &u, NULL) <= 0)
+                    usage(h, argv[0]);
+                else
+                    dbg |= u;
             }
-            dbg |= d;
+            else
+                dbg |= d;
             break;
         }
         case 'f': /* override config file */
@@ -421,7 +445,7 @@ main(int    argc,
     clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst);
     clixon_debug_init(h, dbg);
     /* This is netsnmplib debugging which is quite extensive + only if compiled w debug */
-    if (dbg > 1)
+    if ((~dbg & (CLIXON_DBG_SNMP|CLIXON_DBG_DETAIL)) == 0)
         snmp_set_do_debugging(1);
     /*
      * Register error category and error/log callbacks for netsnmp special error handling
@@ -431,6 +455,7 @@ main(int    argc,
                            clixon_snmp_err_cb    /* log fn */
                            ) < 0)
         goto done;
+    xml_init(h);
     yang_init(h);
     /* Find, read and parse configfile */
     if (clicon_options_main(h) < 0)
@@ -509,6 +534,9 @@ main(int    argc,
     if ((sz = clicon_option_int(h, "CLIXON_LOG_STRING_LIMIT")) != 0)
         clixon_log_string_limit_set(sz);
 
+    /* Init event handler */
+    clixon_event_init(h);
+
     /* Set default namespace according to CLICON_NAMESPACE_NETCONF_DEFAULT */
     xml_nsctx_namespace_netconf_default(h);
     yang_start(h);
@@ -586,14 +614,19 @@ main(int    argc,
     /* Write pid-file */
     if (pidfile_write(pidfile) <  0)
         goto done;
+    clixon_log(h, LOG_NOTICE, "%s: %u Started", __PROGRAM__, getpid());
     /* main event loop */
     if (clixon_event_loop(h) < 0)
         goto done;
  ok:
     retval = 0;
  done:
-    clixon_log_init(h, __PROGRAM__, LOG_INFO, 0); /* Log on syslog no stderr */
-    clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
-    snmp_terminate(h);
+    if (buf)
+        free(buf);
+    if (h){
+        clixon_log_init(h, __PROGRAM__, LOG_INFO, 0); /* Log on syslog no stderr */
+        clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
+        snmp_terminate(h);
+    }
     return retval;
 }

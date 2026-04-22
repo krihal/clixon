@@ -53,6 +53,7 @@
 #include <time.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <pwd.h>
 #include <sys/param.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -221,7 +222,7 @@ static const map_str2int http_proto_map[] = {
 };
 
 int
-restconf_err2code(char *tag)
+restconf_err2code(const char *tag)
 {
     return clicon_str2int(netconf_restconf_map, tag);
 }
@@ -235,7 +236,7 @@ restconf_code2reason(int code)
 /*! One media to integer representation
  */
 const restconf_media
-restconf_media_str2int(char *media)
+restconf_media_str2int(const char *media)
 {
     return clicon_str2int(http_media_map, media);
 }
@@ -250,7 +251,7 @@ restconf_media_str2int(char *media)
  * @retval    -1     No registered media found
  */
 const restconf_media
-restconf_media_list_str2int(char *list)
+restconf_media_list_str2int(const char *list)
 {
     int     reti = -1;
     cg_var *cv;
@@ -282,8 +283,8 @@ restconf_media_list_str2int(char *list)
  * @retval    -1      Error
  */
 int
-restconf_media_in_list(char *media,
-                       char *list)
+restconf_media_in_list(const char *media,
+                       const char *list)
 {
     int     retval = -1;
     cg_var *cv;
@@ -315,7 +316,7 @@ restconf_media_int2str(restconf_media media)
 }
 
 int
-restconf_str2proto(char *str)
+restconf_str2proto(const char *str)
 {
     return clicon_str2int(http_proto_map, str);
 }
@@ -354,8 +355,8 @@ restconf_content_type(clixon_handle h)
  */
 int
 restconf_convert_hdr(clixon_handle h,
-                     char         *name,
-                     char         *val)
+                     const char   *name,
+                     const char   *val)
 {
     int           retval = -1;
     cbuf         *cb = NULL;
@@ -397,9 +398,9 @@ restconf_convert_hdr(clixon_handle h,
  * @retval    -1          Error
  */
 int
-get_user_cookie(char  *cookiestr,
-                char  *attribute,
-                char **val)
+get_user_cookie(const char *cookiestr,
+                const char *attribute,
+                char      **val)
 {
     int    retval = -1;
     cvec  *cvv = NULL;
@@ -426,16 +427,20 @@ get_user_cookie(char  *cookiestr,
 int
 restconf_terminate(clixon_handle h)
 {
-    cvec      *nsctx;
-    cxobj     *x;
-    int        fs; /* fgcx socket */
+    cvec          *nsctx;
+    cxobj         *x;
+    int            fs; /* fgcx socket */
+    struct passwd *pw;
 
     clixon_debug(CLIXON_DBG_RESTCONF, "");
     if ((fs = clicon_socket_get(h)) != -1)
         close(fs);
     /* Delete all plugins, and RPC callbacks */
     clixon_plugin_module_exit(h);
+    if ((pw = getpwuid(getuid())) != NULL) /* Force user to close-session */
+        clicon_username_set(h, pw->pw_name);
     clicon_rpc_close_session(h);
+    xml_exit(h);
     yang_exit(h);
     if ((nsctx = clicon_nsctx_global_get(h)) != NULL)
         cvec_free(nsctx);
@@ -444,6 +449,7 @@ restconf_terminate(clixon_handle h)
     xpath_optimize_exit();
     clixon_err_exit();
     clixon_debug(CLIXON_DBG_RESTCONF, "pid:%u done", getpid());
+    clixon_debug_exit();
     restconf_handle_exit(h);
     clixon_log_exit(); /* Must be after last clixon_debug */
     return 0;
@@ -481,12 +487,12 @@ restconf_insert_attributes(cxobj *xdata,
     char      *pstr;
     yang_stmt *y;
     char      *attrname;
-    int        ret;
     char      *xpath = NULL;
     cvec      *nsc = NULL;
     cbuf      *cb = NULL;
     char      *p;
     cg_var    *cv = NULL;
+    int        ret;
 
     y = xml_spec(xdata);
     if ((instr = cvec_find_str(qvec, "insert")) != NULL){
@@ -593,7 +599,7 @@ restconf_main_extension_cb(clixon_handle h,
     clixon_debug(CLIXON_DBG_RESTCONF, "Enabled extension:%s:%s", modname, extname);
     if ((yc = yang_find(ys, 0, NULL)) == NULL)
         goto ok;
-    if ((yn = ys_dup(yc)) == NULL)
+    if ((yn = ys_dup(yc, 0, 0)) == NULL)
         goto done;
     /* yang-data extension: The list-stmt is not required to have a key-stmt defined.
      */
@@ -732,11 +738,11 @@ restconf_authentication_cb(clixon_handle  h,
     int                retval = -1;
     clixon_auth_type_t auth_type;
     int                authenticated;
-    int                ret;
     char              *username = NULL; /* Assume malloced if set */
     cxobj             *xret = NULL;
     cxobj             *xerr;
     char              *anonymous = NULL;
+    int                ret;
 
     auth_type = restconf_auth_type_get(h);
     clixon_debug(CLIXON_DBG_RESTCONF, "auth-type:%s", clixon_auth_type_int2str(auth_type));
@@ -931,3 +937,50 @@ restconf_socket_init(const char   *netns0,
     return retval;
 }
 
+/*! Callback given XML mount-point, return yang-spec of mount-point
+ *
+ * @param[in]   xmt   XML mount-point in XML tree
+ * @param[out]  yspec Resulting mounted yang spec if retval = 1
+ * @param[out]  xerr  Netconf error message if retval=0
+ * @retval      1     OK
+ * @retval      0     Invalid api_path or associated XML, netconf error in
+ * @retval     -1     Fatal error
+ * @see api_path2xml  Uses callback when yang mountpoint is empty
+ */
+int
+restconf_apipath_mount_cb(clixon_handle h,
+                          cxobj        *xmt,
+                          yang_stmt   **yspec,
+                          cxobj       **xerr)
+{
+    int    retval = -1;
+    cxobj *xyanglib = NULL;
+    cbuf  *cberr = NULL;
+    int    ret;
+
+    if (clixon_plugin_yang_mount_all(h, xmt, NULL, NULL, &xyanglib) < 0){
+        if ((cberr = cbuf_new()) == NULL){
+            clixon_err(OE_XML, errno, "cbuf_new");
+            goto done;
+        }
+        cprintf(cberr, "%s", clixon_err_reason());
+        if (xerr && netconf_operation_failed_xml(xerr, "application", cbuf_get(cberr))< 0)
+            goto done;
+        clixon_err_reset();
+        goto fail;
+    }
+    if (xyanglib != NULL){
+        if ((ret = yang_schema_yanglib_mount_parse(h, xmt, xyanglib, 0, yspec)) < 0)
+            goto done;
+    }
+    retval = 1;
+ done:
+    if (cberr)
+        cbuf_free(cberr);
+    if (xyanglib)
+        xml_free(xyanglib);
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}

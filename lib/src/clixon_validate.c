@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -79,19 +79,469 @@
 #include "clixon_xml_default.h"
 #include "clixon_xml_map.h"
 #include "clixon_xml_bind.h"
+#include "clixon_xml_vec.h"
+#include "clixon_xml_sort.h"
 #include "clixon_validate_minmax.h"
 #include "clixon_validate.h"
+
+#ifdef LEAFREF_OPTIMIZE
+
+/* Global cache data only directly used in validate_leafref()
+ */
+struct leafref_opt {
+    yang_stmt *lc_cache_yang;  /* YANG of leafref xml node*/
+    cxobj     *lc_cache_x0;    /* leafref xml node */
+    cxobj    **lc_cache_xvec;
+    size_t     lc_cache_xlen;
+    char      *lc_cache_xpath;  /* Cached xpath to distinguish union branches */
+    int        lc_bin_search;  /* Result is binary searchable */
+    cxobj     *lc_bin_x0;      /* First object hit, derive y and parent */
+};
+struct leafref_opt leafref_opt = {0,};
+
+#endif
+
+/*! Construct an errmsg from a yang node including useful info
+ *
+ * @param[in,out] cbp  CLIgen buf containing errmsg, free with cbuf_free, create if NULL
+ * @param[in]     xn   XML node
+ * @param[in]     yn   Yang node (may be != spec of xn for types eg)
+ * @retval        0    OK
+ * @retval       -1    Error
+ * XXX: Use this in more places
+ */
+static int
+validate_errmsg(cbuf     **cbp,
+                cxobj     *xn,
+                yang_stmt *yn)
+{
+    int        retval = -1;
+    cbuf      *cb = *cbp;
+    char      *arg;
+    yang_stmt *yp;
+    yang_stmt *ymod;
+    char      *xpath = NULL;
+
+    if (cb == NULL &&
+        (cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    if (yn != NULL){
+        arg = yang_argument_get(yn);
+        cprintf(cb, "yang node: \"%s %s\"", yang_key2str(yang_keyword_get(yn)), arg?arg:"");
+        if ((yp = yang_parent_get(yn)) != NULL){
+            arg = yang_argument_get(yp);
+            cprintf(cb, " with parent: \"%s %s\"", yang_key2str(yang_keyword_get(yp)), arg?arg:"");
+        }
+        if ((ymod = ys_module(yn)) != NULL)
+            cprintf(cb, " in file \"%s\"", yang_filename_get(ymod));
+#ifdef YANG_SPEC_LINENR
+        cprintf(cb, " on line %u", yang_linenum_get(yn));
+#endif
+    }
+    if (xn != NULL){
+        if (xml2xpath(xn, NULL, 0, 0, &xpath) < 0)
+            goto done;
+        if (xpath)
+            cprintf(cb, " error-path: %s", xpath);
+    }
+    *cbp = cb;
+    retval = 0;
+ done:
+    if (xpath)
+        free(xpath);
+    return retval;
+}
+
+/*! Leafref validation error
+ *
+ * RFC 7950 15.5 requires:
+ * error-tag:      data-missing
+ * error-app-tag:  instance-required
+ * error-path:     Path to the instance-identifier or leafref leaf.
+ * @param[in]  xpath error-path
+ * @param[in]  xt    Derive info, like: <ref>value</ref>
+ * @param[in]  yt    Yang spec of xt
+ * @param[in]  ytype Type of leafref (if available)
+ * @param[out] xret  Error XML tree. Free with xml_free after use
+ * @retval     0     OK
+ * @retval    -1     Error
+ */
+static int
+validate_leafref_err(char      *xpath,
+                     cxobj     *xt,
+                     yang_stmt *yt,
+                     yang_stmt *ytype,
+                     cxobj    **xret)
+{
+    int   retval = -1;
+    cbuf *cbi = NULL;
+    cbuf *cbm = NULL;
+    int   exist = 0;
+    char *msg = NULL;
+
+    if ((cbi = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    if (ytype && yang_extension_value(ytype, "error-message", CLIXON_LIB_NS, &exist, &msg) < 0)
+        goto done;
+    /* Custom-error message if extension cl:error-message is set */
+    if (exist && msg){
+        if ((cbm = cbuf_new()) == NULL){
+            clixon_err(OE_UNIX, errno, "cbuf_new");
+            goto done;
+        }
+        cprintf(cbm, "%s", msg);
+        cprintf(cbi, "%s", xml_body(xt));
+    }
+    else{
+        if (validate_errmsg(&cbm, xt, yt) < 0)
+            goto done;
+        cprintf(cbi, "<%s>%s</%s>", xml_name(xt), xml_body(xt), xml_name(xt));
+    }
+    if (xret && netconf_missing_yang_xml(xret, xpath, "instance-required",   cbuf_get(cbi), cbuf_get(cbm)) < 0)
+        goto done;
+    retval = 0;
+ done:
+    if (cbi)
+        cbuf_free(cbi);
+    if (cbm)
+        cbuf_free(cbm);
+    return retval;
+}
+
+#ifdef LEAFREF_OPTIMIZE
+/*! Check cache hit
+ *
+ * Find common ancestor, ie the parent of xp and xpc is the same object
+ * recursively IF they are reachable by an initial "../" xpath.
+ * @param[in]  xp    XML to check
+ * @param[in]  xpc   XML cache element
+ * @param[in]  xpath XPath
+ * @param[in]  check Skip check this level
+ * @retval     1     Cache hit
+ * @retval     0     No cache hit
+ */
+static int
+leafref_opt_cache_check(cxobj *xp,
+                        cxobj *xpc,
+                        char  *xpath,
+                        int    check)
+{
+    if (check && xp == xpc)
+        return 1;
+    else if (strncmp(xpath, "../", strlen("../")) == 0)
+        return leafref_opt_cache_check(xml_parent(xp),
+                                       xml_parent(xpc),
+                                       xpath+strlen("../"),
+                                       1);
+    return 0;
+}
+
+/*! Free and zero all data in cache
+ */
+int
+leafref_opt_free(struct leafref_opt *lc)
+{
+    lc->lc_cache_yang = NULL;
+    lc->lc_cache_x0 = NULL;
+    if (lc->lc_cache_xvec)
+        free(lc->lc_cache_xvec);
+    lc->lc_cache_xvec = NULL;
+    lc->lc_cache_xlen = 0;
+    lc->lc_cache_xpath = NULL;
+    lc->lc_bin_search = 0;
+    lc->lc_bin_x0 = NULL;
+    return 0;
+}
+
+/*! Re-instate cache, after leafref yang/path change
+ *
+ * @param[in]  ys    Cached YANG node
+ * @param[in]  xt    Cached XML node
+ * @param[in]  xpath Cached xpath string (pointer, not copied)
+ * @param[in]  xvec  Vector of matching XML values
+ * @param[in]  xlen  Length of xvec
+ * @retval     0     OK
+ */
+static int
+leafref_opt_cache_new(yang_stmt *ys,
+                      cxobj     *xt,
+                      char      *xpath,
+                      cxobj    **xvec,
+                      size_t     xlen)
+{
+    leafref_opt_free(&leafref_opt);
+    leafref_opt.lc_cache_yang = ys;
+    leafref_opt.lc_cache_x0 = xt;
+    leafref_opt.lc_cache_xpath = xpath;
+    leafref_opt.lc_cache_xvec = xvec;
+    leafref_opt.lc_cache_xlen = xlen;
+    return 0;
+}
+
+/*! Detect if binary search can be used
+ *
+ * If xlen is very large, this takes time
+ * Optimization:
+ * if all elements belong to the same LEAFLIST or LIST
+ * AND the leaflist/list is ordered-by system,
+ * THEN one can do binary search instead of linear
+ * Algorithm:
+ * IF yang of all elements is same YANG
+ * AND that yang is LEAF-LIST AND is ordered-by system
+ * OR that yang's parent is LIST AND is ordered-by system
+ * THEN use binary search
+ * @param[in]  xvec   Vector of matching XML values
+ * @param[in]  xlen   Length of xvec
+ * @param[out] search Can do binary search (or not)
+ * @param[out] x0p    First object hit, if searchable
+ * @retval     0      OK
+ * @note only binary search if xvec have the same parent, this could probably be implemented
+ */
+static int
+leafref_opt_search_detect(cxobj **xvec,
+                          size_t  xlen,
+                          int    *search,
+                          cxobj **x0pp)
+{
+    cxobj     *x;
+    cxobj     *x0;
+    cxobj     *xp;
+    cxobj     *x0p;
+    yang_stmt *y;
+    yang_stmt *y0;
+    yang_stmt *yp;
+    cvec      *cvk;
+    int        i;
+
+    x0 = NULL;
+    x0p = NULL;
+    y0 = NULL;
+    for (i = 0; i < xlen; i++) {
+        x = xvec[i];
+        if ((xp = xml_parent(x)) == NULL)
+            break;
+        // XXX Maybe we could do this in xpath code if we use xpath_vec_ctx instead
+        if ((y = xml_spec(x)) == NULL)
+            break;
+        if (i == 0){
+            x0 = x;
+            y0 = y;
+            x0p = xp;
+            if ((yp = xml_spec(xp)) == NULL)
+                break;
+            if (yang_keyword_get(y) == Y_LEAF_LIST){
+            }
+            else if (yang_keyword_get(yp) == Y_LIST &&
+                     (cvk = yang_cvec_get(yp)) != NULL &&
+                     cvec_len(cvk) == 1){
+                /* Only allow single key lists */
+            }
+            else
+                break;
+        }
+        else if (y0 != y || x0p != xp)
+            break;
+    }
+    // Does not work in some cases for LISTs
+    if (i == xlen && x0 != NULL && xml_parent(x0) && xml_spec(x0)){
+        *search = 1;
+        *x0pp = x0;
+    }
+    return 0;
+}
+
+/*! Create artificial object for match_base_child API
+ *
+ * @param[in]  x0p
+ * @param[in]  yc
+ * @param[in]  body
+ * @param[out] x0cp
+ * @retval     0    OK
+ * @retval    -1    Error
+ * Consider moving as uitlity functions to match_base_child
+ */
+static int
+match_leafref_child_leaflist(cxobj     *x0p,
+                             yang_stmt *yc,
+                             char      *body,
+                             cxobj    **x0cp)
+{
+    int    retval = -1;
+    char  *name;
+    cxobj *xf = NULL;
+
+    name = yang_argument_get(yc);
+    if (clixon_xml_parse_va(YB_NONE, NULL, &xf, NULL, "<%s>%s</%s>",
+                            name, body, name) < 0)
+        goto done;
+    if (xml_rootchild(xf, 0, &xf) < 0)
+        goto done;
+    xml_spec_set(xf, yc);
+    if (match_base_child(x0p, xf, yc, x0cp) < 0)
+        goto done;
+    retval = 0;
+ done:
+    if (xf)
+        xml_free(xf);
+    return retval;
+}
+
+/*! Create artificial object for match_base_child API
+ *
+ * @param[in]  x0
+ * @param[in]  x0p
+ * @param[in]  yc
+ * @param[in]  body
+ * @param[out] x0cp
+ * @retval     0    OK
+ * @retval    -1    Error
+ * Consider moving as uitlity functions to match_base_child
+ */
+static int
+match_leafref_child_list(cxobj     *x0,
+                         cxobj     *x0p,
+                         yang_stmt *yc,
+                         char      *body,
+                         cxobj    **x0cp)
+{
+    int    retval = -1;
+    cxobj *x1 = NULL;
+    char  *ns = NULL;
+    char  *name;
+    int    ret;
+
+    if (xml2ns(x0, NULL, &ns) < 0)
+        goto done;
+    name = yang_argument_get(yc);
+    if (clixon_xml_parse_va(YB_NONE, NULL, &x1, NULL, "<%s xmlns=\"%s\"><%s>%s</%s></%s>",
+                            name,
+                            ns,
+                            xml_name(x0),
+                            body,
+                            xml_name(x0),
+                            name) < 0)
+        goto done;
+    if (xml_rootchild(x1, 0, &x1) < 0)
+        goto done;
+    xml_spec_set(x1, yc);
+    if ((ret = xml_bind_yang(NULL, x1, YB_PARENT, NULL, 0, NULL)) < 0)
+        goto done;
+    if (ret == 0)
+        ;
+    if (match_base_child(xml_parent(x0p), x1, yc, x0cp) < 0)
+        goto done;
+    retval = 0;
+ done:
+    if (x1)
+        xml_free(x1);
+    return retval;
+}
+
+/*! Do binary search of body in ni search cache
+ *
+ * @param[in]  xpath  leafref xpath
+ * @param[in]  body   Body to search for
+ * @param[in]  x0     Cached x0
+ * @param[in]  ytype  leafref type for errmsg
+ * @param[out] xret   Matched object
+ * @retval     1      Validation OK
+ * @retval     0      Validation failed
+ * @retval    -1      Error
+ */
+static int
+leafref_opt_search(char      *xpath,
+                   cxobj     *xt,
+                   cxobj     *x0,
+                   yang_stmt *ytype,
+                   cxobj    **xret)
+{
+    int        retval = -1;
+    cxobj     *x0p;
+    yang_stmt *y0;
+    yang_stmt *y0p;
+    cxobj     *myx = NULL;
+    cvec      *cvk;
+    cg_var    *cvi;
+    char      *body;
+
+    body = xml_body(xt);
+    y0 = xml_spec(x0);
+    x0p = xml_parent(x0);
+    y0p = xml_spec(x0p);
+    if (yang_keyword_get(y0) == Y_LEAF_LIST){
+        if (match_leafref_child_leaflist(x0p, y0, body, &myx) < 0)
+            goto done;
+    }
+    else if (yang_keyword_get(y0p) == Y_LIST &&
+             (cvk = yang_cvec_get(y0p)) != NULL &&
+             (cvi = cvec_i(cvk, 0)) != NULL &&
+             strcmp(cv_string_get(cvi), yang_argument_get(y0)) == 0){
+        if (match_leafref_child_list(x0, x0p, y0p, body, &myx) < 0)
+            goto done;
+    }
+    else if (yang_keyword_get(y0) == Y_LEAF){
+        if (strcmp(xml_body(x0), body) == 0)
+            myx = x0;
+    }
+    else {
+        fprintf(stderr, "%s y0: %s y0p:%s\n", __FUNCTION__,
+                yang_key2str(yang_keyword_get(y0)),
+                yang_key2str(yang_keyword_get(y0p)));
+        if (match_leafref_child_leaflist(x0p, y0, body, &myx) < 0)
+            goto done;
+    }
+    if (myx == NULL){
+        if (validate_leafref_err(xpath, xt, xml_spec(xt), ytype, xret) < 0)
+            goto done;
+        goto fail;
+    }
+    retval = 1;
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Leafref optimization init
+ *
+ * @param[in]  h  Clixon handle
+ * @retval     0  OK
+ */
+static int
+leafref_opt_init(clixon_handle h)
+{
+    return 0;
+}
+
+/*! Leafref optimization exit
+ *
+ * @param[in]  h  Clixon handle
+ * @retval     0  OK
+ */
+int
+leafref_opt_exit(clixon_handle h)
+{
+    leafref_opt_free(&leafref_opt);
+    return 0;
+}
+
+#endif /* LEAFREF_OPTIMIZE */
 
 /*! Validate xml node of type leafref, ensure the value is one of that path's reference
  *
  * @param[in]  xt    XML leaf node of type leafref
- * @param[in]  ys    Yang spec of leaf
+ * @param[in]  yt    Yang spec of leaf
  * @param[in]  ytype Yang type statement belonging to the XML node
  * @param[out] xret  Error XML tree. Free with xml_free after use
  * @retval     1     Validation OK
  * @retval     0     Validation failed
  * @retval    -1     Error
- * From rfc7950 
+ * From rfc7950
  * Sec 9.9:
  *     The leafref built-in type is restricted to the value space of some
  *  leaf or leaf-list node in the schema tree and optionally further
@@ -110,33 +560,37 @@
  *  in addition to the definition in Section 6.4.1:
  *   o  If the "path" statement is defined within a typedef, the context
  *      node is the leaf or leaf-list node in the data tree that
- *      references the typedef. (ie ys)
+ *      references the typedef. (ie yt)
  *   o  Otherwise, the context node is the node in the data tree for which
- *      the "path" statement is defined. (ie ys)
- * 
+ *      the "path" statement is defined. (ie yt)
  */
 static int
 validate_leafref(cxobj     *xt,
-                 yang_stmt *ys,
+                 yang_stmt *yt,
                  yang_stmt *ytype,
                  cxobj    **xret)
 {
-    int          retval = -1;
-    yang_stmt   *ypath;
-    yang_stmt   *yreqi;
-    cxobj      **xvec = NULL;
-    cxobj       *x;
-    int          i;
-    size_t       xlen = 0;
-    char        *leafrefbody;
-    char        *leafbody;
-    cvec        *nsc = NULL;
-    cbuf        *cberr = NULL;
-    char        *path_arg;
-    cg_var      *cv;
-    int          require_instance = 1;
+    int        retval = -1;
+    yang_stmt *ypath;
+    yang_stmt *yreqi;
+    cxobj    **xvec = NULL;
+    size_t     xlen = 0;
+    cxobj     *x;
+    int        i;
+    char      *leafrefbody;
+    char      *leafbody;
+    cvec      *nsc = NULL;
+    char      *xpath;
+    cg_var    *cv;
+    int        require_instance = 1;
+#ifdef LEAFREF_OPTIMIZE
+    int        ret;
+#endif
 
     /* require instance */
+#ifdef CLIXON_RELAX_VALIDATE
+    goto ok;
+#endif
     if ((yreqi = yang_find(ytype, Y_REQUIRE_INSTANCE, NULL)) != NULL){
         if ((cv = yang_cv_get(yreqi)) != NULL) /* shouldn't happen */
             require_instance = cv_bool_get(cv);
@@ -145,57 +599,83 @@ validate_leafref(cxobj     *xt,
     if (require_instance == 0)
         goto ok;
     if ((ypath = yang_find(ytype, Y_PATH, NULL)) == NULL){
-        if ((cberr = cbuf_new()) == NULL){
-            clixon_err(OE_UNIX, errno, "cbuf_new");
-            goto done;
-        }
-        cprintf(cberr, "Leafref requires path statement");
         if (xret && netconf_missing_element_xml(xret, "application",
                                                 yang_argument_get(ytype),
-                                                cbuf_get(cberr)) < 0)
+                                                "Leafref requires path statement") < 0)
             goto done;
         goto fail;
     }
-    if ((path_arg = yang_argument_get(ypath)) == NULL){
+    if ((xpath = yang_argument_get(ypath)) == NULL){
         clixon_err(OE_YANG, 0, "No argument for Y_PATH");
         goto done;
     }
     if ((leafrefbody = xml_body(xt)) == NULL)
         goto ok;
-    if (xml_nsctx_yang(ys, &nsc) < 0)
+    if (xml_nsctx_yang(yt, &nsc) < 0)
         goto done;
-    if (xpath_vec(xt, nsc, "%s", &xvec, &xlen, path_arg) < 0)
-        goto done;
-    for (i = 0; i < xlen; i++) {
-        x = xvec[i];
-        if ((leafbody = xml_body(x)) == NULL)
-            continue;
-        if (strcmp(leafbody, leafrefbody) == 0)
-            break;
-    }
-    if (i==xlen){
-        if ((cberr = cbuf_new()) == NULL){
-            clixon_err(OE_UNIX, errno, "cbuf_new");
+#ifdef LEAFREF_OPTIMIZE
+    if (yt == leafref_opt.lc_cache_yang &&
+        leafref_opt.lc_cache_x0 &&
+        leafref_opt.lc_cache_xpath &&
+        strcmp(xpath, leafref_opt.lc_cache_xpath) == 0){
+        if ((ret = leafref_opt_cache_check(xt, leafref_opt.lc_cache_x0, xpath, 0)) < 0)
             goto done;
+        if (ret == 1){
+            xvec = leafref_opt.lc_cache_xvec;
+            xlen = leafref_opt.lc_cache_xlen;
         }
-        /* RFC 7950 15.5 requires:
-           error-tag:      data-missing
-           error-app-tag:  instance-required
-           error-path:     Path to the instance-identifier or leafref leaf.
-         */
-        if (xret && netconf_missing_yang_xml(xret, path_arg, "instance-required", leafrefbody, NULL) < 0)
-            goto done;
-        goto fail;
     }
+#endif /* LEAFREF_OPTIMIZE */
+    if (xvec == NULL)
+        if (xpath_vec(xt, nsc, "%s", &xvec, &xlen, xpath) < 0)
+            goto done;
+#ifdef LEAFREF_OPTIMIZE
+    if (yt != leafref_opt.lc_cache_yang ||
+        leafref_opt.lc_cache_xpath == NULL ||
+        strcmp(xpath, leafref_opt.lc_cache_xpath) != 0){
+        if (leafref_opt_cache_new(yt, xt, xpath, xvec, xlen) < 0)
+            goto done;
+        leafref_opt.lc_bin_search = 0;
+        leafref_opt.lc_bin_x0 = NULL;
+        if (leafref_opt_search_detect(xvec, xlen,
+                                      &leafref_opt.lc_bin_search,
+                                      &leafref_opt.lc_bin_x0) < 0)
+            goto done;
+    }
+    if (leafref_opt.lc_bin_search){
+        if ((ret = leafref_opt_search(xpath, xt, leafref_opt.lc_bin_x0, ytype, xret)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
+    else
+#endif
+        {
+            for (i = 0; i < xlen; i++) {
+                x = xvec[i];
+                if ((leafbody = xml_body(x)) == NULL)
+                    continue;
+                if (strcmp(leafbody, leafrefbody) == 0)
+                    break;
+            }
+            if (i==xlen){
+                if (validate_leafref_err(xpath, xt, yt, ytype, xret) < 0)
+                    goto done;
+                goto fail;
+            }
+        }
  ok:
     retval = 1;
  done:
-    if (cberr)
-        cbuf_free(cberr);
     if (nsc)
         xml_nsctx_free(nsc);
+#ifdef LEAFREF_OPTIMIZE
+    if (xvec != leafref_opt.lc_cache_xvec)
+        free(xvec);
+#else
     if (xvec)
         free(xvec);
+#endif
     return retval;
  fail:
     retval = 0;
@@ -242,6 +722,7 @@ validate_identityref(cxobj     *xt,
     cbuf       *cb = NULL;
     cvec       *idrefvec; /* Derived identityref list: (module:id)**/
     yang_stmt  *ymod;
+    char       *ns = NULL;
 
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_UNIX, errno, "cbuf_new");
@@ -272,21 +753,26 @@ validate_identityref(cxobj     *xt,
             goto done;
         goto fail;
     }
-
-    /* idref from prefix:id to module:id */
-    if (prefix == NULL)
-        ymod = ys_module(ys);
-    else{ /* from prefix to name */
-        ymod = yang_find_module_by_prefix_yspec(ys_spec(ys), prefix);
+    /* idref prefix to module */
+    if (xml2ns(xt, prefix, &ns) < 0)
+        goto done;
+    if (ns != NULL)
+        ymod = yang_find_module_by_namespace(ys_spec(ytype), ns);
+    else
+        ymod = NULL;
+    if (ymod == NULL){
+        /* idref from prefix:id to module:id */
+        if (prefix == NULL)
+            ymod = ys_module(ys);
+        else /* from prefix to name */
+            ymod = yang_find_module_by_prefix_yspec(ys_spec(ys), prefix);
     }
     if (ymod == NULL){
-        cprintf(cberr, "Identityref validation failed, %s not derived from %s in %s.yang",
+        cprintf(cberr, "Identityref validation failed, %s not derived from %s ",
                 node,
-                yang_argument_get(ybaseid),
-                yang_argument_get(ys_module(ybaseid)));
-#ifdef YANG_SPEC_LINENR
-        cprintf(cberr, ":%d", yang_linenum_get(ybaseid));
-#endif
+                yang_argument_get(ybaseid));
+        if (validate_errmsg(&cberr, xt, ybaseid) < 0)
+            goto done;
         if (xret && netconf_operation_failed_xml(xret, "application", cbuf_get(cberr)) < 0)
             goto done;
         goto fail;
@@ -298,14 +784,11 @@ validate_identityref(cxobj     *xt,
      */
     idrefvec = yang_cvec_get(ybaseid);
     if (cvec_find(idrefvec, idref) == NULL){
-
-        cprintf(cberr, "Identityref validation failed, %s not derived from %s in %s.yang",
+        cprintf(cberr, "Identityref validation failed, %s not derived from %s ",
                 node,
-                yang_argument_get(ybaseid),
-                yang_argument_get(ys_module(ybaseid)));
-#ifdef YANG_SPEC_LINENR
-                cprintf(cberr, ":%d", yang_linenum_get(ybaseid));
-#endif
+                yang_argument_get(ybaseid));
+        if (validate_errmsg(&cberr, xt, ybaseid) < 0)
+            goto done;
         if (xret && netconf_operation_failed_xml(xret, "application", cbuf_get(cberr)) < 0)
             goto done;
         goto fail;
@@ -330,7 +813,7 @@ validate_identityref(cxobj     *xt,
  *
  * @param[in]  h     Clixon handle
  * @param[in]  xrpc  XML node to be validated
- * @param[in]  expanddefault 
+ * @param[in]  expand default
  * @param[out] xret  Error XML tree. Free with xml_free after use
  * @retval     1     Validation OK
  * @retval     0     Validation failed
@@ -376,11 +859,12 @@ xml_yang_validate_rpc(clixon_handle h,
                       int           expanddefault,
                       cxobj       **xret)
 {
-    int        retval = -1;
-    cxobj     *xn;       /* rpc name */
-    char      *rpcprefix;
-    char      *namespace = NULL;
-    int        ret;
+    int    retval = -1;
+    cxobj *xn;       /* rpc name */
+    char  *rpcprefix;
+    char  *namespace = NULL;
+    int    ix;
+    int    ret;
 
     if (strcmp(xml_name(xrpc), "rpc")){
         clixon_err(OE_XML, EINVAL, "Expected RPC");
@@ -395,15 +879,15 @@ xml_yang_validate_rpc(clixon_handle h,
             goto done;
         goto fail;
     }
-    xn = NULL;
     /* xn is name of rpc, ie <rcp><xn/></rpc> */
-    while ((xn = xml_child_each(xrpc, xn, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xn = xml_child_iter(xrpc, &ix, CX_ELMNT)) != NULL) {
         if (xml_spec(xn) == NULL){
             if (xret && netconf_unknown_element_xml(xret, "application", xml_name(xn), NULL) < 0)
                 goto done;
             goto fail;
         }
-        if ((ret = xml_yang_validate_all(h, xn, xret)) < 0)
+        if ((ret = xml_yang_validate_all(h, xn, 0, xret)) < 0)
             goto done; /* error or validation fail */
         if (ret == 0)
             goto fail;
@@ -435,6 +919,7 @@ xml_yang_validate_rpc_reply(clixon_handle h,
     cxobj     *xn;       /* rpc name */
     char      *rpcprefix;
     char      *namespace = NULL;
+    int        ix;
     int        ret;
 
     if (strcmp(xml_name(xrpc), "rpc-reply")){
@@ -452,9 +937,9 @@ xml_yang_validate_rpc_reply(clixon_handle h,
             goto done;
         goto fail;
     }
-    xn = NULL;
     /* xn is name of rpc, ie <rcp><xn/></rpc> */
-    while ((xn = xml_child_each(xrpc, xn, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xn = xml_child_iter(xrpc, &ix, CX_ELMNT)) != NULL) {
         /* OK and rpc-error are not explicit in ietf-netconf.yang.  Why are they hardcoded ? */
         if (strcmp(xml_name(xn), "ok") == 0 || strcmp(xml_name(xn), "rpc-error") == 0){
             continue;
@@ -464,7 +949,7 @@ xml_yang_validate_rpc_reply(clixon_handle h,
                 goto done;
             goto fail;
         }
-        if ((ret = xml_yang_validate_all(h, xn, xret)) < 0)
+        if ((ret = xml_yang_validate_all(h, xn, 0, xret)) < 0)
             goto done; /* error or validation fail */
         if (ret == 0)
             goto fail;
@@ -499,7 +984,7 @@ xml_yang_validate_rpc_reply(clixon_handle h,
  * From RFC7950 Sec 7.9.3
  *  1. Default case,  the default if no child nodes from any of the choice's cases exist
  *  2. Default for child nodes under a case are only used if one of the nodes under that case
- *     is present 
+ *     is present
  */
 static int
 check_choice(cxobj     *xp,
@@ -513,9 +998,10 @@ check_choice(cxobj     *xp,
     cxobj     *x;
     yang_stmt *y;
     yang_stmt *yp;
+    int        ix;
 
-    x = NULL; /* Find a child with same yang spec */
-    while ((x = xml_child_each(xp, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xp, &ix, CX_ELMNT)) != NULL) {
         if (x == xt)
             continue;
         y = xml_spec(x);
@@ -549,7 +1035,7 @@ check_choice(cxobj     *xp,
     goto done;
 }
 
-/*! Check if an xml node xt is a part of a choice and have >1 siblings 
+/*! Check if an xml node xt is a part of a choice and have >1 siblings
  *
  * @param[in]  xt    XML node to be validated
  * @param[in]  yt    xt:s yang statement
@@ -569,13 +1055,8 @@ check_choice_child(cxobj     *xt,
     yang_stmt *ytp;      /* yt:s parent */
     yang_stmt *ytcase = NULL;   /* yt:s parent case if any */
     yang_stmt *ytchoice = NULL;
-    int        ret;
     cxobj     *xp;
-#if 0
-    cxobj     *x;
-    yang_stmt *yp;
-    yang_stmt *y;
-#endif
+    int        ret;
 
     if ((ytp = yang_parent_get(yt)) == NULL)
         goto ok;
@@ -594,40 +1075,10 @@ check_choice_child(cxobj     *xt,
     }
     if ((xp = xml_parent(xt)) == NULL)
         goto ok;
-#if 1
     if ((ret = check_choice(xp, ytchoice, ytcase, xt, yt, xret)) < 0)
         goto done;
     if (ret == 0)
         goto fail;
-#else
-    x = NULL; /* Find a child with same yang spec */
-    while ((x = xml_child_each(xp, x, CX_ELMNT)) != NULL) {
-        if (x == xt)
-            continue;
-        y = xml_spec(x);
-        if (y == yt) /* eg same list */
-            continue;
-        yp = yang_parent_get(y);
-        switch (yang_keyword_get(yp)){
-        case Y_CASE:
-            if (yang_parent_get(yp) != ytchoice) /* Not same choice (not relevant)  */
-                continue;
-            if (yp == ytcase) /* same choice but different case */
-                continue;
-            break;
-        case Y_CHOICE:
-            if (yp != ytchoice) /* Not same choice (not relevant) */
-                continue;
-            break;
-        default:
-            continue; /* not choice */
-            break;
-        }
-        if (xret && netconf_bad_element_xml(xret, "application", xml_name(x), "Element in choice statement already exists") < 0)
-            goto done;
-        goto fail;
-    } /* while */
-#endif
  ok:
     retval = 1;
  done:
@@ -761,7 +1212,6 @@ choice_mandatory_check(cxobj     *xt,
     return retval;
 }
 
-
 /*! Find yang node which is ancestor of ys (or ys itself) and child of ytop
  *
  * Assume tree: ytop ... ys
@@ -796,13 +1246,13 @@ yang_ancestor_child(yang_stmt  *ys,
     return 0;
 }
 
-/*! Check mandatory nodes in current case 
+/*! Check mandatory nodes in current case
  *
  * RFC7950 7.9.4 states:
  *   if this ancestor is a case node, the constraint is
  *   enforced if any other node from the case exists.
  * Algorithm uses a yang mark flag to detect if mandatory xml nodes exist:
- * A priori: 
+ * A priori:
  * - xt is any XML node
  * - xt has a choice child with YANG node yc (The xt child is not needed)
  * Algoritm:
@@ -825,17 +1275,18 @@ check_mandatory_case(cxobj     *xt,
                      yang_stmt *yc,
                      cxobj    **xret)
 {
-    int retval = 0;
+    int        retval = 0;
     cxobj     *x;
     yang_stmt *y;
     yang_stmt *ym;
     yang_stmt *ycnew;
     yang_stmt *ycase;
+    int        ix;
     int        ret;
 
     ycase = NULL;
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((y = xml_spec(x)) != NULL &&
             yang_ancestor_child(y, yc, &ym, &ycnew) != 0 &&
             yang_keyword_get(ycnew) == Y_CASE){
@@ -898,7 +1349,6 @@ static int
 check_mandatory(cxobj     *xt,
                 yang_stmt *yt,
                 cxobj    **xret)
-
 {
     int        retval = -1;
     cxobj     *x;
@@ -907,6 +1357,7 @@ check_mandatory(cxobj     *xt,
     yang_stmt *yp;
     cbuf      *cb = NULL;
     int        inext;
+    int        ix;
     int        ret;
 
     if (yt == NULL || !yang_config(yt)){
@@ -924,8 +1375,8 @@ check_mandatory(cxobj     *xt,
         /* Choice is more complex because of choice/case structure and possibly hierarchical */
         if (yang_keyword_get(yc) == Y_CHOICE){
             if (yang_xml_mandatory(xt, yc)){
-                x = NULL;
-                while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+                ix = 0;
+                while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
                     if ((y = xml_spec(x)) != NULL &&
                         (yp = yang_choice(y)) != NULL &&
                         yp == yc){
@@ -933,7 +1384,7 @@ check_mandatory(cxobj     *xt,
                     }
                 }
                 if (x == NULL){
-                    /* @see RFC7950: 15.6 Error Message for Data That Violates 
+                    /* @see RFC7950: 15.6 Error Message for Data That Violates
                      * a Mandatory "choice" Statement */
                     if (xret && netconf_missing_choice_xml(xret, xt, yang_argument_get(yc), NULL) < 0)
                         goto done;
@@ -958,21 +1409,28 @@ check_mandatory(cxobj     *xt,
             if (yang_config(yc)==0)
                  break;
             /* Find a child with the mandatory yang */
-            x = NULL;
-            while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+            ix = 0;
+            while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
                 if ((y = xml_spec(x)) != NULL
                     && y==yc)
                     break; /* got it */
             }
             if (x == NULL){
+#ifdef CLIXON_RELAX_VALIDATE
+                clixon_log(NULL, LOG_WARNING, "Missing mandatory XML %s node in YANG module %s", yang_argument_get(yc), yang_filename_get(ys_module(yc)));
+#else
                 if ((cb = cbuf_new()) == NULL){
                     clixon_err(OE_UNIX, errno, "cbuf_new");
                     goto done;
                 }
-                cprintf(cb, "Mandatory variable of %s in module %s", xml_name(xt), yang_argument_get(ys_module(yc)));
+                cprintf(cb, "Missing mandatory XML %s node. ", yang_argument_get(yc));
+                if (validate_errmsg(&cb, xt, yc) < 0)
+                    goto done;
                 if (xret && netconf_missing_element_xml(xret, "application", yang_argument_get(yc), cbuf_get(cb)) < 0)
                             goto done;
+                clixon_debug(CLIXON_DBG_YANG, "Unknown XML element %s: %s", yang_argument_get(yc), cbuf_get(cb));
                 goto fail;
+#endif
             }
             break;
         default:
@@ -1015,16 +1473,18 @@ xml_yang_validate_add(clixon_handle h,
                       cxobj        *xt,
                       cxobj       **xret)
 {
-    int          retval = -1;
-    cg_var      *cv = NULL;
-    char        *reason = NULL;
-    yang_stmt   *yt;   /* yang spec of xt going in */
-    char        *body;
-    int          ret;
-    cxobj       *x;
-    cg_var      *cv0;
-    enum cv_type cvtype;
+    int            retval = -1;
+    cg_var        *cv = NULL;
+    char          *reason = NULL;
+    yang_stmt     *yt;   /* yang spec of xt going in */
+    char          *body;
+    cxobj         *x;
+    cg_var        *cv0;
+    enum cv_type   cvtype;
     validate_level vl = VL_NONE;
+    cbuf          *cb = NULL;
+    int            ix;
+    int            ret;
 
     if (clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT")){
         if ((ret = xml_yang_mount_get(h, xt, &vl, NULL, NULL)) < 0)
@@ -1033,7 +1493,7 @@ xml_yang_validate_add(clixon_handle h,
         if (ret == 1 && vl == VL_NONE)
             goto ok;
     }
-    /* if not given by argument (overide) use default link 
+    /* if not given by argument (overide) use default link
        and !Node has a config sub-statement and it is false */
     if ((yt = xml_spec(xt)) != NULL && yang_config(yt) != 0){
         if ((ret = check_choice_child(xt, yt, xret)) < 0)
@@ -1065,6 +1525,13 @@ xml_yang_validate_add(clixon_handle h,
                         goto done;
                     goto fail;
                 }
+                if (cvtype != CGV_EMPTY && cvtype != CGV_VOID){
+                    if (cv_parse1("", cv, &reason) != 1){
+                        if (xret && netconf_bad_element_xml(xret, "application",  yang_argument_get(yt), reason) < 0)
+                            goto done;
+                        goto fail;
+                    }
+                }
             }
             else{
                 if (cv_parse1(body, cv, &reason) != 1){
@@ -1076,7 +1543,14 @@ xml_yang_validate_add(clixon_handle h,
             if ((ret = ys_cv_validate(h, cv, yt, NULL, &reason)) < 0)
                 goto done;
             if (ret == 0){
-                if (xret && netconf_bad_element_xml(xret, "application",  yang_argument_get(yt), reason) < 0)
+                if ((cb = cbuf_new()) == NULL){
+                    clixon_err(OE_UNIX, errno, "cbuf_new");
+                    goto done;
+                }
+                cprintf(cb, "%s: ", reason);
+                if (validate_errmsg(&cb, xt, yt) < 0)
+                    goto done;
+                if (xret && netconf_bad_element_xml(xret, "application",  yang_argument_get(yt), cbuf_get(cb)) < 0)
                     goto done;
                 goto fail;
             }
@@ -1085,8 +1559,8 @@ xml_yang_validate_add(clixon_handle h,
             break;
         }
     }
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((ret = xml_yang_validate_add(h, x, xret)) < 0)
             goto done;
         if (ret == 0)
@@ -1095,6 +1569,8 @@ xml_yang_validate_add(clixon_handle h,
   ok:
     retval = 1;
  done:
+    if (cb)
+        cbuf_free(cb);
     if (cv)
         cv_free(cv);
     if (reason)
@@ -1113,15 +1589,16 @@ xml_yang_validate_add(clixon_handle h,
  * @retval    -1      Error
  */
 int
-xml_yang_validate_list_key_only(cxobj        *xt,
-                                cxobj       **xret)
+xml_yang_validate_list_key_only(cxobj  *xt,
+                                cxobj **xret)
 {
     int        retval = -1;
     yang_stmt *yt;   /* yang spec of xt going in */
-    int        ret;
     cxobj     *x;
+    int        ix;
+    int        ret;
 
-    /* if not given by argument (override) use default link 
+    /* if not given by argument (override) use default link
        and !Node has a config sub-statement and it is false */
     if ((yt = xml_spec(xt)) != NULL &&
         yang_config(yt) != 0 &&
@@ -1131,8 +1608,8 @@ xml_yang_validate_list_key_only(cxobj        *xt,
         if (ret == 0)
             goto fail;
     }
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((ret = xml_yang_validate_list_key_only(x, xret)) < 0)
             goto done;
         if (ret == 0)
@@ -1146,6 +1623,18 @@ xml_yang_validate_list_key_only(cxobj        *xt,
     goto done;
 }
 
+/*! Validate a leaf of type union.
+ *
+ * For union, we need to validate against all subtypes, and if any validates, then it is OK.
+ * @param[in]  h         Clixon handle
+ * @param[in]  xt        XML node to be validated
+ * @param[in]  yt        Yang spec of xt
+ * @param[in]  yrestype  Yang spec of union type
+ * @param[out] xret      Error XML tree. if retval=0. Free with xml_free after use
+ * @retval     1         Validation OK
+ * @retval     0         Validation failed (xret set)
+ * @retval    -1         Error
+  */
 static int
 xml_yang_validate_leaf_union(clixon_handle h,
                              cxobj        *xt,
@@ -1154,12 +1643,14 @@ xml_yang_validate_leaf_union(clixon_handle h,
                              cxobj       **xret)
 {
     int        retval = -1;
-    int        ret;
     yang_stmt *ytsub;
     cxobj     *xret1 = NULL;
     yang_stmt *ytype; /* resolved type */
     char      *restype;
     int        inext;
+    char      *val;
+    char      *reason = NULL;
+    int        ret;
 
     /* Enough that one is valid, eg returns 1,otherwise fail */
     inext = 0;
@@ -1172,7 +1663,6 @@ xml_yang_validate_leaf_union(clixon_handle h,
                               NULL, NULL, NULL, NULL) < 0)
             goto done;
         restype = ytype?yang_argument_get(ytype):NULL;
-        ret = 1; /* If not leafref/identityref it is valid on this level */
         if (strcmp(restype, "leafref") == 0){
             if ((ret = validate_leafref(xt, yt, ytype, &xret1)) < 0) // XXX
                 goto done;
@@ -1184,6 +1674,28 @@ xml_yang_validate_leaf_union(clixon_handle h,
         else if (strcmp("union", yang_argument_get(ytsub)) == 0){
             if ((ret = xml_yang_validate_leaf_union(h, xt, yt, ytype, &xret1)) < 0)
                 goto done;
+        }
+        else {
+            /* Non-leafref/identityref/union: validate value matches this
+             * branch type constraints so we dont unconditionally accept it.
+             * See https://github.com/clicon/clixon/issues/498
+             */
+            val = xml_body(xt);
+            if (val == NULL)
+                val = "";
+            if ((ret = ys_cv_validate_union_one(h, yt, &reason, ytsub,
+                                                yang_argument_get(ytsub), val)) < 0)
+                goto done;
+            if (ret == 0){
+                if (netconf_bad_element_xml(&xret1, "application",
+                                            xml_name(xt),
+                                            reason ? reason : "Union type validation failed") < 0)
+                    goto done;
+            }
+            if (reason){
+                free(reason);
+                reason = NULL;
+            }
         }
         if (ret == 1)
             break;
@@ -1197,12 +1709,21 @@ xml_yang_validate_leaf_union(clixon_handle h,
             xret1 = NULL;
         }
     }
-    if (ytsub == NULL)
+    if (ytsub == NULL) /* If not break from loop */
         goto fail;
+    /* Union validation succeeded: clear any error from failed branches
+     * to prevent error leakage to the caller
+     */
+    if (*xret){
+        xml_free(*xret);
+        *xret = NULL;
+    }
     retval = 1;
  done:
     if (xret1)
         xml_free(xret1);
+    if (reason)
+        free(reason);
     return retval;
  fail:
     retval = 0;
@@ -1211,8 +1732,9 @@ xml_yang_validate_leaf_union(clixon_handle h,
 
 /*! Validate a single XML node with yang specification for all (not only added) entries
  *
- * 1. Check leafrefs. Eg you delete a leaf and a leafref references it.
- * @param[in]  xt  XML node to be validated
+ * @param[in]  h     Clixon handle
+ * @param[in]  xt    XML node to be validated
+ * @param[in]  state 0: ignore state, 1: also validate state (non-config)
  * @param[out] xret  Error XML tree (if retval=0). Free with xml_free after use
  * @retval     1     Validation OK
  * @retval     0     Validation failed (cbret set)
@@ -1220,7 +1742,7 @@ xml_yang_validate_leaf_union(clixon_handle h,
  * @code
  *   cxobj *x;
  *   cbuf *xret = NULL;
- *   if ((ret = xml_yang_validate_all(h, x, &xret)) < 0)
+ *   if ((ret = xml_yang_validate_all(h, x, 0, &xret)) < 0)
  *      err;
  *   if (ret == 0)
  *      fail;
@@ -1229,10 +1751,11 @@ xml_yang_validate_leaf_union(clixon_handle h,
  * @see xml_yang_validate_add
  * @see xml_yang_validate_rpc
  */
-int
-xml_yang_validate_all(clixon_handle h,
-                      cxobj        *xt,
-                      cxobj       **xret)
+static int
+xml_yang_validate_all1(clixon_handle h,
+                       cxobj        *xt,
+                       int           state,
+                       cxobj       **xret)
 {
     int        retval = -1;
     yang_stmt *yt;  /* yang node associated with xt */
@@ -1241,7 +1764,6 @@ xml_yang_validate_all(clixon_handle h,
     char      *xpath;
     char      *xpath1 = NULL;
     int        nr;
-    int        ret;
     cxobj     *x;
     cxobj     *xp;
     char      *ns = NULL;
@@ -1251,21 +1773,34 @@ xml_yang_validate_all(clixon_handle h,
     validate_level vl = VL_NONE;
     int        saw_node = 0;
     int        inext;
+    int        ix;
+    int        ret;
 
     if (clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT")){
         if ((ret = xml_yang_mount_get(h, xt, &vl, NULL, NULL)) < 0)
             goto done;
         /* Check if validate beyond mountpoints */
-        if (ret == 1 && vl == VL_NONE)
-            goto ok;
+        if (ret == 1){
+            if (vl == VL_NONE)
+                goto ok;
+            /* Race-condition: mount-get gives "potential" validation, but before it actually gets mounted, the validation
+             * is done and fails because of missing yang spec. We check if the yang spec is not yet an actual mount point,
+             * and if so, skip validation (unless skip unknown data already)
+             */
+            if (clicon_option_bool(h, "CLICON_YANG_UNKNOWN_ANYDATA") == 0 &&
+                (yt = xml_spec(xt)) != NULL &&
+                yang_flag_get(yt, YANG_FLAG_MTPOINT) == 0x0) {
+                goto ok;
+            }
+        }
     }
-    /* if not given by argument (overide) use default link 
+    /* if not given by argument (overide) use default link
        and !Node has a config sub-statement and it is false */
     if ((yt = xml_spec(xt)) == NULL){
         if (clicon_option_bool(h, "CLICON_YANG_UNKNOWN_ANYDATA") == 1) {
             clixon_log(h, LOG_WARNING,
                        "%s: %d: No YANG spec for %s, validation skipped",
-                       __FUNCTION__, __LINE__, xml_name(xt));
+                       __func__, __LINE__, xml_name(xt));
             goto ok;
         }
         if ((cb = cbuf_new()) == NULL){
@@ -1281,6 +1816,7 @@ xml_yang_validate_all(clixon_handle h,
             cprintf(cb, " in namespace: %s", ns);
         if (xret && netconf_unknown_element_xml(xret, "application", xml_name(xt), cbuf_get(cb)) < 0)
             goto done;
+        clixon_debug(CLIXON_DBG_YANG, "Unknown XML element: %s", cbuf_get(cb));
         goto fail;
     }
     if (yang_config(yt) != 0){
@@ -1288,16 +1824,18 @@ xml_yang_validate_all(clixon_handle h,
         clixon_debug(CLIXON_DBG_XPATH|CLIXON_DBG_DETAIL, "nr:%d xpath:%s return:%d", nr, xpath1, ret);
         if (ret < 0)
             goto done;
-
         if (hit && nr == 0){
             if ((cb = cbuf_new()) == NULL){
                 clixon_err(OE_UNIX, errno, "cbuf_new");
                 goto done;
             }
-            cprintf(cb, "Failed WHEN condition of %s in module %s (WHEN xpath is %s)",
-                    xml_name(xt),
-                    yang_argument_get(ys_module(yt)),
-                    xpath1);
+            cprintf(cb, "WHEN condition failed, xpath is %s ", xpath1);
+            if (validate_errmsg(&cb, xt, yt) < 0)
+                goto done;
+            clixon_debug(OE_YANG, "Operation failed: %s", cbuf_get(cb));
+#ifdef CLIXON_RELAX_VALIDATE
+            goto ok;
+#endif
             if (xret && netconf_operation_failed_xml(xret, "application",
                                                      cbuf_get(cb)) < 0)
                 goto done;
@@ -1344,11 +1882,14 @@ xml_yang_validate_all(clixon_handle h,
         default:
             break;
         }
-        /* must sub-node RFC 7950 Sec 7.5.3. Can be several. 
+        /* must sub-node RFC 7950 Sec 7.5.3. Can be several.
          * XXX. use yang path instead? */
         inext = 0;
         while ((yc = yn_iter(yt, &inext)) != NULL) {
             if (yang_keyword_get(yc) != Y_MUST)
+                continue;
+            /* Deviate non-supported, see yang_deviation */
+            if (yang_flag_get(yc, YANG_FLAG_NOT_SUPPORT))
                 continue;
             if (!saw_node)
                 clixon_debug_xml(CLIXON_DBG_XPATH, xt, "");
@@ -1357,8 +1898,8 @@ xml_yang_validate_all(clixon_handle h,
             xpath = yang_argument_get(yc); /* "must" has xpath argument */
             clixon_debug(CLIXON_DBG_XPATH, "xpath '%s'", xpath);
             /* the context node is the node in the accessible tree for
-             * which the "must" statement is defined. 
-             * The set of namespace declarations is the set of all "import" statements' 
+             * which the "must" statement is defined.
+             * The set of namespace declarations is the set of all "import" statements'
              */
             if (xml_nsctx_yang(yc, &nsc) < 0)
                 goto done;
@@ -1373,11 +1914,22 @@ xml_yang_validate_all(clixon_handle h,
                     clixon_err(OE_UNIX, errno, "cbuf_new");
                     goto done;
                 }
+                cprintf(cb, "Failed MUST xpath '%s'", xpath);
+#if 1
+                if (ye)
+                    cprintf(cb, " %s ", yang_argument_get(ye));
+                if (validate_errmsg(&cb, xt, yt) < 0)
+                    goto done;
+                if (xret && netconf_operation_failed_xml(xret, "application",
+                                                 cbuf_get(cb)) < 0)
+                    goto done;
+#else
                 cprintf(cb, "Failed MUST xpath '%s' of '%s' in module %s",
                         xpath, xml_name(xt),  yang_argument_get(ys_module(yt)));
                 if (xret && netconf_operation_failed_xml(xret, "application",
                                                  ye?yang_argument_get(ye):cbuf_get(cb)) < 0)
                     goto done;
+#endif
                 goto fail;
             }
             if (nsc){
@@ -1386,9 +1938,11 @@ xml_yang_validate_all(clixon_handle h,
             }
         }
     }
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
-        if ((ret = xml_yang_validate_all(h, x, xret)) < 0)
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+        if (!state && (yc = xml_spec(x)) != NULL && yang_config(yc) == 0)
+            continue; /* skip if non-config */
+        if ((ret = xml_yang_validate_all1(h, x, state, xret)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -1416,25 +1970,61 @@ xml_yang_validate_all(clixon_handle h,
     goto done;
 }
 
-/*! Validate a single XML node with yang specification
+/*! Validate a single XML node completely with yang specification for all (not only added) entries
  *
  * @param[in]  h     Clixon handle
- * @param[out] xret   Error XML tree (if ret == 0). Free with xml_free after use
- * @retval     1      Validation OK
- * @retval     0      Validation failed (xret set)
- * @retval    -1      Error
+ * @param[in]  xt    XML tree to validate
+ * @param[in]  state 0: ignore state, 1: also validate state (non-config)
+ * @param[out] xret  Error XML tree (if ret == 0). Free with xml_free after use
+ * @retval     1     Validation OK
+ * @retval     0     Validation failed (xret set)
+ * @retval    -1     Error
  */
 int
-xml_yang_validate_all_top(clixon_handle h,
-                          cxobj        *xt,
-                          cxobj       **xret)
+xml_yang_validate_all(clixon_handle h,
+                      cxobj        *xt,
+                      int           state,
+                      cxobj       **xret)
 {
-    int    ret;
-    cxobj *x;
+    int retval;
 
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
-        if ((ret = xml_yang_validate_all(h, x, xret)) < 1)
+#ifdef LEAFREF_OPTIMIZE
+    leafref_opt_init(h);
+    retval = xml_yang_validate_all1(h, xt, state, xret);
+    leafref_opt_exit(h);
+#else
+    retval = xml_yang_validate_all1(h, xt, state, xret);
+#endif
+    return retval;
+}
+
+/*! Validate children of an XML node and top-level constraints, eg unique and min-max.
+ *
+ * Validate all entries, not only added entries, but not top-level object itself
+ * @param[in]  h     Clixon handle
+ * @param[in]  xt    XML tree to validate
+ * @param[in]  state 0: ignore state, 1: also validate state (non-config)
+ * @param[out] xret  Error XML tree (if ret == 0). Free with xml_free after use
+ * @retval     1     Validation OK
+ * @retval     0     Validation failed (xret set)
+ * @retval    -1     Error
+ */
+int
+xml_yang_validate_all_state(clixon_handle h,
+                            cxobj        *xt,
+                            int           state,
+                            cxobj       **xret)
+{
+    cxobj     *x;
+    yang_stmt *y;
+    int        ix;
+    int        ret;
+
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+        if (!state && (y = xml_spec(x)) != NULL && yang_config(y) == 0)
+            continue; /* skip if non-config */
+        if ((ret = xml_yang_validate_all(h, x, state, xret)) < 1)
             return ret;
     }
     if ((ret = xml_yang_validate_minmax(xt, 0, xret)) < 1)
@@ -1442,24 +2032,38 @@ xml_yang_validate_all_top(clixon_handle h,
     return 1;
 }
 
+/*! Exit validation module
+ */
+int
+xml_yang_validate_exit(clixon_handle h)
+{
+#ifdef LEAFREF_OPTIMIZE
+    leafref_opt_exit(h);
+#endif
+    return 0;
+}
+
 /*! Check validity of outgoing RPC
  *
  * Rewrite return message if errors
- * @param[in,out]  cbret
- * @retval         0       OK
- * @retval        -1       Error
+ * @param[in]     h
+ * @param[in]     rpcname
+ * @param[in,out] cbret
+ * @retval        1       OK
+ * @retval        0       Failed, bind/validation errors
+ * @retval       -1       Error
  * @note Parses cbret which seems one time too many
  */
 int
 rpc_reply_check(clixon_handle h,
-                char         *rpcname,
+                const char   *rpcname,
                 cbuf         *cbret)
 {
     int        retval = -1;
     cxobj     *x = NULL;
     cxobj     *xret = NULL;
-    int        ret;
     yang_stmt *yspec;
+    int        ret;
 
     if ((yspec =  clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_YANG, ENOENT, "No yang spec9");
@@ -1482,7 +2086,7 @@ rpc_reply_check(clixon_handle h,
     if (ret == 0){
         clixon_debug(CLIXON_DBG_DEFAULT, "failure when validating:%s", cbuf_get(cbret));
         cbuf_reset(cbret);
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail;
     }
@@ -1491,7 +2095,7 @@ rpc_reply_check(clixon_handle h,
     if (ret == 0){
         clixon_debug(CLIXON_DBG_DEFAULT, "failure when validating:%s", cbuf_get(cbret));
         cbuf_reset(cbret);
-        if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail;
     }

@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
   This file is part of CLIXON.
@@ -24,7 +24,7 @@
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
   use your version of this file under the terms of Apache License version 2, indicate
-  your decision by deleting the provisions above and replace them with the 
+  your decision by deleting the provisions above and replace them with the
   notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
   the terms of any one of the Apache License version 2 or the GPL.
@@ -48,7 +48,7 @@
 extern "C" {
 #endif
 
-int     detect_endtag(char *tag, char  ch, int  *state);
+int     detect_endtag(const char *tag, char ch, int *state);
 ssize_t netconf_input_read2(int s, unsigned char *buf, ssize_t buflen, int *eof);
 int     netconf_input_msg2(unsigned char **bufp, size_t *lenp, cbuf *cbmsg,
                            netconf_framing_type framing, int *frame_state, size_t *frame_size,

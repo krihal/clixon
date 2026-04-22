@@ -79,12 +79,18 @@ clixon_yang_parsewrap(void)
    The argument is a string
 
    Example: keyword argument ; keyword ; keyword { keyword argument; } keyword
-*/
 
+   It was difficult to fix + syntax in lex, which is now in yacc, so
+   the first match of the identifier was remove, it should actually be:
+      [A-Za-z_][A-Za-z0-9_\-\.]*
+   but is now:
+      [A-Za-z_][A-Za-z0-9_\-\.]+
+   Instead the first char is checked in ysp_add
+*/
 
 %}
 
-identifier      [A-Za-z_][A-Za-z0-9_\-\.]*
+identifier      [A-Za-z0-9_\-\.]+
 
 %x KEYWORD
 %x DEVIATE
@@ -109,7 +115,6 @@ identifier      [A-Za-z_][A-Za-z0-9_\-\.]*
 <KEYWORD,DEVIATE,DEVIATESTR,BOOLEAN,INTEGER,STRARG,STRING,COMMENT1,UNKNOWN,UNKNOWN2>\r
 <KEYWORD,DEVIATE,DEVIATESTR,STRARG,STRING,UNKNOWN,UNKNOWN2>"/*"    { _YY->yy_lex_state = YYSTATE; BEGIN(COMMENT1); }
 <KEYWORD,DEVIATE,DEVIATESTR,STRARG,STRING,UNKNOWN,UNKNOWN2>"//"    { _YY->yy_lex_state = YYSTATE; BEGIN(COMMENT2); }
-
 
 <KEYWORD>input            { return K_INPUT; } /* No argument */
 <KEYWORD>output           { return K_OUTPUT;} /* No argument */
@@ -312,4 +317,3 @@ yang_scan_exit(clixon_yang_yacc *yy)
     clixon_yang_parselex_destroy();  /* modern */
     return 0;
 }
-

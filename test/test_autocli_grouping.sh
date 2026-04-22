@@ -49,7 +49,7 @@ create @datamodel, cli_auto_create();
 commit("Commit the changes"), cli_commit();
 validate("Validate changes"), cli_validate();
 delete("Delete a configuration item") {
-      @datamodel, cli_auto_del(); 
+      @datamodel, @add:leafref-no-refer, cli_auto_del();
       all("Delete whole candidate configuration"), delete_all("candidate");
 }
 show("Show a particular state of the system"){
@@ -59,7 +59,7 @@ EOF
 
 # Yang specs must be here first for backend. But then the specs are changed but just for CLI
 # Annotate original Yang spec example  directly
-# First annotate /table/parameter 
+# First annotate /table/parameter
 # Had a problem with unknown in grouping -> test uses uses/grouping
 cat <<EOF > $fyang
 module example {
@@ -85,7 +85,7 @@ module example {
            description "a value";
            type string;
         }
-        /* See https://github.com/clicon/clixon-controller/issues/26 
+        /* See https://github.com/clicon/clixon-controller/issues/26
          * reference that goes beyond the scope of this grouping
          */
         leaf-list scope {
@@ -96,10 +96,20 @@ module example {
 /*      leaf-list inscope {
            type leafref {
               path "../iv";
-           } 
+           }
         }
 */
      }
+  }
+  grouping pg4 {
+     leaf value4{
+        description "a value";
+        type string;
+     }
+  }
+  grouping pg5 {
+     description "Empty, see https://github.com/clicon/clixon/issues/579";
+     action reset;
   }
   container table{
     list parameter{
@@ -113,9 +123,11 @@ module example {
       }
       uses pg1;
       uses ext:pg2;
+      uses pg5;
     }
   }
   uses pg1;
+  uses pg4;
 }
 EOF
 
@@ -209,10 +221,10 @@ EOF
     # The testcase assumes enabled
     if ${grouping_treeref}; then
         new "verify grouping is enabled"
-        expectpart "$($clixon_cli -f $cfg -G -1 2>&1)" 0 "@grouping--top--data--example--pg1" "@grouping--top--data--example-external--pg2" # "@grouping--top--data--example-external--pg3"
+        expectpart "$($clixon_cli -f $cfg -G -1 2>&1)" 0 "@top:data:example::grouping:pg1" "@top:data:example-external::grouping:pg2"
     else
         new "verify grouping is disabled"
-        expectpart "$($clixon_cli -f $cfg -G -1 2>&1)" 0 --not-- "@grouping--top--data--example--pg1" "@grouping--top--data--example-external--pg2" "@grouping--top--data-example-external-pg3"
+        expectpart "$($clixon_cli -f $cfg -G -1 2>&1)" 0 --not-- "@top:data:example::grouping:pg1" "@top:data:example-external::grouping:pg2"
     fi
 
     new "set top-level grouping"
@@ -241,7 +253,7 @@ EOF
 
     new "set leafref lack origin"
     expectpart "$($clixon_cli -f $cfg -1 set table parameter x index1 a scope 43)" 0 ""
-    
+
     new "validate expect fail"
     expectpart "$($clixon_cli -f $cfg -1 validate 2>&1)" 255 "data-missing" "instance-required : ../../value0"
 

@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -66,7 +66,6 @@
 /* clixon */
 #include <clixon/clixon.h>
 
-//#include "clixon_netconf.h"
 #include "netconf_rpc.h"
 
 /* Command line options to be passed to getopt(3) */
@@ -93,7 +92,7 @@ static int _netconf_hello_nr = 0;
 
 /*! Copy attributes from incoming request to reply. Skip already present (dont overwrite)
  *
- * RFC 6241:
+ * RFC 6241 Section 4.1:
  * If additional attributes are present in an <rpc> element, a NETCONF
  * peer MUST return them unmodified in the <rpc-reply> element.  This
  * includes any "xmlns" attributes.
@@ -109,13 +108,14 @@ netconf_add_request_attr(cxobj *xrpc,
     int    retval = -1;
     cxobj *xa;
     cxobj *xa2 = NULL;
+    int    ix;
 
-    xa = NULL;
-    while ((xa = xml_child_each(xrpc, xa, CX_ATTR)) != NULL){
+    ix = 0;
+    while ((xa = xml_child_iter(xrpc, &ix, CX_ATTR)) != NULL) {
         /* If attribute already exists, dont copy it */
         if (xml_find_type(xrep, NULL, xml_name(xa), CX_ATTR) != NULL)
             continue; /* Skip already present (dont overwrite) */
-        /* Filter all clixon-lib attributes and namespace declaration 
+        /* Filter all clixon-lib attributes and namespace declaration
          * to avoid leaking internal attributes to external NETCONF
          * note this is only done on top-level.
          */
@@ -137,7 +137,7 @@ netconf_add_request_attr(cxobj *xrpc,
 /*! Process netconf hello message
  *
  * A server receiving a <hello> message with a <session-id> element MUST
- * terminate the NETCONF session. 
+ * terminate the NETCONF session.
  * @param[in]   h    Clixon handle
  * @param[in]   xn
  * @param[out]  eof  Request termination
@@ -157,7 +157,9 @@ netconf_hello_msg(clixon_handle h,
     cxobj  *xcap;
     int     foundbase_10 = 0;
     int     foundbase_11 = 0;
+    int     foundprivcand = 0;
     char   *body;
+    int     ix;
 
     clixon_debug(CLIXON_DBG_NETCONF, "");
     _netconf_hello_nr++;
@@ -169,13 +171,13 @@ netconf_hello_msg(clixon_handle h,
         goto done;
     /* Each peer MUST send at least the base NETCONF capability, "urn:ietf:params:netconf:base:1.1"*/
     if ((xcap = xml_find_type(xn, NULL, "capabilities", CX_ELMNT)) != NULL) {
-        x = NULL;
-        while ((x = xml_child_each(xcap, x, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((x = xml_child_iter(xcap, &ix, CX_ELMNT)) != NULL) {
             if (strcmp(xml_name(x), "capability") != 0)
                 continue;
             if ((body = xml_body(x)) == NULL)
                 continue;
-            /* When comparing protocol version capability URIs, only the base part is used, in the 
+            /* When comparing protocol version capability URIs, only the base part is used, in the
              * event any parameters are encoded at the end of the URI string. */
             if (strncmp(body, NETCONF_BASE_CAPABILITY_1_0, strlen(NETCONF_BASE_CAPABILITY_1_0)) == 0){ /* RFC 4741 */
                 foundbase_10++;
@@ -187,10 +189,19 @@ netconf_hello_msg(clixon_handle h,
                 clixon_debug(CLIXON_DBG_NETCONF, "foundbase11");
                 clicon_data_int_set(h, NETCONF_FRAMING_TYPE, NETCONF_SSH_CHUNKED); /* enable chunked enc */
             }
+            else if (strncmp(body, NETCONF_PRIVATE_CANDIDATE_CAPABILITY, strlen(NETCONF_PRIVATE_CANDIDATE_CAPABILITY)) == 0) {
+                foundprivcand++;
+                clixon_debug(CLIXON_DBG_NETCONF, "foundprivcand");
+            }
         }
     }
     if (foundbase_10 == 0 && foundbase_11 == 0){
         clixon_err(OE_XML, errno, "Server received hello without matching netconf base capability, terminating (see RFC 6241 Sec 8.1");
+        *eof = 1;
+        goto done;
+    }
+    if (foundprivcand == 0 && clicon_option_bool(h, "CLICON_XMLDB_PRIVATE_CANDIDATE")){
+        clixon_err(OE_XML, errno, "Server received hello without private candidate capability, terminating");
         *eof = 1;
         goto done;
     }
@@ -201,7 +212,7 @@ netconf_hello_msg(clixon_handle h,
     return retval;
 }
 
-/*! Process incoming Netconf RPC netconf message 
+/*! Process incoming Netconf RPC netconf message
  *
  * @param[in]   h     Clixon handle
  * @param[in]   xreq  XML tree containing netconf RPC message
@@ -218,10 +229,10 @@ netconf_rpc_message(clixon_handle h,
 {
     int                  retval = -1;
     cxobj               *xret = NULL; /* Return (out) */
-    int                  ret;
     cbuf                *cbret = NULL;
     cxobj               *xc;
     netconf_framing_type framing;
+    int                  ret;
 
     framing = clicon_data_int_get(h, NETCONF_FRAMING_TYPE);
     if (_netconf_hello_nr == 0 &&
@@ -389,7 +400,7 @@ netconf_input_packet(clixon_handle h,
     return retval;
 }
 
-/*! Get netconf message: detect end-of-msg 
+/*! Get netconf message: detect end-of-msg
  *
  * @param[in]  s    Socket where input arrived. read from this.
  * @param[in]  arg  Clixon handle.
@@ -424,12 +435,12 @@ netconf_input_cb(int   s,
     cxobj         *xtop = NULL;
     cxobj         *xreq;
     cxobj         *xerr = NULL;
-    int            ret;
     unsigned char  buf[BUFSIZ]; /* from stdio.h, typically 8K */
     ssize_t        buflen = sizeof(buf);
     unsigned char *p = buf;
     ssize_t        len;
     size_t         plen;
+    int            ret;
 
     yspec = clicon_dbspec_yang(h);
     /* Get unfinished frame */
@@ -454,7 +465,7 @@ netconf_input_cb(int   s,
         frame_size = 0;
     else
         frame_size = i32;
-    /* Read input data from socket and append to cbbuf */
+    /* Read input data from socket and append to cbuf */
     if ((len = netconf_input_read2(s, buf, buflen, &eof)) < 0)
         goto done;
     p = buf;
@@ -476,8 +487,10 @@ netconf_input_cb(int   s,
             cbmsg = NULL;
             break;
         }
-        clixon_debug(CLIXON_DBG_MSG, "Recv ext len: %lu", cbuf_len(cbmsg));
-        clixon_debug(CLIXON_DBG_MSG | CLIXON_DBG_DETAIL, "Recv ext: %s", cbuf_get(cbmsg));
+        if (clixon_debug_detail())
+            clixon_debug(CLIXON_DBG_MSG | CLIXON_DBG_DETAIL, "Recv ext: %s", cbuf_get(cbmsg));
+        else
+            clixon_debug(CLIXON_DBG_MSG, "Recv ext len: %lu", cbuf_len(cbmsg));
         if ((ret = netconf_input_frame2(cbmsg, YB_RPC, yspec, &xtop, &xerr)) < 0)
             goto done;
         cbuf_reset(cbmsg);
@@ -551,7 +564,7 @@ send_hello(clixon_handle h,
     netconf_framing_type framing;
 
     if ((cb = cbuf_new()) == NULL){
-        clixon_log(h, LOG_ERR, "%s: cbuf_new", __FUNCTION__);
+        clixon_log(h, LOG_ERR, "%s: cbuf_new", __func__);
         goto done;
     }
     if (netconf_hello_server(h, cb, id) < 0)
@@ -568,22 +581,23 @@ send_hello(clixon_handle h,
     return retval;
 }
 
-/*! Clean and close all state of netconf process (but dont exit). 
+/*! Clean and close all state of netconf process (but dont exit).
  *
- * Cannot use h after this 
+ * Cannot use h after this
  * @param[in]  h  Clixon handle
  */
 static int
 netconf_terminate(clixon_handle h)
 {
-    cvec       *nsctx;
-    cxobj      *x;
+    cvec  *nsctx;
+    cxobj *x;
 
     if (clixon_exit_get() == 0)
         clixon_exit_set(1);
     /* Delete all plugins, and RPC callbacks */
     clixon_plugin_module_exit(h);
     clicon_rpc_close_session(h);
+    xml_exit(h);
     yang_exit(h);
     if ((nsctx = clicon_nsctx_global_get(h)) != NULL)
         cvec_free(nsctx);
@@ -592,6 +606,7 @@ netconf_terminate(clixon_handle h)
     xpath_optimize_exit();
     clixon_event_exit();
     clixon_handle_exit(h);
+    clixon_debug_exit();
     clixon_err_exit();
     clixon_log_exit();
     return 0;
@@ -600,7 +615,7 @@ netconf_terminate(clixon_handle h)
 /*! Setup signal handlers
  */
 static int
-netconf_signal_init (clixon_handle h)
+netconf_signal_init(clixon_handle h)
 {
     int retval = -1;
 
@@ -614,7 +629,7 @@ netconf_signal_init (clixon_handle h)
 }
 
 static int
-timeout_fn(int s,
+timeout_fn(int   s,
            void *arg)
 {
     clixon_err(OE_EVENTS, ETIMEDOUT, "User request timeout");
@@ -680,6 +695,7 @@ main(int    argc,
     size_t           cligen_buflen;
     size_t           cligen_bufthreshold;
     int              dbg = 0;
+    uint32_t         dbgundef = 0;
     size_t           sz;
     int              config_dump = 0;
     enum format_enum config_dump_format = FORMAT_XML;
@@ -712,11 +728,15 @@ main(int    argc,
             break;
         case 'D' :  /* debug */
             /* Try first symbolic, then numeric match */
-            if ((d = clixon_debug_str2key(optarg)) < 0 &&
-                sscanf(optarg, "%u", &d) != 1){
-                usage(h, argv[0]);
+            if ((d = clixon_debug_str2key(optarg)) < 0){
+                uint32_t u;
+                if (parse_uint32(optarg, &u, NULL) <= 0)
+                    dbgundef++;
+                else
+                    dbg |= u;
             }
-            dbg |= d;
+            else
+                dbg |= d;
             break;
         case 'f': /* override config file */
             if (!strlen(optarg))
@@ -745,11 +765,12 @@ main(int    argc,
         }
     }
 
-    /* 
+    /*
      * Logs, error and debug to stderr or syslog, set debug level
      */
     clixon_log_init(h, __PROGRAM__, dbg?LOG_DEBUG:LOG_INFO, logdst);
     clixon_debug_init(h, dbg);
+    xml_init(h);
     yang_init(h);
 
     /* Find, read and parse configfile */
@@ -850,6 +871,9 @@ main(int    argc,
     if ((sz = clicon_option_int(h, "CLICON_LOG_STRING_LIMIT")) != 0)
         clixon_log_string_limit_set(sz);
 
+    /* Init event handler */
+    clixon_event_init(h);
+
     /* Set default namespace according to CLICON_NAMESPACE_NETCONF_DEFAULT */
     xml_nsctx_namespace_netconf_default(h);
 
@@ -883,6 +907,32 @@ main(int    argc,
         if (clixon_plugin_version_all(h, stdout) < 0)
             goto done;
         goto ok;
+    }
+    /* If any debug flags were undefined, try again after all plugins may have loaded */
+    if (dbgundef){
+        int dbg0 = dbg;
+
+        argc += optind;
+        argv -= optind;
+        opterr = 1;
+        optind = 1;
+        while ((c = getopt(argc, argv, NETCONF_OPTS)) != -1){
+            switch (c){
+            case 'D' :
+                /* May match extended debug flags not available previously */
+                if ((d = clixon_debug_str2key(optarg)) < 0){
+                    usage(h, argv[0]);
+                }
+                dbg |= d;
+                break;
+            default:
+                break;
+            }
+        }
+        if (dbg != dbg0)
+            clixon_debug_init(h, dbg);
+        argc -= optind;
+        argv += optind;
     }
     /* Load Yang modules
      * 1. Load a yang module as a specific absolute filename */
@@ -940,8 +990,8 @@ main(int    argc,
         goto done;
     clicon_session_id_set(h, id);
 
-    /* Send hello to northbound client 
-     * Note that this is a violation of RDFC 6241 Sec 8.1:
+    /* Send hello to northbound client
+     * Note that this is a violation of RFC 6241 Sec 8.1:
      * When the NETCONF session is opened, each peer(both client and server) MUST send a <hello..
      */
     if (!quiet){
@@ -961,6 +1011,7 @@ main(int    argc,
         if (clixon_event_reg_timeout(t, timeout_fn, NULL, "timeout") < 0)
             goto done;
     }
+    clixon_log(h, LOG_NOTICE, "%s: %u Started", __PROGRAM__, getpid());
     if (clixon_event_loop(h) < 0)
         goto done;
  ok:
@@ -969,8 +1020,10 @@ main(int    argc,
     if (ignore_packet_errors)
         retval = 0;
     clixon_exit_set(1); /* This is to disable resend mechanism in close-session */
-    clixon_log_init(h, __PROGRAM__, LOG_INFO, 0); /* Log on syslog no stderr */
-    clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
-    netconf_terminate(h);
+    if (h){
+        clixon_log_init(h, __PROGRAM__, LOG_INFO, 0); /* Log on syslog no stderr */
+        clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
+        netconf_terminate(h);
+    }
     return retval;
 }

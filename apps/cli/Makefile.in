@@ -88,7 +88,7 @@ endif # LINKAGE
 # even though it may exist in $(libdir). But the new version may not have been installed yet.
 LIBDEPS		= $(top_srcdir)/lib/src/$(CLIXON_LIB) 
 
-LIBS          = -L$(top_srcdir)/lib/src $(top_srcdir)/lib/src/$(CLIXON_LIB) @LIBS@
+LIBS          = -L$(top_srcdir)/lib/src $(top_srcdir)/lib/src/$(CLIXON_LIB) @LIBS@ -lm
 
 INCLUDES	= -I. -I$(top_srcdir)/lib -I$(top_srcdir)/include -I$(top_srcdir) @INCLUDES@
 
@@ -106,7 +106,6 @@ LIBSRC	       += cli_handle.c
 LIBSRC	       += cli_plugin.c
 LIBSRC	       += cli_auto.c
 LIBSRC	       += cli_generate.c
-LIBSRC	       += cli_autocli.c
 LIBSRC	       += cli_pipe.c
 LIBOBJ		= $(LIBSRC:.c=.o)
 
@@ -159,7 +158,7 @@ install-lib: $(MYLIBSTATIC)
 	install -d -m 0755 $(DESTDIR)$(libdir)/clixon/plugins/cli
 endif
 
-install-include:	clixon_cli.h clixon_cli_api.h cli_generate.h cli_autocli.h
+install-include:	clixon_cli.h clixon_cli_api.h cli_generate.h
 	install -d -m 0755 $(DESTDIR)$(includedir)/clixon
 	install -m 0644 $^ $(DESTDIR)$(includedir)/clixon
 

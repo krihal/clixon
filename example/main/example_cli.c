@@ -46,6 +46,8 @@
 #include <syslog.h>
 #include <unistd.h>
 #include <signal.h>
+#include <pwd.h>
+#include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/param.h>
@@ -56,6 +58,9 @@
 #include <clixon/clixon.h>
 #include <clixon/clixon_cli.h>
 #include <clixon/cli_generate.h>
+
+/*! Define extended debug mask, use existing APP2 level (alt declare free mask) */
+#define CLIXON_DBG_EXAMPLE CLIXON_DBG_APP2
 
 /*! Error/log message callback
  *
@@ -72,7 +77,9 @@ static errmsg_t *_errmsg_callback_fn = NULL;
 static char *_mount_yang = NULL;
 static char *_mount_namespace = NULL;
 
+#ifndef CLIXON_STATIC_PLUGINS
 static clixon_plugin_api api;
+#endif
 
 /*! Example cli function
  */
@@ -86,9 +93,11 @@ mycallback(clixon_handle h,
     cg_var  *myvar;
     cvec    *nsc = NULL;
 
+    clixon_debug(CLIXON_DBG_EXAMPLE | CLIXON_DBG_TRUNC,
+                 "This is a long debug message but is trunced to 80 a point approximately here, this is invisible");
     /* Access cligen callback variables */
     myvar = cvec_find(cvv, "var"); /* get a cligen variable from vector */
-    fprintf(stderr, "%s: %d\n", __FUNCTION__, cv_int32_get(myvar)); /* get int value */
+    fprintf(stderr, "%s: %d\n", __func__, cv_int32_get(myvar)); /* get int value */
     fprintf(stderr, "arg = %s\n", cv_string_get(cvec_i(argv,0))); /* get string value */
 
     if ((nsc = xml_nsctx_init(NULL, "urn:example:clixon")) == NULL)
@@ -110,6 +119,84 @@ mycallback(clixon_handle h,
     return retval;
 }
 
+/*! Start bash from cli callback
+ *
+ * Typical usage: shell("System Bash") <source:rest>, cli_start_shell();
+ * @param[in]   h     Clixon handle
+ * @param[in]   cvv   Vector of command variables
+ * @param[in]   argv  [<shell>], defaults to "sh"
+ * @retval      0     OK
+ * @retval     -1     Error
+ * @note  Code potentially unsafe
+ */
+int
+cli_start_shell(clixon_handle h,
+                cvec         *cvv,
+                cvec         *argv)
+{
+    int            retval = -1;
+    char          *cmd;
+    char          *shcmd = "sh";
+    struct passwd *pw;
+    char           bcmd[128];
+    cg_var        *cv1 = cvec_i(cvv, 1);
+    sigset_t       oldsigset;
+    struct sigaction oldsigaction[32] = {{{0,},},};
+
+    if (cvec_len(argv) > 1){
+        clixon_err(OE_PLUGIN, EINVAL, "Received %d arguments. Expected: [<shell>]",
+                   cvec_len(argv));
+        goto done;
+    }
+    if (cvec_len(argv) == 1){
+        shcmd = cv_string_get(cvec_i(argv, 0));
+    }
+    cmd = (cvec_len(cvv)>1 ? cv_string_get(cv1) : NULL);
+    if ((pw = getpwuid(getuid())) == NULL){
+        clixon_err(OE_UNIX, errno, "getpwuid");
+        goto done;
+    }
+    if (chdir(pw->pw_dir) < 0){
+        clixon_err(OE_UNIX, errno, "chdir");
+        endpwent();
+        goto done;
+    }
+    endpwent();
+
+    if (clixon_signal_save(&oldsigset, oldsigaction) < 0)
+        goto done;
+    cli_signal_flush(h);
+    cli_signal_unblock(h);
+    if (cmd){
+        snprintf(bcmd, 128, "%s -c \"%s\"", shcmd, cmd);
+        if (system(bcmd) < 0){
+            cli_signal_block(h);
+            clixon_err(OE_UNIX, errno, "system(bash -c)");
+            goto done;
+        }
+    }
+    else{
+        snprintf(bcmd, 128, "%s ", shcmd); /* -l (login shell) but is applicable to bash only */
+        if (system(bcmd) < 0){
+            cli_signal_block(h);
+            clixon_err(OE_UNIX, errno, "system(bash)");
+            goto done;
+        }
+    }
+    cli_signal_block(h);
+#if 0 /* Allow errcodes from bash */
+    if (retval != 0){
+        clixon_err(OE_UNIX, errno, "system(%s) %d", cmd, retval);
+        goto done;
+    }
+#endif
+    if (clixon_signal_restore(&oldsigset, oldsigaction) < 0)
+        goto done;
+    retval = 0;
+ done:
+    return retval;
+}
+
 /*! Example "downcall", ie initiate an RPC to the backend
  */
 int
@@ -117,12 +204,12 @@ example_client_rpc(clixon_handle h,
                    cvec         *cvv,
                    cvec         *argv)
 {
-    int        retval = -1;
-    cg_var    *cva;
-    cxobj     *xtop = NULL;
-    cxobj     *xrpc;
-    cxobj     *xret = NULL;
-    cxobj     *xerr;
+    int     retval = -1;
+    cg_var *cva;
+    cxobj  *xtop = NULL;
+    cxobj  *xrpc;
+    cxobj  *xret = NULL;
+    cxobj  *xerr;
 
     /* User supplied variable in CLI command */
     cva = cvec_find(cvv, "a"); /* get a cligen variable from vector */
@@ -173,7 +260,7 @@ cli_incstr(cligen_handle h,
            cg_var       *cv)
 {
     char *str;
-    int i;
+    int   i;
 
     /* Filter out other than strings
      * this is specific to this example, one can do translation */
@@ -272,8 +359,8 @@ myerrmsg(clixon_handle        h,
          va_list              ap,
          cbuf               **cbmsg)
 {
-    int    retval = -1;
-    cbuf  *cb = NULL;
+    int   retval = -1;
+    cbuf *cb = NULL;
 
     if ((cb = cbuf_new()) == NULL){
         fprintf(stderr, "cbuf_new: %s\n", strerror(errno)); /* dont use clixon_err here due to recursion */
@@ -418,6 +505,11 @@ clixon_plugin_init(clixon_handle h)
         clixon_err(OE_PLUGIN, EINVAL, "Both -m and -M must be given for mounts");
         goto done;
     }
+    /* Register "example" as a extended debug key */
+    if (clixon_debug_key_add("example", CLIXON_DBG_EXAMPLE) < 0)
+        goto done;
+    /* And truncate explicit debugs to 80, see clixon_debug() call in mycallback() */
+    clixon_debug_explicit_trunc_set(80);
     /* XXX Not implemented: CLI completion for mountpoints, see clixon-controller
      */
     return &api;

@@ -83,11 +83,15 @@ testname=
 # Namespace: netconf base
 BASENS='urn:ietf:params:xml:ns:netconf:base:1.0'
 
+# Namespace: netconf notification
+NOTIFICATION_NS="urn:ietf:params:xml:ns:netconf:notification:1.0"
+
 # Namespace: Clixon config
 CONFNS='xmlns="http://clicon.org/config"'
 
 # Namespace: Clixon lib
 LIBNS='xmlns="http://clicon.org/lib"'
+LIBNS1='xmlns:cl="http://clicon.org/lib"'
 
 # Namespace: Clixon restconf
 RESTCONFNS='xmlns="http://clicon.org/restconf"'
@@ -231,8 +235,8 @@ if $SNMPCHECK; then
     snmpgetnextstr="$(type -p snmpgetnext) -c public -v2c localhost "
     if [ $valgrindtest -ne 0 ]; then 
         # To avoid "Timeout: No Response from localhost" from netsnmp/snmpd set timeout to 10s
-        snmptable="$(type -p snmptable) -c public -v2c localhost -t 10 "
-        snmpwalk="$(type -p snmpwalk) -c public -v2c localhost -t 10 "
+        snmptable="$(type -p snmptable) -c public -t 10 -v2c localhost "
+        snmpwalk="$(type -p snmpwalk) -c public -t 10 -v2c localhost "
     else
         snmptable="$(type -p snmptable) -c public -v2c localhost "
         snmpwalk="$(type -p snmpwalk) -c public -v2c localhost "
@@ -334,7 +338,7 @@ fi
 # Can be placed in clixon-config
 # Note that https clause assumes there exists certs and keys in /etc/ssl,...
 # Args:
-# 1: auth-type (one of none, client-cert, user)
+# 1: auth-type (one of none, client-certificate, user)
 # 2: pretty (if true pretty-print restconf return values)
 # [3: proto: http or https]
 # [4: http_data: true or false] # Note feature http-data must be enabled
@@ -380,6 +384,7 @@ function restconf_config()
         if ${myhttpdata}; then
             echo -n "<enable-http-data>true</enable-http-data>"
         fi
+        echo -n "<timeout>20</timeout>"
         echo "<auth-type>$AUTH</auth-type><pretty>$PRETTY</pretty><server-cert-path>${certdir}/clixon-server-crt.pem</server-cert-path><server-key-path>${certdir}/clixon-server-key.pem</server-key-path><server-ca-cert-path>${certdir}/clixon-ca-crt.pem</server-ca-cert-path><debug>$DBG</debug><socket><namespace>default</namespace><address>0.0.0.0</address><port>443</port><ssl>true</ssl></socket></restconf>"
     fi
 }
@@ -425,7 +430,7 @@ fi
 # be deleted.
 # Same with RC=0
 if [ $BE -ne 0 -a $RC -ne 0 ]; then
-    rm -rf $dir/*
+    sudo rm -rf $dir/*
 fi
 
 # error and exit,
@@ -553,6 +558,9 @@ function start_backend(){
 }
 
 function stop_backend(){
+    if [ $valgrindtest -eq 2 ]; then
+        sleep 1
+    fi
     sudo clixon_backend -z $*
     if [ $? -ne 0 ]; then
         err "kill backend"
@@ -592,10 +600,11 @@ function start_restconf(){
     local clixon_restconf_="${clixon_restconf#sudo -g * }"
     # Start in background 
 #    echo "sudo -u $wwwstartuser ${clixon_restconf_} $RCLOG -D $DBG $*"
-    sudo -u $wwwstartuser $clixon_restconf_ $RCLOG -D $DBG $* </dev/null &>/dev/null &
+    sudo -u $wwwstartuser $clixon_restconf_ $RCLOG -D $DBG $* </dev/null &> /var/tmp/restconf.log &
     if [ $? -ne 0 ]; then
         err1 "expected 0" "$?"
     fi
+    RCPID=$!
 }
 
 # Stop restconf daemon before test
@@ -609,10 +618,12 @@ function stop_restconf_pre(){
 # 2) Dont use -u $WWWUSER since clixon_restconf may drop privileges.
 # 3) After fork, it seems to take some time before name is right
 function stop_restconf(){
-    sudo pkill -f clixon_restconf
-    if [ $valgrindtest -eq 3 ]; then 
+    if [ $valgrindtest -eq 3 ]; then
+        sudo kill ${RCPID}
         sleep 1
         checkvalgrind
+    else
+        sudo pkill -f clixon_restconf
     fi
 }
 
@@ -636,6 +647,9 @@ function wait_restconf(){
     while [[ "$hdr" != *"200"* ]]; do
 #       echo "wait_restconf $i"
         if [ $i -ge $DEMLOOP ]; then
+            if [ -f /var/tmp/restconf.log ]; then
+                cat /var/tmp/restconf.log
+            fi
             err1 "restconf timeout $DEMWAIT seconds"
         fi
         sleep $DEMSLEEP
@@ -727,6 +741,7 @@ function endtest()
 }
 
 # Increment test number and print a nice string
+# Note, must be one between each expect macro (or any test) to get cli/netconf valgrind checks right
 function new(){
     if [ $valgrindtest -eq 1 ]; then 
         checkvalgrind

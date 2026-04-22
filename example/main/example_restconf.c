@@ -327,6 +327,7 @@ restconf_client_rpc(clixon_handle h,
     int    retval = -1;
     cxobj *x = NULL;
     char  *namespace;
+    int    ix;
 
     /* get namespace from rpc name, return back in each output parameter */
     if ((namespace = xml_find_type_value(xe, NULL, "xmlns", CX_ATTR)) == NULL){
@@ -337,7 +338,8 @@ restconf_client_rpc(clixon_handle h,
     if (!xml_child_nr_type(xe, CX_ELMNT))
         cprintf(cbret, "<ok/>");
     else {
-        while ((x = xml_child_each(xe, x, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((x = xml_child_iter(xe, &ix, CX_ELMNT)) != NULL) {
             if (xmlns_set(x, NULL, namespace) < 0)
                 goto done;
         }
@@ -373,11 +375,11 @@ example_restconf_start(clixon_handle h)
  * @see RFC 8528
  */
 int
-restconf_yang_mount(clixon_handle   h,
-                    cxobj          *xt,
-                    int            *config,
-                    validate_level *vl,
-                    cxobj         **yanglib)
+example_restconf_yang_mount(clixon_handle   h,
+                            cxobj          *xt,
+                            int            *config,
+                            validate_level *vl,
+                            cxobj         **yanglib)
 {
     int   retval = -1;
     cbuf *cb = NULL;
@@ -407,7 +409,6 @@ restconf_yang_mount(clixon_handle   h,
         if (xml_rootchild(*yanglib, 0, yanglib) < 0)
             goto done;
     }
-
     retval = 0;
  done:
     if (cb)
@@ -423,7 +424,7 @@ static clixon_plugin_api api = {
     example_restconf_start,/* start */
     NULL,                /* exit */
     .ca_auth=example_restconf_credentials,   /* auth */
-    .ca_yang_mount=restconf_yang_mount,  /* RFC 8528 schema mount */
+    .ca_yang_mount=example_restconf_yang_mount,  /* RFC 8528 schema mount */
 };
 
 /*! Restconf plugin initialization

@@ -70,260 +70,8 @@
 #include "clixon_backend_commit.h"
 #include "backend_client.h"
 #include "backend_handle.h"
+#include "backend_state.h"
 #include "backend_get.h"
-
-/*! Restconf get capabilities
- *
- * Maybe should be in the restconf client instead of backend?
- * @param[in]     h       Clixon handle
- * @param[in]     yspec   Yang spec
- * @param[in]     xpath   Xpath selection, not used but may be to filter early
- * @param[out]    xrs     XML restconf-state node
- * @retval        0       OK
- * @retval       -1       Error
- * @see netconf_hello_server
- * @see rfc8040 Sections 9.1
- */
-static int
-restconf_client_get_capabilities(clixon_handle h,
-                                 yang_stmt    *yspec,
-                                 char         *xpath,
-                                 cxobj       **xret)
-{
-    int     retval = -1;
-    cxobj  *xrstate = NULL; /* xml restconf-state node */
-    cbuf   *cb = NULL;
-
-    if ((xrstate = xpath_first(*xret, NULL, "restconf-state")) == NULL){
-        clixon_err(OE_YANG, ENOENT, "restconf-state not found in config node");
-        goto done;
-    }
-    if ((cb = cbuf_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "cbuf_new");
-        goto done;
-    }
-    cprintf(cb, "<capabilities>");
-    cprintf(cb, "<capability>urn:ietf:params:restconf:capability:defaults:1.0?basic-mode=explicit</capability>");
-    cprintf(cb, "<capability>urn:ietf:params:restconf:capability:depth:1.0</capability>");
-    cprintf(cb, "<capability>urn:ietf:params:restconf:capability:with-defaults:1.0</capability>");
-    cprintf(cb, "</capabilities>");
-    if (clixon_xml_parse_string(cbuf_get(cb), YB_PARENT, NULL, &xrstate, NULL) < 0)
-        goto done;
-    retval = 0;
- done:
-    if (cb)
-        cbuf_free(cb);
-    return retval;
-}
-
-/*! Get streams state according to RFC 8040 or RFC5277 common function
- *
- * @param[in]     h       Clixon handle
- * @param[in]     yspec   Yang spec
- * @param[in]     xpath   XPath selection, not used but may be to filter early
- * @param[in]     nsc     Namespace context
- * @param[in]     module  Name of yang module
- * @param[in]     top     Top symbol, ie netconf or restconf-state
- * @param[in,out] xret    Existing XML tree, merge x into this
- * @retval        1       OK
- * @retval        0       Statedata callback failed
- * @retval       -1       Error (fatal)
- */
-static int
-client_get_streams(clixon_handle   h,
-                   yang_stmt      *yspec,
-                   char           *xpath,
-                   cvec           *nsc,
-                   yang_stmt      *ymod,
-                   char           *top,
-                   cxobj         **xret)
-{
-    int            retval = -1;
-    yang_stmt     *yns = NULL;  /* yang namespace */
-    cbuf          *cb = NULL;
-
-    if ((yns = yang_find(ymod, Y_NAMESPACE, NULL)) == NULL){
-        clixon_err(OE_YANG, 0, "%s yang namespace not found", yang_argument_get(ymod));
-        goto done;
-    }
-    if ((cb = cbuf_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "cbuf_new");
-        goto done;
-    }
-    cprintf(cb, "<%s xmlns=\"%s\">", top, yang_argument_get(yns));
-    /* Second argument is a hack to have the same function for the
-     * RFC5277 and 8040 stream cases
-     */
-    if (stream_get_xml(h, strcmp(top, "restconf-state")==0, cb) < 0)
-        goto done;
-    cprintf(cb,"</%s>", top);
-
-    if (clixon_xml_parse_string(cbuf_get(cb), YB_MODULE, yspec, xret, NULL) < 0){
-        if (xret && netconf_operation_failed_xml(xret, "protocol", clixon_err_reason())< 0)
-            goto done;
-        goto fail;
-    }
-    retval = 1;
- done:
-    if (cb)
-        cbuf_free(cb);
-    return retval;
- fail:
-    retval = 0;
-    goto done;
-}
-
-/*! Get system state-data, including streams and plugins
- *
- * @param[in]     h       Clixon handle
- * @param[in]     xpath   XPath selection, may be used to filter early
- * @param[in]     nsc     XML Namespace context for xpath
- * @param[in,out] xret    Existing XML tree, merge x into this, or rpc-error
- * @retval        1       OK
- * @retval        0       Statedata callback failed (error in xret)
- * @retval       -1       Error (fatal)
- * @note This code in general does not look at xpath, needs to be filtered in retrospect
- * @note Awkward error handling. Even if most of this is during development phase, except for plugin
- * state callbacks.
- * Present behavior:
- *   - Present behavior: should be returned in xret with retval 0(error) or 1(ok)
- *   - On error, previous content of xret is not freed
- *   - xret is in turn translated to cbuf in calling function
- * Instead, I think there should be a second out argument **xerr with the error message, see code
- * for CLICON_NETCONF_MONITORING which is transformed in calling function(?) to an internal error
- * message. But this needs to be explored in all sub-functions
- */
-static int
-get_state_data(clixon_handle h,
-               char         *xpath,
-               cvec         *nsc,
-               cxobj       **xret)
-{
-    int        retval = -1;
-    yang_stmt *yspec;
-    yang_stmt *ymod;
-    cxobj     *x1 = NULL;
-    int        ret;
-    cbuf      *cb = NULL;
-    cxobj     *xerr = NULL;
-
-    clixon_debug(CLIXON_DBG_BACKEND, "");
-    if ((yspec = clicon_dbspec_yang(h)) == NULL){
-        clixon_err(OE_YANG, ENOENT, "No yang spec");
-        goto done;
-    }
-    if ((cb = cbuf_new()) == NULL){
-        clixon_err(OE_UNIX, errno, "cbuf_new");
-        goto done;
-    }
-    if (clicon_option_bool(h, "CLICON_STREAM_DISCOVERY_RFC5277")){
-        if ((ymod = yang_find_module_by_name(yspec, "clixon-rfc5277")) == NULL){
-            clixon_err(OE_YANG, ENOENT, "yang module clixon-rfc5277 not found");
-            goto done;
-        }
-        if ((ret = client_get_streams(h, yspec, xpath, nsc, ymod, "netconf", &x1)) < 0)
-            goto done;
-        if (ret == 0)
-            goto fail;
-        if (xpath_first(x1, nsc, "%s", xpath) != NULL){
-            if ((ret = netconf_trymerge(x1, yspec, xret)) < 0)
-                goto done;
-            if (ret == 0)
-                goto fail;
-        }
-    }
-    if (clicon_option_bool(h, "CLICON_STREAM_DISCOVERY_RFC8040")){
-        if ((ymod = yang_find_module_by_name(yspec, "ietf-restconf-monitoring")) == NULL){
-            clixon_err(OE_YANG, ENOENT, "yang module ietf-restconf-monitoring not found");
-            goto done;
-        }
-        if ((ret = client_get_streams(h, yspec, xpath, nsc, ymod, "restconf-state", &x1)) < 0)
-            goto done;
-        if (ret == 0)
-            goto fail;
-        if (restconf_client_get_capabilities(h, yspec, xpath, &x1) < 0)
-            goto done;
-        if (xpath_first(x1, nsc, "%s", xpath) != NULL){
-            if ((ret = netconf_trymerge(x1, yspec, xret)) < 0)
-                goto done;
-            if (ret == 0)
-                goto fail;
-        }
-    }
-    if (clicon_option_bool(h, "CLICON_YANG_LIBRARY")){
-        if ((ret = yang_modules_state_get(h, yspec, xpath, nsc, 0, xret)) < 0)
-            goto done;
-        if (ret == 0)
-            goto fail;
-    }
-    if (clicon_option_bool(h, "CLICON_NETCONF_MONITORING"))
-        if (xpath == NULL ||         /* Raw optimization of xpath filtering */
-            strcmp(xpath, "/") == 0 ||
-            strstr(xpath, "netconf-state") != 0){
-            if ((ret = netconf_monitoring_state_get(h, yspec, xpath, nsc, xret, &xerr)) < 0)
-                goto done;
-            if (ret == 0){
-                if (clixon_netconf_internal_error(xerr, " . Internal error, netconf_monitoring_state returned invalid XML", NULL) < 0)
-                    goto done;
-                if (*xret)
-                    xml_free(*xret);
-                *xret = xerr;
-                xerr = NULL;
-                goto fail;
-            }
-            /* Some state, client state, is avaliable in backend only, not in lib
-             * Needs merge since same subtree as previous lib state
-             */
-            if ((ret = backend_monitoring_state_get(h, yspec, xpath, nsc, &x1, &xerr)) < 0)
-                goto done;
-            if (ret == 0){
-                if (clixon_netconf_internal_error(xerr, " . Internal error, baenckend_monitoring_state_get returned invalid XML", NULL) < 0)
-                    goto done;
-                if (*xret)
-                    xml_free(*xret);
-                *xret = xerr;
-                xerr = NULL;
-                goto fail;
-            }
-            if (xpath_first(x1, nsc, "%s", xpath) != NULL){
-                if ((ret = netconf_trymerge(x1, yspec, xret)) < 0)
-                    goto done;
-                if (ret == 0)
-                    goto fail;
-            }
-        }
-    if (clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT")){
-        if ((ret = yang_schema_mount_statedata(h, yspec, xpath, nsc, xret, &xerr)) < 0)
-            goto done;
-        if (ret == 0){
-            if (clixon_netconf_internal_error(xerr, " . Internal error, schema_mounts_state_get returned invalid XML", NULL) < 0)
-                goto done;
-            if (*xret)
-                xml_free(*xret);
-            *xret = xerr;
-            xerr = NULL;
-            goto fail;
-        }
-    }
-    /* Use plugin state callbacks */
-    if ((ret = clixon_plugin_statedata_all(h, yspec, nsc, xpath, xret)) < 0)
-        goto done;
-    if (ret == 0)
-        goto fail;
-    retval = 1; /* OK */
- done:
-    clixon_debug(CLIXON_DBG_BACKEND, "retval:%d", retval);
-    if (xerr)
-        xml_free(xerr);
-    if (x1)
-        xml_free(x1);
-    if (cb)
-        cbuf_free(cb);
-    return retval;
- fail:
-    retval = 0;
-    goto done;
-}
 
 /*! Help function to filter out anything that is outside of xpath
  *
@@ -384,8 +132,6 @@ filter_xpath_again(clixon_handle h,
  *
  * @param[in]  h        Clixon handle
  * @param[in]  xret     Result XML tree
- * @param[in]  xvec    xpath lookup result on xret
- * @param[in]  xlen    length of xvec
  * @param[in]  xpath    XPath point to object to get
  * @param[in]  nsc      Namespace context of xpath
  * @param[in]  username User name for NACM access
@@ -396,16 +142,14 @@ filter_xpath_again(clixon_handle h,
  * @retval    -1        Error
  */
 static int
-get_nacm_and_reply(clixon_handle        h,
-                   cxobj               *xret,
-                   cxobj              **xvec,
-                   size_t               xlen,
-                   char                *xpath,
-                   cvec                *nsc,
-                   char                *username,
-                   int32_t              depth,
-                   withdefaults_type    wdef,
-                   cbuf                *cbret)
+get_nacm_and_reply(clixon_handle     h,
+                   cxobj            *xret,
+                   char             *xpath,
+                   cvec             *nsc,
+                   char             *username,
+                   int32_t           depth,
+                   withdefaults_type wdef,
+                   cbuf             *cbret)
 {
     int     retval = -1;
     cxobj  *xnacm = NULL;
@@ -414,7 +158,9 @@ get_nacm_and_reply(clixon_handle        h,
     xnacm = clicon_nacm_cache(h);
     if (xnacm != NULL){ /* Do NACM validation */
         /* NACM datanode/module read validation */
-        if (nacm_datanode_read(h, xret, xvec, xlen, username, xnacm) < 0)
+        if (nacm_datanode_read1(h, xret, username, xnacm) < 0)
+            goto done;
+        if (nacm_datanode_read_prune(h, xret) < 0)
             goto done;
     }
     cprintf(cbret, "<rpc-reply xmlns=\"%s\">", NETCONF_BASE_NAMESPACE);     /* OK */
@@ -424,7 +170,7 @@ get_nacm_and_reply(clixon_handle        h,
         if (xml_name_set(xret, NETCONF_OUTPUT_DATA) < 0)
             goto done;
         /* Top level is data, so add 1 to depth if significant */
-        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, depth>0?depth+1:depth, 0, wdef) < 0)
+        if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, depth>0?depth+1:depth, 0, 0, wdef) < 0)
             goto done;
     }
     cprintf(cbret, "</rpc-reply>");
@@ -447,12 +193,12 @@ get_nacm_and_reply(clixon_handle        h,
  * @retval       -1          Error
  */
 static int
-element2value(clixon_handle  h,
-              cxobj         *xe,
-              char          *name,
-              char          *defaultstr,
-              cbuf          *cbret,
-              uint32_t      *value)
+element2value(clixon_handle h,
+              cxobj        *xe,
+              char         *name,
+              char         *defaultstr,
+              cbuf         *cbret,
+              uint32_t     *value)
 {
     char  *valstr;
     cxobj *x;
@@ -513,17 +259,17 @@ list_pagination_hdr(clixon_handle h,
  * @retval    -1         Error
  */
 static int
-get_pagination_state_partial(clixon_handle        h,
-                             struct client_entry *ce,
-                             yang_stmt           *yspec,
-                             char                *xpath,
-                             char                *where,
-                             char                *sort_by,
-                             char                *direction,
-                             uint32_t             offset,
-                             uint32_t             limit,
-                             cxobj               *xret,
-                             cbuf                *cbret)
+get_pagination_state_partial(clixon_handle h,
+                             client_entry *ce,
+                             yang_stmt    *yspec,
+                             char         *xpath,
+                             char         *where,
+                             char         *sort_by,
+                             char         *direction,
+                             uint32_t      offset,
+                             uint32_t      limit,
+                             cxobj        *xret,
+                             cbuf         *cbret)
 {
     int                 retval = -1;
     int                 locked;
@@ -559,14 +305,14 @@ get_pagination_state_partial(clixon_handle        h,
                     clixon_err_reason());
             if (netconf_operation_failed_xml(&xerr, "application", cbuf_get(cberr)) < 0)
                 goto done;
-            if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
             goto fail;
         }
     }
 
     /* System makes the binding */
-    if ((ret = xml_bind_yang(h, xret, YB_MODULE, yspec, &xerr)) < 0)
+    if ((ret = xml_bind_yang(h, xret, YB_MODULE, yspec, 0, &xerr)) < 0)
         goto done;
     if (ret == 0){
         clixon_debug_xml(CLIXON_DBG_BACKEND, xret, "Yang bind pagination state");
@@ -574,7 +320,7 @@ get_pagination_state_partial(clixon_handle        h,
                                           ". Internal error, state callback returned invalid XML",
                                           NULL) < 0)
             goto done;
-        if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
         goto fail;
     }
@@ -620,18 +366,18 @@ get_pagination_state_partial(clixon_handle        h,
    lastly "the "limit" parameter (see Section 3.1.7).
  */
 static int
-get_list_pagination(clixon_handle        h,
-                    struct client_entry *ce,
-                    cxobj               *xe,
-                    netconf_content      content,
-                    char                *db,
-                    int32_t              depth,
-                    yang_stmt           *yspec,
-                    char                *xpath,
-                    cvec                *nsc,
-                    char                *username,
-                    withdefaults_type    wdef,
-                    cbuf                *cbret
+get_list_pagination(clixon_handle     h,
+                    client_entry     *ce,
+                    cxobj            *xe,
+                    netconf_content   content,
+                    char             *db,
+                    int32_t           depth,
+                    yang_stmt        *yspec,
+                    char             *xpath,
+                    cvec             *nsc,
+                    char             *username,
+                    withdefaults_type wdef,
+                    cbuf             *cbret
                     )
 {
     int        retval = -1;
@@ -644,6 +390,7 @@ get_list_pagination(clixon_handle        h,
     cbuf      *cbmsg = NULL; /* For error msg */
     cxobj     *xret = NULL;
     cxobj    **xvec = NULL;
+    cxobj    **xvec2;
     size_t     xlen;
     cxobj     *x;
     cxobj     *xj;
@@ -653,14 +400,15 @@ get_list_pagination(clixon_handle        h,
     char      *where = NULL;
     int        i;
     int        j;
-    int        ret;
     dispatcher_entry_t *htable = NULL;
+    cvec      *wherens = NULL;
     //    int        extflag = 0;
 #ifdef LIST_PAGINATION_REMAINING
     cxobj     *xcache;
     uint32_t   total;
     uint32_t   remaining = 0;
 #endif
+    int        ret;
 
     clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "");
     if (cbret == NULL){
@@ -714,6 +462,8 @@ get_list_pagination(clixon_handle        h,
         (where = xml_body(x)) != NULL){
         if (strcmp(where, "unfiltered") == 0)
             where = NULL;
+        else if (xml_nsctx_node(x, &wherens) < 0)
+            goto done;
     }
     /* then the "sort-by" parameter (see Section 3.1.2) */
     if ((x = xml_find_type(xe, NULL, "sort-by", CX_ELMNT)) != NULL){
@@ -751,12 +501,12 @@ get_list_pagination(clixon_handle        h,
                 goto done;
             }
             cprintf(cbmsg, "Get %s datastore: %s", db, clixon_err_reason());
-            if (netconf_operation_failed(cbret, "application", cbuf_get(cbmsg)) < 0)
+            if (netconf_operation_failed(cbret, "application", "%s", cbuf_get(cbmsg)) < 0)
                 goto done;
             goto ok;
         }
         if (ret == 0){
-            if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
             goto ok;
         }
@@ -780,7 +530,7 @@ get_list_pagination(clixon_handle        h,
             if ((ret = get_state_data(h, xpath?xpath:"/", nsc, &xret)) < 0)
                 goto done;
             if (ret == 0){ /* Error from callback (error in xret) */
-                if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+                if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                     goto done;
                 goto ok;
             }
@@ -807,6 +557,10 @@ get_list_pagination(clixon_handle        h,
             if (xml_apply(xret, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
                           (void*)XML_FLAG_MARK) < 0)
                 goto done;
+            if (xvec){
+                free(xvec);
+                xvec = NULL;
+            }
         }
         /* then the "sort-by" parameter (see Section 3.1.2) */
         if (sort_by){
@@ -818,18 +572,18 @@ get_list_pagination(clixon_handle        h,
         if (direction &&
             (x = xpath_first(xret, nsc, "%s", xpath?xpath:"/")) != NULL &&
             (xp = xml_parent(x)) != NULL &&
-            (xvec = xml_childvec_get(xp)) != NULL){
+            (xvec2 = xml_childvec_get(xp)) != NULL){
             j = xml_child_nr(xp);
             for (i=0; i<j; i++){
-                x = xvec[i];
+                x = xvec2[i];
                 if (xml_type(x) != CX_ELMNT)
                     continue;
                 j--;
                 for (; j>i; j--){
-                    xj = xvec[j];
+                    xj = xvec2[j];
                     if (xml_type(xj) == CX_ELMNT){
-                        xvec[j] = x;
-                        xvec[i] = xj;
+                        xvec2[j] = x;
+                        xvec2[i] = xj;
                     }
                     break;
                 }
@@ -897,11 +651,13 @@ get_list_pagination(clixon_handle        h,
             cbuf_free(cba);
     }
 #endif /* LIST_PAGINATION_REMAINING */
-    if (get_nacm_and_reply(h, xret, xvec, xlen, xpath, nsc, username, depth, wdef, cbret) < 0)
+    if (get_nacm_and_reply(h, xret, xpath, nsc, username, depth, wdef, cbret) < 0)
         goto done;
  ok:
     retval = 0;
  done:
+    if (wherens)
+        cvec_free(wherens);
     if (xvec)
         free(xvec);
     if (cbmsg)
@@ -927,12 +683,12 @@ get_list_pagination(clixon_handle        h,
  * @see from_client_get_config
  */
 static int
-get_common(clixon_handle        h,
-           struct client_entry *ce,
-           cxobj               *xe,
-           netconf_content      content,
-           char                *db,
-           cbuf                *cbret
+get_common(clixon_handle   h,
+           client_entry   *ce,
+           cxobj          *xe,
+           netconf_content content,
+           char           *db,
+           cbuf           *cbret
            )
 {
     int               retval = -1;
@@ -946,7 +702,6 @@ get_common(clixon_handle        h,
     int32_t           depth = -1; /* Nr of levels to print, -1 is all, 0 is none */
     yang_stmt        *yspec;
     cxobj            *xerr = NULL;
-    int               ret;
     char             *reason = NULL;
     cbuf             *cbmsg = NULL; /* For error msg */
     char             *xpath0;
@@ -958,14 +713,21 @@ get_common(clixon_handle        h,
     cxobj            *xlpg2 = NULL;
     withdefaults_type wdef;
     char             *wdefstr;
+    int               ret;
 
     clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "");
+    if (db == NULL){
+        clixon_err(OE_DB, EINVAL, "db is NULL");
+        goto done;
+    }
     wdef = WITHDEFAULTS_EXPLICIT;
     username = clicon_username_get(h);
     if ((yspec =  clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_YANG, ENOENT, "No yang spec9");
         goto done;
     }
+    /* filter assumes xpath, if type=subtree is requested, all i retrieved
+     * and then the netconf client filters it in netconf_get_config_subtree */
     if ((xfilter = xml_find(xe, "filter")) != NULL){
         if ((xpath0 = xml_find_value(xfilter, "select"))==NULL)
             xpath0 = "/";
@@ -975,9 +737,8 @@ get_common(clixon_handle        h,
          *  The set of namespace declarations are those in scope on the
          * <filter> element.
          */
-        else
-            if (xml_nsctx_node(xfilter, &nsc0) < 0)
-                goto done;
+        if (xml_nsctx_node(xfilter, &nsc0) < 0)
+            goto done;
         if ((ret = xpath2canonical(xpath01, nsc0, yspec, &xpath, &nsc, &cbreason)) < 0)
             goto done;
         if (ret == 0){
@@ -1032,12 +793,12 @@ get_common(clixon_handle        h,
                 goto done;
             }
             cprintf(cbmsg, "Get %s datastore: %s", db, clixon_err_reason());
-            if (netconf_operation_failed(cbret, "application", cbuf_get(cbmsg)) < 0)
+            if (netconf_operation_failed(cbret, "application", "%s", cbuf_get(cbmsg)) < 0)
                 goto done;
             goto ok;
         }
         if (ret == 0){
-            if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
             goto ok;
         }
@@ -1052,12 +813,12 @@ get_common(clixon_handle        h,
                     goto done;
                 }
                 cprintf(cbmsg, "Get %s datastore: %s", db, clixon_err_reason());
-                if (netconf_operation_failed(cbret, "application", cbuf_get(cbmsg)) < 0)
+                if (netconf_operation_failed(cbret, "application", "%s", cbuf_get(cbmsg)) < 0)
                     goto done;
                 goto ok;
             }
             if (ret == 0){
-                if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+                if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                     goto done;
                 goto ok;
             }
@@ -1070,12 +831,12 @@ get_common(clixon_handle        h,
                     goto done;
                 }
                 cprintf(cbmsg, "Get %s datastore: %s", db, clixon_err_reason());
-                if (netconf_operation_failed(cbret, "application", cbuf_get(cbmsg)) < 0)
+                if (netconf_operation_failed(cbret, "application", "%s", cbuf_get(cbmsg)) < 0)
                     goto done;
                 goto ok;
             }
             if (ret == 0){
-                if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+                if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                     goto done;
                 goto ok;
             }
@@ -1094,10 +855,11 @@ get_common(clixon_handle        h,
         break;
     case CONTENT_ALL:       /* both config and state */
     case CONTENT_NONCONFIG: /* state data only */
+
         if ((ret = get_state_data(h, xpath?xpath:"/", nsc, &xret)) < 0)
             goto done;
         if (ret == 0){ /* Error from callback (error in xret) */
-            if (clixon_xml2cbuf(cbret, xret, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cbret, xret, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
             goto ok;
         }
@@ -1116,7 +878,9 @@ get_common(clixon_handle        h,
          * Primarily intended for user-supplied state-data.
          * The whole config tree must be present in case the state data references config data
          */
-        if ((ret = xml_yang_validate_all_top(h, xret, &xerr)) < 0)
+        if ((ret = xml_yang_validate_all_state(h, xret,
+                                               1, /* Validate also state data */
+                                               &xerr)) < 0)
             goto done;
         if (ret > 0 &&
             (ret = xml_yang_validate_add(h, xret, &xerr)) < 0)
@@ -1127,7 +891,7 @@ get_common(clixon_handle        h,
                                               ". Internal error, state callback returned invalid XML",
                                               NULL) < 0)
                 goto done;
-            if (clixon_xml2cbuf(cbret, xerr, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cbret, xerr, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
             goto ok;
         }
@@ -1148,7 +912,7 @@ get_common(clixon_handle        h,
         goto done;
     if (filter_xpath_again(h, yspec, xret, xvec, xlen, xpath, nsc) < 0)
         goto done;
-    if (get_nacm_and_reply(h, xret, xvec, xlen, xpath, nsc, username, depth, wdef, cbret) < 0)
+    if (get_nacm_and_reply(h, xret, xpath, nsc, username, depth, wdef, cbret) < 0)
         goto done;
  ok:
     retval = 0;
@@ -1197,15 +961,21 @@ from_client_get_config(clixon_handle h,
                        void         *arg,
                        void         *regarg)
 {
-    int                  retval = -1;
-    char                *db;
-    struct client_entry *ce = (struct client_entry *)arg;
+    int           retval = -1;
+    client_entry *ce = (client_entry *)arg;
+    db_elmnt     *de;
+    char         *db;
+    int           ret;
 
-    if ((db = netconf_db_find(xe, "source")) == NULL){
-        clixon_err(OE_XML, 0, "db not found");
+    if ((ret = xmldb_netconf_name_find(h, xe, "source", ce, 0, &de, cbret)) < 0)
         goto done;
-    }
-    retval = get_common(h, ce, xe, CONTENT_CONFIG, db, cbret);
+    if (ret == 0)
+        goto ok;
+    db = xmldb_name_get(de);
+    if (get_common(h, ce, xe, CONTENT_CONFIG, db, cbret) < 0)
+        goto done;
+ ok:
+    retval = 0;
  done:
     return retval;
 }
@@ -1229,9 +999,9 @@ from_client_get(clixon_handle h,
                 void         *arg,
                 void         *regarg)
 {
-    netconf_content      content = CONTENT_ALL;
-    char                *attr;
-    struct client_entry *ce = (struct client_entry *)arg;
+    netconf_content content = CONTENT_ALL;
+    client_entry   *ce = (client_entry *)arg;
+    char           *attr;
 
     /* Clixon extensions: content */
     if ((attr = xml_find_value(xe, "content")) != NULL)

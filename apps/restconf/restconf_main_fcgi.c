@@ -100,7 +100,7 @@
  */
 static int
 fcgi_params_set(clixon_handle h,
-                           char        **envp)
+                char        **envp)
 {
     int   retval = -1;
     int   i;
@@ -231,7 +231,7 @@ restconf_sig_term(int arg)
     clixon_debug(CLIXON_DBG_RESTCONF, "");
     if (i++ == 0)
         clixon_log(NULL, LOG_NOTICE, "%s: %s: pid: %u Signal %d",
-                   __PROGRAM__, __FUNCTION__, getpid(), arg);
+                   __PROGRAM__, __func__, getpid(), arg);
     else{
         clixon_debug(CLIXON_DBG_RESTCONF, "done");
         exit(-1);
@@ -271,12 +271,12 @@ usage(clixon_handle h,
     fprintf(stderr, "usage:%s [options]\n"
             "where options are\n"
             "\t-h \t\t  Help\n"
-            "\t-V \t\tPrint version and exit\n"
-            "\t-D <level>\tDebug level (see available levels below)\n"
+            "\t-V \t\t  Print version and exit\n"
+            "\t-D <level>\t  Debug level (see available levels below)\n"
             "\t-f <file>\t  Configuration file (mandatory)\n"
             "\t-E <dir> \t  Extra configuration file directory\n"
-            "\t-l <s|e|o|n|f<file>> \tLog on (s)yslog, std(e)rr, std(o)ut, (n)one or (f)ile (syslog is default)\n"
-            "\t-C <format>\tDump configuration options on stdout after loading. Format is xml|json|text\n"
+            "\t-l <s|e|o|n|f<file>> \t Log on (s)yslog, std(e)rr, std(o)ut, (n)one or (f)ile (syslog is default)\n"
+            "\t-C <format>\t  Dump configuration options on stdout after loading. Format is xml|json|text\n"
             "\t-p <dir>\t  Yang directory path (see CLICON_YANG_DIR)\n"
             "\t-y <file>\t  Load yang spec file (override yang main module)\n"
             "\t-a UNIX|IPv4|IPv6 Internal backend socket family\n"
@@ -330,7 +330,7 @@ main(int    argc,
     int              print_version = 0;
     int              stream_timeout = 0;
     int32_t          d;
-    
+
     /* Create handle */
     if ((h = restconf_handle_init()) == NULL)
         goto done;
@@ -353,11 +353,15 @@ main(int    argc,
             break;
         case 'D' : { /* debug */
             /* Try first symbolic, then numeric match */
-            if ((d = clixon_debug_str2key(optarg)) < 0 &&
-                sscanf(optarg, "%d", &d) != 1){
-                usage(h, argv[0]);
+            if ((d = clixon_debug_str2key(optarg)) < 0){
+                uint32_t u;
+                if (parse_uint32(optarg, &u, NULL) <= 0)
+                    usage(h, argv[0]);
+                else
+                    dbg |= u;
             }
-            dbg |= d;
+            else
+                dbg |= d;
             break;
         }
         case 'f': /* override config file */
@@ -404,7 +408,7 @@ main(int    argc,
         clixon_err(OE_DAEMON, errno, "Setting signal");
         goto done;
     }
-
+    xml_init(h);
     yang_init(h);
     /* Find and read configfile */
     if (clicon_options_main(h) < 0)
@@ -449,6 +453,10 @@ main(int    argc,
                 goto done;
             break;
         }
+        case 'W':  /* Run restconf daemon as this user (after drop) */
+            if (clicon_option_add(h, "CLICON_RESTCONF_USER", optarg) < 0)
+                goto done;
+            break;
         case 'R':  /* Restconf on-line config */
             inline_config = optarg;
             break;
@@ -487,6 +495,9 @@ main(int    argc,
 
     if ((sz = clicon_option_int(h, "CLIXON_LOG_STRING_LIMIT")) != 0)
         clixon_log_string_limit_set(sz);
+
+    /* Init event handler */
+    clixon_event_init(h);
 
     /* Set default namespace according to CLICON_NAMESPACE_NETCONF_DEFAULT */
     xml_nsctx_namespace_netconf_default(h);
@@ -618,14 +629,14 @@ main(int    argc,
         goto done;
     }
     if (chown(sockpath, -1, wgid) < 0){
-        clixon_err(OE_CFG, errno, "chown");
+        clixon_err(OE_CFG, errno, "chown %s", sockpath);
         goto done;
     }
     if (clicon_socket_set(h, sock) < 0)
         goto done;
     /* umask settings may interfer: we want group to write: this is 774 */
     if (chmod(sockpath, S_IRWXU|S_IRWXG|S_IROTH) < 0){
-        clixon_err(OE_UNIX, errno, "chmod");
+        clixon_err(OE_UNIX, errno, "chmod %s", sockpath);
         goto done;
     }
 
@@ -643,6 +654,7 @@ main(int    argc,
         clixon_err(OE_CFG, errno, "FCGX_InitRequest");
         goto done;
     }
+    clixon_log(h, LOG_NOTICE, "%s: %u Started", __PROGRAM__, getpid());
     while (1) {
         finish = 1; /* If zero, dont finish request, initiate new */
 
@@ -724,7 +736,11 @@ main(int    argc,
  ok:
     retval = 0;
  done:
-    stream_child_freeall(h);
-    restconf_terminate(h);
+    if (h){
+        stream_child_freeall(h);
+        clixon_log_init(h, __PROGRAM__, LOG_INFO, 0); /* Log on syslog no stderr */
+        clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
+        restconf_terminate(h);
+    }
     return retval;
 }

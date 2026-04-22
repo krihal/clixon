@@ -44,12 +44,13 @@
 #include <string.h>
 #include <limits.h>
 #include <stdint.h>
-#include <sys/types.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <assert.h>
 #include <syslog.h>
 #include <fcntl.h>
+#include <sys/types.h>
+#include <sys/param.h>
 
 /* cligen */
 #include <cligen/cligen.h>
@@ -76,6 +77,7 @@
 #include "clixon_path.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_yang_module.h"
+#include "clixon_plugin.h"
 #include "clixon_yang_parse_lib.h"
 #include "clixon_xml_map.h"
 #include "clixon_xml_default.h"
@@ -87,7 +89,7 @@
 #define handle(xh) (assert(text_handle_check(xh)==0),(struct text_handle *)(xh))
 
 /* Local types */
-/* Argument to apply for recursive call to xmldb_multi calls 
+/* Argument to apply for recursive call to xmldb_multi calls
  * @see xmldb_multi_write_arg
  */
 struct xmldb_multi_read_arg {
@@ -97,7 +99,7 @@ struct xmldb_multi_read_arg {
     cxobj          **mr_xerr;
 };
 
-/*! Ensure that xt only has a single sub-element and that is "config" 
+/*! Ensure that xt only has a single sub-element and that is "config"
  *
  * @retval     0     There exists a single "config" sub-element
  * @retval    -1     Error: Top element not "config" or "config" element not unique or other
@@ -108,11 +110,13 @@ singleconfigroot(cxobj  *xt,
 {
     int    retval = -1;
     cxobj *x = NULL;
-    int    i = 0;
+    int    i;
+    int    ix;
 
     /* There should only be one element and called config */
-    x = NULL;
-    while ((x = xml_child_each(xt, x,  CX_ELMNT)) != NULL){
+    i = 0;
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         i++;
         if (strcmp(xml_name(x), DATASTORE_TOP_SYMBOL)){
             clixon_err(OE_DB, ENOENT, "Wrong top-element %s expected %s",
@@ -124,8 +128,8 @@ singleconfigroot(cxobj  *xt,
         clixon_err(OE_DB, ENOENT, "Top-element is not unique, expecting single config");
         goto done;
     }
-    x = NULL;
-    while ((x = xml_child_each(xt, x,  CX_ELMNT)) != NULL){
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if (xml_rm(x) < 0)
             goto done;
         if (xml_free(xt) < 0)
@@ -166,6 +170,7 @@ xml_copy_bottom_recurse(cxobj  *x0t,
     cvec      *cvk = NULL; /* vector of index keys */
     cg_var    *cvi;
     char      *keyname;
+    int        ix;
 
     if (x0 == x0t){
         *x1pp = x1t;
@@ -188,8 +193,8 @@ xml_copy_bottom_recurse(cxobj  *x0t,
         if (xml_copy_one(x0, x1) < 0)
             goto done;
         /* Copy all attributes */
-        x0a = NULL;
-        while ((x0a = xml_child_each(x0, x0a, -1)) != NULL) {
+        ix = 0;
+        while ((x0a = xml_child_iter(x0, &ix, -1)) != NULL) {
             /* Assume ordered, skip after attributes */
             if (xml_type(x0a) != CX_ATTR)
                 break;
@@ -212,7 +217,6 @@ xml_copy_bottom_recurse(cxobj  *x0t,
                     if (xml_copy(x0k, x1k) < 0)
                         goto done;
                 }
-
             }
         }
         if (xml_sort(x1p) < 0)
@@ -230,13 +234,13 @@ xml_copy_bottom_recurse(cxobj  *x0t,
 
 /*! Copy an XML tree bottom-up
  *
- * @retval     0    OK
- * @retval    -1    OK
+ * @retval   0    OK
+ * @retval  -1    Error
  */
 static int
-xml_copy_from_bottom(cxobj  *x0t,
-                     cxobj  *x0,
-                     cxobj  *x1t)
+xml_copy_from_bottom(cxobj *x0t,
+                     cxobj *x0,
+                     cxobj *x1t)
 {
     int        retval = -1;
     cxobj     *x1p    = NULL;
@@ -269,7 +273,7 @@ xml_copy_from_bottom(cxobj  *x0t,
 /*! Read module-state in an XML tree
  *
  * @param[in]  th     Datastore text handle
- * @param[in]  yspec  Top-level yang spec 
+ * @param[in]  yspec  Top-level yang spec
  * @param[in]  xt     XML tree
  * @param[out] msdiff Modules-state differences
  * @retval     0      OK
@@ -281,7 +285,7 @@ xml_copy_from_bottom(cxobj  *x0t,
  * - An entry for each modstate that differs marked with flag: ADD|DEL|CHANGE
  *
  * Algorithm:
- * Read mst (module-state-tree) from xml tree (if any) and compare it with 
+ * Read mst (module-state-tree) from xml tree (if any) and compare it with
  * the system state mst.
  * This can happen:
  * 1) There is no modules-state info in the file
@@ -290,14 +294,15 @@ xml_copy_from_bottom(cxobj  *x0t,
  *    3a) There is no such module in the system -> add to list mark as DEL
  *    3b) File module-state matches system
  *    3c) File module-state does not match system -> add to list mark as CHANGE
+ *    3d) File module-state changes its namespace -> add to list mark as CHANGE
  * 4) For each module state s in the system
  *    4a) If there is no such module in the file -> add to list mark as ADD
  */
 static int
-text_read_modstate(clixon_handle       h,
-                   yang_stmt          *yspec,
-                   cxobj              *xt,
-                   modstate_diff_t    *msdiff)
+text_read_modstate(clixon_handle    h,
+                   yang_stmt       *yspec,
+                   cxobj           *xt,
+                   modstate_diff_t *msdiff)
 {
     int    retval = -1;
     cxobj *xmodfile = NULL;   /* modstate of system (loaded yang modules in runtime) */
@@ -311,7 +316,10 @@ text_read_modstate(clixon_handle       h,
     char  *name;              /* module name */
     char  *frev;              /* file revision */
     char  *srev;              /* system revision */
+    char  *fns;               /* file namespace */
+    char  *sns;               /* system namespace */
     int    rfc7895=0;         /* backward-compatible: old version */
+    int    ix;
 
     /* Read module-state as computed at startup, see startup_module_state() */
     if ((xmodcache = clicon_modst_cache_get(h, 1)) != NULL)
@@ -324,7 +332,7 @@ text_read_modstate(clixon_handle       h,
         rfc7895++;
     if (xmodfile && xmodsystem && msdiff){
         msdiff->md_status = 1;  /* There is module state in the file */
-        /* Create modstate tree for this file 
+        /* Create modstate tree for this file
          * Note, module-set is not a top-level symbol, so cannot bind using module-set
          */
         if (clixon_xml_parse_string("<module-set xmlns=\"urn:ietf:params:xml:ns:yang:ietf-yang-library\"/>",
@@ -342,8 +350,8 @@ text_read_modstate(clixon_handle       h,
             }
         }
         /* 3) For each module state m in the file */
-        xf = NULL;
-        while ((xf = xml_child_each(xmodfile, xf, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((xf = xml_child_iter(xmodfile, &ix, CX_ELMNT)) != NULL) {
             if (rfc7895){
                 if (strcmp(xml_name(xf), "module-set-id") == 0){
                     if (xml_body(xf) && (msdiff->md_content_id = strdup(xml_body(xf))) == NULL){
@@ -371,6 +379,25 @@ text_read_modstate(clixon_handle       h,
                 continue;
             if ((srev = xml_find_body(xs, "revision")) == NULL)
                 continue;
+
+            fns = xml_find_body(xf, "namespace");
+            sns = xml_find_body(xs, "namespace");
+            if (fns && sns && strcmp(fns, sns) != 0){
+		/* 3d) Namespace change:
+		 *     take namespace from the system side
+		 *     take revision from the file side
+		 */
+		cxobj* cx_ns;
+		if ((xf2 = xml_dup(xf)) == NULL)
+		    goto done;
+		cx_ns = xml_find(xf2, "namespace");
+		xml_purge(cx_ns);
+		xml_new_body("namespace", xf2, sns);
+		if (xml_addsub(msdiff->md_diff, xf2) < 0)
+		    goto done;
+		xml_flag_set(xf2, XML_FLAG_CHANGE);
+		continue;
+            }
             if (strcmp(frev, srev) != 0){
                 /* 3c) File module-state does not match system */
                 if ((xf2 = xml_dup(xf)) == NULL)
@@ -381,8 +408,8 @@ text_read_modstate(clixon_handle       h,
             }
         }
         /* 4) For each module state s in the system (xmodsystem) */
-        xs = NULL;
-        while ((xs = xml_child_each(xmodsystem, xs, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((xs = xml_child_iter(xmodsystem, &ix, CX_ELMNT)) != NULL) {
             if (strcmp(xml_name(xs), "module"))
                 continue; /* ignore other tags, such as module-set-id */
             if ((name = xml_find_body(xs, "name")) == NULL)
@@ -419,7 +446,7 @@ text_read_modstate(clixon_handle       h,
 /*! Check if nacm only contains default values, if so disable NACM
  *
  * @param[in]  xt    Top-level XML
- * @param[in]  yspec YANG spec  
+ * @param[in]  yspec YANG spec
  * @retval     0     OK
  * @retval    -1     Error
  */
@@ -434,14 +461,15 @@ disable_nacm_on_empty(cxobj     *xt,
     cxobj     *xnacm = NULL;
     cxobj     *x;
     cxobj     *xb;
+    int        ix;
 
     if ((ymod = yang_find(yspec, Y_MODULE, "ietf-netconf-acm")) == NULL)
         goto ok;
     if ((xnacm = xpath_first(xt, NULL, "nacm")) == NULL)
         goto ok;
     /* Go through all children and check all are defaults, otherwise quit */
-    x = NULL;
-    while ((x = xml_child_each(xnacm, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xnacm, &ix, CX_ELMNT)) != NULL) {
         if (!xml_flag(x, XML_FLAG_DEFAULT))
             break;
     }
@@ -542,15 +570,15 @@ xmldb_multi_read_applyfn(cxobj *x,
  * @note retval 0 is NYI because calling functions cannot handle it yet
  * XXX if this code pass tests this code can be rewritten, esp the modstate stuff
  */
-int
-xmldb_readfile(clixon_handle    h,
-               const char      *db,
-               yang_bind        yb,
-               yang_stmt       *yspec,
-               cxobj          **xp,
-               db_elmnt        *de,
-               modstate_diff_t *msdiff0,
-               cxobj          **xerr)
+static int
+xmldb_readfile(clixon_handle     h,
+               const char       *db,
+               yang_bind         yb,
+               yang_stmt        *yspec,
+               cxobj           **xp,
+               db_elmnt         *de,
+               modstate_diff_t **msdiff0,
+               cxobj           **xerr)
 {
     int              retval = -1;
     cxobj           *x0 = NULL;
@@ -558,18 +586,12 @@ xmldb_readfile(clixon_handle    h,
     FILE            *fp = NULL;
     char            *formatstr;
     enum format_enum format;
-    int              ret;
     modstate_diff_t *msdiff = NULL;
-    cxobj           *xmsd;           /* XML module state diff */
-    yang_stmt       *ymod;
-    char            *name;
-    char            *ns;             /* namespace */
-    char            *rev;            /* revision */
-    int              needclone;
     cxobj           *xmodfile = NULL;
     cxobj           *x;
     yang_stmt       *yspec1 = NULL;
     struct xmldb_multi_read_arg mr = {0, };
+    int              ret;
 
     if (yb != YB_MODULE && yb != YB_NONE){
         clixon_err(OE_XML, EINVAL, "yb is %d but should be module or none", yb);
@@ -585,10 +607,11 @@ xmldb_readfile(clixon_handle    h,
         clixon_err(OE_CFG, ENOENT, "No CLICON_XMLDB_FORMAT");
         goto done;
     }
-    if ((format = format_str2int(formatstr)) < 0){
+    if ((ret = format_str2int(formatstr)) < 0){
         clixon_err(OE_XML, 0, "format not found %s", formatstr);
         goto done;
     }
+    format = ret;
     clixon_debug(CLIXON_DBG_DATASTORE, "Reading datastore %s using %s", dbfile, formatstr);
     /* Parse file into internal XML tree from different formats */
     if ((fp = fopen(dbfile, "r")) == NULL) {
@@ -624,9 +647,9 @@ xmldb_readfile(clixon_handle    h,
         if (xml_apply(x0, CX_ELMNT, (xml_applyfn_t*)xmldb_multi_read_applyfn, &mr) < 0)
             goto done;
     }
-    /* Always assert a top-level called "config". 
+    /* Always assert a top-level called "config".
      * To ensure that, deal with two cases:
-     * 1. File is empty <top/> -> rename top-level to "config" 
+     * 1. File is empty <top/> -> rename top-level to "config"
      */
     if (xml_child_nr(x0) == 0){
         if (xml_name_set(x0, DATASTORE_TOP_SYMBOL) < 0)
@@ -645,7 +668,7 @@ xmldb_readfile(clixon_handle    h,
 
     xml_flag_set(x0, XML_FLAG_TOP);
     if (xml_child_nr(x0) == 0 && de)
-        de->de_empty = 1;
+        xmldb_empty_set(de, 1);
     /* Check if we support modstate */
     if (clicon_option_bool(h, "CLICON_XMLDB_MODSTATE"))
         if ((msdiff = modstate_diff_new()) == NULL)
@@ -657,77 +680,19 @@ xmldb_readfile(clixon_handle    h,
             goto done;
     }
     /* Datastore files may contain module-state defining
-     * which modules are used in the file. 
+     * which modules are used in the file.
      * Strip module-state, analyze it with CHANGE/ADD/RM and return msdiff
      */
     if (text_read_modstate(h, yspec, x0, msdiff) < 0)
         goto done;
+    if (msdiff && xmodfile){
+        msdiff->md_xmodfile = xmodfile;
+        xmodfile = NULL;
+    }
     if (yb == YB_MODULE){
-        if (msdiff){
-            /* Check if old/deleted yangs not present in the loaded/running yangspec.
-             * If so, append them to the global yspec
-             */
-            needclone = 0;
-            xmsd = NULL;
-            while ((xmsd = xml_child_each(msdiff->md_diff, xmsd, CX_ELMNT)) != NULL) {
-                if (xml_flag(xmsd, XML_FLAG_CHANGE|XML_FLAG_DEL) == 0)
-                    continue;
-                needclone++;
-                /* Extract name, namespace, and revision */
-                if ((name = xml_find_body(xmsd, "name")) == NULL)
-                    continue;
-                if ((ns = xml_find_body(xmsd, "namespace")) == NULL)
-                    continue;
-                /* Extract revision */
-                if ((rev = xml_find_body(xmsd, "revision")) == NULL)
-                    continue;
-                /* Add old/deleted yangs not present in the loaded/running yangspec. */
-                if ((ymod = yang_find_module_by_namespace_revision(yspec, ns, rev)) == NULL){
-                    /* YANG Module not found, look for it and append if found */
-                    if (yang_spec_parse_module(h, name, rev, yspec) < 0){
-                        /* Special case: file-not-found errors */
-                        if (clixon_err_subnr() == ENOENT){
-                            cbuf *cberr = NULL;
-                            if ((cberr = cbuf_new()) == NULL){
-                                clixon_err(OE_XML, errno, "cbuf_new");
-                                goto done;
-                            }
-                            cprintf(cberr, "Internal error: %s", clixon_err_reason());
-                            clixon_err_reset();
-                            if (xerr && netconf_operation_failed_xml(xerr, "application", cbuf_get(cberr))< 0)
-                                goto done;
-                            cbuf_free(cberr);
-                            goto fail;
-                        }
-                        goto done;
-                    }
-                }
-            }
-            /* If we found an obsolete yang module, we need to make a clone yspec with the
-             * exactly the yang modules found 
-             * Same ymodules are inserted into yspec1, ie pointers only
-             */
-            if (needclone && xmodfile){
-                if ((yspec1 = yspec_new1(h, YANG_DOMAIN_TOP, "tmp")) == NULL)
-                    goto done;
-                xmsd = NULL;
-                while ((xmsd = xml_child_each(xmodfile, xmsd, CX_ELMNT)) != NULL) {
-                    if (strcmp(xml_name(xmsd), "module"))
-                        continue;
-                    if ((ns = xml_find_body(xmsd, "namespace")) == NULL)
-                        continue;
-                    if ((rev = xml_find_body(xmsd, "revision")) == NULL)
-                        continue;
-                    if ((ymod = yang_find_module_by_namespace_revision(yspec, ns, rev)) == NULL)
-                        continue; // XXX error?
-                    if (yn_insert1(yspec1, ymod) < 0)
-                        goto done;
-                }
-            }
-        } /* if msdiff */
-        /* xml looks like: <top><config><x>... actually YB_MODULE_NEXT 
+        /* xml looks like: <top><config><x>... actually YB_MODULE_NEXT
          */
-        if ((ret = xml_bind_yang(h, x0, YB_MODULE, yspec1?yspec1:yspec, xerr)) < 0)
+        if ((ret = xml_bind_yang(h, x0, YB_MODULE, yspec1?yspec1:yspec, 0, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -738,17 +703,14 @@ xmldb_readfile(clixon_handle    h,
         *xp = x0;
         x0 = NULL;
     }
-    if (msdiff0){
-        *msdiff0 = *msdiff;
-        free(msdiff); /* Just body */
+    if (msdiff && msdiff->md_diff){
+        *msdiff0 = msdiff;
         msdiff = NULL;
     }
     retval = 1;
  done:
     if (mr.mr_subdir)
         free(mr.mr_subdir);
-    if (yspec1)
-        ys_free1(yspec1, 1);
     if (xmodfile)
         xml_free(xmodfile);
     if (msdiff)
@@ -765,7 +727,297 @@ xmldb_readfile(clixon_handle    h,
     goto done;
 }
 
-/*! Get content of database using xpath. return a set of matching sub-trees
+/*!
+ */
+static int
+xmldb_upgrade(clixon_handle    h,
+              db_elmnt        *de,
+              modstate_diff_t *msdiff,
+              cxobj          **xerr)
+{
+    int    retval = -1;
+    cxobj *xt;
+    char  *db;
+    cbuf  *cbret = NULL;
+    int    ret;
+
+    if (msdiff && msdiff->md_status == 0){ // Possibly check for CLICON_XMLDB_MODSTATE
+        clixon_log(h, LOG_WARNING, "Modstate expected in startup datastore but not found\n"
+                   "This may indicate that the datastore is not initialized corrrectly, such as copy/pasted.\n"
+                   "It may also be normal bootstrapping since module state will be written on next datastore save");
+    }
+    xt = xmldb_cache_get(de);
+    db = xmldb_name_get(de);
+    xml_apply0(xt, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset,
+               (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE));
+        /* Here xt is old syntax */
+    /* General purpose datastore upgrade */
+    if (clixon_plugin_datastore_upgrade_all(h, db, xt, msdiff) < 0)
+       goto done;
+    /* Module-specific upgrade callbacks */
+    if (msdiff){
+        if ((cbret = cbuf_new()) == NULL){
+            clixon_err(OE_UNIX, errno, "cbuf_new");
+            goto done;
+        }
+        if ((ret = clixon_module_upgrade(h, xt, msdiff, cbret)) < 0)
+            goto done;
+        if (ret == 0){
+            if (cbuf_len(cbret) == 0)
+                cprintf(cbret, "Module-set upgrade function returned failure but lacks reason (cbret is not set)");
+            goto fail;
+        }
+        // XXX cbret to xerr
+    }
+    retval = 1;
+ done:
+    if (cbret)
+        cbuf_free(cbret);
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+static int
+xmldb_msdiff(clixon_handle    h,
+             modstate_diff_t *msdiff,
+             yang_stmt       *yspec,
+             cxobj          **xerr,
+             yang_stmt      **yspecp)
+{
+    int        retval = -1;
+    cxobj     *xmsd;           /* XML module state diff */
+    yang_stmt *ymod;
+    char      *name;
+    char      *ns;             /* namespace */
+    char      *rev;            /* revision */
+    int        needclone;
+    yang_stmt *yspec1 = NULL;
+    int        ix;
+
+    /* Check if old/deleted yangs not present in the loaded/running yangspec.
+     * If so, append them to the global yspec
+     */
+    needclone = 0;
+    ix = 0;
+    while ((xmsd = xml_child_iter(msdiff->md_diff, &ix, CX_ELMNT)) != NULL) {
+        if (xml_flag(xmsd, XML_FLAG_CHANGE|XML_FLAG_DEL) == 0)
+            continue;
+        needclone++;
+        /* Extract name, namespace, and revision */
+        if ((name = xml_find_body(xmsd, "name")) == NULL)
+            continue;
+        if ((ns = xml_find_body(xmsd, "namespace")) == NULL)
+            continue;
+        /* Extract revision */
+        if ((rev = xml_find_body(xmsd, "revision")) == NULL)
+            continue;
+        /* Add old/deleted yangs not present in the loaded/running yangspec. */
+        if ((ymod = yang_find_module_by_namespace_revision(yspec, ns, rev)) == NULL){
+            /* YANG Module not found, look for it and append if found */
+            if (yang_spec_parse_module(h, name, rev, yspec) < 0){
+                /* Special case: file-not-found errors */
+                if (clixon_err_subnr() == ENOENT){
+                    cbuf *cberr = NULL;
+                    if ((cberr = cbuf_new()) == NULL){
+                        clixon_err(OE_XML, errno, "cbuf_new");
+                        goto done;
+                    }
+                    cprintf(cberr, "Internal error: %s", clixon_err_reason());
+                    clixon_err_reset();
+                    if (xerr && netconf_operation_failed_xml(xerr, "application", cbuf_get(cberr))< 0)
+                        goto done;
+                    cbuf_free(cberr);
+                    goto fail;
+                }
+                goto done;
+            }
+        }
+    }
+    /* If we found an obsolete yang module, we need to make a clone yspec with the
+     * exactly the yang modules found
+     * Same ymodules are inserted into yspec1, ie pointers only
+     */
+    if (needclone && msdiff->md_xmodfile){
+        if ((yspec1 = yspec_new1(h, YANG_DOMAIN_TOP, "prevyang")) == NULL)
+            goto done;
+        ix = 0;
+        while ((xmsd = xml_child_iter(msdiff->md_xmodfile, &ix, CX_ELMNT)) != NULL) {
+            if (strcmp(xml_name(xmsd), "module"))
+                continue;
+            if ((ns = xml_find_body(xmsd, "namespace")) == NULL)
+                continue;
+            if ((rev = xml_find_body(xmsd, "revision")) == NULL)
+                continue;
+            if ((ymod = yang_find_module_by_namespace_revision(yspec, ns, rev)) == NULL)
+                continue; // XXX error?
+            if (yn_insert1(yspec1, ymod) < 0)
+                goto done;
+            yang_ref_inc(ymod);
+        }
+    }
+    retval = 1;
+    if (yspecp)
+        *yspecp = yspec1;
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Get cache (reset) from datastore file, add defaults
+ *
+ * Return the actual cache tree. With-default is report-all.
+ * @param[in]  h      Clixon handle
+ * @param[in]  de     Datastore
+ * @param[out] xtp    Top-level XML tree, direct cache pointer
+ * @param[out] xerr   XML error if retval is 0
+ * @retval     1      OK
+ * @retval     0      Parse OK but yang assigment not made (or only partial) and xerr set
+ * @retval    -1      Error
+ * @see xmldb_get_cache  If candidate copy from running, this resets also candidate from file
+ */
+int
+xmldb_get_cache_from_file(clixon_handle h,
+                          db_elmnt     *de,
+                          cxobj       **xtp,
+                          cxobj       **xerr)
+{
+    int              retval = -1;
+    yang_stmt       *yspec0;
+    yang_stmt       *yspec1 = NULL;
+    cxobj           *xt = NULL;
+    modstate_diff_t *msdiff = NULL;
+    char            *db;
+    int              ret;
+
+    db = xmldb_name_get(de);
+    clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "%s", db);
+    if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
+        clixon_err(OE_YANG, ENOENT, "No yang spec");
+        goto done;
+    }
+    clixon_debug(CLIXON_DBG_DATASTORE, "Cache of datastore %s is empty, read from file", db);
+    /* If there is no xml x0 tree (in cache), then read it from file */
+    /* xml looks like: <top><config><x>... where "x" is a top-level symbol in a module */
+    if ((ret = xmldb_readfile(h, db, YB_NONE, yspec0, &xt, de, &msdiff, xerr)) < 0)
+        goto done;
+    if (ret == 0)
+        goto fail;
+    /* Should we validate file if read from disk?
+     * No, argument against: we may want to have a semantically wrong file and wish to edit?
+     */
+    xmldb_cache_set(de, xt);
+    if (clicon_option_bool(h, "CLICON_XMLDB_UPGRADE_CHECKOLD")){
+        if (msdiff){
+            if ((ret = xmldb_msdiff(h, msdiff, yspec0, xerr, &yspec1)) < 0)
+                goto done;
+            if (ret == 0)
+                goto fail;
+        }
+        if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec1?yspec1:yspec0, 0, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+        if ((ret = xmldb_upgrade(h, de, msdiff, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
+    else{
+        if ((ret = xmldb_upgrade(h, de, msdiff, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+        if ((ret = xml_bind_yang(h, xt, YB_MODULE, yspec1?yspec1:yspec0, 0, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
+    if (xml_sort_recurse(xt) < 0)
+        goto done;
+    /* Add default global values (to make xpath below include defaults) */
+    if (xml_global_defaults(h, xt, NULL, "/", yspec0, 0) < 0)
+        goto done;
+    /* Add default recursive values */
+    if (xml_default_recurse(xt, 0, 0) < 0)
+        goto done;
+    if (xtp)
+        *xtp = xt;
+    retval = 1;
+ done:
+    if (msdiff)
+        modstate_diff_free(msdiff);
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Get cache directly, read from datastore file if cache-miss, copy from running if candidate
+ *
+ * Return the actual cache tree. With-default is report-all.
+ * @param[in]  h      Clixon handle
+ * @param[in]  db     Name of database to search in (filename including dir path
+ * @param[out] xtp    Top-level XML tree, direct cache pointer
+ * @param[out] xerr   XML error if retval is 0
+ * @retval     1      OK
+ * @retval     0      Parse OK but yang assigment not made (or only partial) and xerr set
+ * @retval    -1      Error
+ * @see xmldb_get_copy
+ * @note Do not modify or free xtp
+ * @note If db is candidate, copy from running (dont read from file)
+ */
+int
+xmldb_get_cache(clixon_handle h,
+                const char   *db,
+                cxobj       **xtp,
+                cxobj       **xerr)
+{
+    int                     retval = -1;
+    cxobj                  *xt = NULL; /* (cached) top of tree */
+    db_elmnt               *de = NULL;
+    int                     ret;
+    enum xmldb_cache_status  status;
+
+    clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "%s", db);
+    if ((de = xmldb_find(h, db)) == NULL){
+        if ((de = xmldb_new(h, db)) == NULL)
+            goto done;
+    }
+    status = xmldb_cache_status_get(de);
+    if (status == XMLDB_CACHE_FILE){
+        /* File-only: read from file each time; de_xml is populated but caller
+         * must free the returned tree when done (not a persistent cache). */
+        if ((ret = xmldb_get_cache_from_file(h, de, &xt, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
+    else {
+        if ((xt = xmldb_cache_get(de)) == NULL){
+            if (xmldb_candidate_get(de)){
+                clixon_err(OE_DB, 0, "Candidate db cache is NULL");
+                goto done;
+            }
+            if ((ret = xmldb_get_cache_from_file(h, de, &xt, xerr)) < 0)
+                goto done;
+            if (ret == 0)
+                goto fail;
+        } /* xt == NULL */
+    }
+    *xtp = xt;
+    retval = 1;
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Get a copy of datastore cache using xpath. return a set of matching sub-trees
  *
  * The function returns a minimal tree that includes all sub-trees that match
  * xpath.
@@ -775,78 +1027,50 @@ xmldb_readfile(clixon_handle    h,
  * @param[in]  yb     How to bind yang to XML top-level when parsing
  * @param[in]  nsc    External XML namespace context, or NULL
  * @param[in]  xpath  String with XPath syntax. or NULL for all
- * @param[in]  wdef   With-defaults parameter, see RFC 6243
  * @param[out] xret   Single return XML tree. Free with xml_free()
- * @param[out] msdiff If set, return modules-state differences
  * @param[out] xerr   XML error if retval is 0
  * @retval     1      OK
  * @retval     0      Parse OK but yang assigment not made (or only partial) and xerr set
  * @retval    -1      Error
+ * @see xmldb_get_cache
  */
 static int
-xmldb_get_cache(clixon_handle     h,
-                const char       *db,
-                yang_bind         yb,
-                cvec             *nsc,
-                const char       *xpath,
-                withdefaults_type wdef,
-                cxobj           **xret,
-                modstate_diff_t  *msdiff,
-                cxobj           **xerr)
+xmldb_get_copy(clixon_handle h,
+               const char   *db,
+               cvec         *nsc,
+               const char   *xpath,
+               cxobj       **xret,
+               cxobj       **xerr)
 {
     int        retval = -1;
-    yang_stmt *yspec;
+    yang_stmt *yspec0;
     cxobj     *x0t = NULL; /* (cached) top of tree */
     cxobj     *x0;
     cxobj    **xvec = NULL;
     size_t     xlen;
     int        i;
-    db_elmnt  *de = NULL;
     cxobj     *x1t = NULL;
-    db_elmnt   de0 = {0,};
+    db_elmnt  *de;
     int        ret;
 
-    clixon_debug(CLIXON_DBG_DATASTORE, "db %s", db);
+    clixon_debug(CLIXON_DBG_DATASTORE, "Get copy of %s db", db);
     if (xret == NULL){
         clixon_err(OE_DB, EINVAL, "xret is NULL");
         return -1;
     }
-    if ((yspec = clicon_dbspec_yang(h)) == NULL){
+    if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_YANG, ENOENT, "No yang spec");
         goto done;
     }
-    de = clicon_db_elmnt_get(h, db);
-    if (de == NULL || de->de_xml == NULL){ /* Cache miss, read XML from file */
-        /* If there is no xml x0 tree (in cache), then read it from file */
-        /* xml looks like: <top><config><x>... where "x" is a top-level symbol in a module */
-        if ((ret = xmldb_readfile(h, db, yb, yspec, &x0t, &de0, msdiff, xerr)) < 0)
-            goto done;
-        if (ret == 0)
-            goto fail;
-        /* Should we validate file if read from disk?
-         * No, argument against: we may want to have a semantically wrong file and wish to edit?
-         */
-        de0.de_xml = x0t;
-        if (de)
-            de0.de_id = de->de_id;
-        clicon_db_elmnt_set(h, db, &de0); /* Content is copied */
-        /* Add default global values (to make xpath below include defaults) */
-        // Alt:  xmldb_populate(h, db)
-        if (yb != YB_NONE) {
-            if (xml_global_defaults(h, x0t, nsc, xpath, yspec, 0) < 0)
-                goto done;
-            /* Add default recursive values */
-            if (xml_default_recurse(x0t, 0, 0) < 0)
-                goto done;
-        }
-    } /* x0t == NULL */
-    else
-        x0t = de->de_xml;
+    if ((ret = xmldb_get_cache(h, db, &x0t, xerr)) < 0)
+        goto done;
+    if (ret == 0)
+        goto fail;
     /* Here x0t looks like: <config>...</config> */
-    /* Given the xpath, return a vector of matches in xvec 
+    /* Given the xpath, return a vector of matches in xvec
      * Can we do everything in one go?
      * 0) Make a new tree
-     * 1) make the xpath check 
+     * 1) make the xpath check
      * 2) iterate thru matches (maybe this can be folded into the xpath_vec?)
      *   a) for every node that is found, copy to new tree
      *   b) if config dont dont state data
@@ -887,10 +1111,20 @@ xmldb_get_cache(clixon_handle     h,
         if (xml_apply(x1t, CX_ELMNT, (xml_applyfn_t*)xml_flag_reset, (void*)(XML_FLAG_MARK|XML_FLAG_CHANGE)) < 0)
             goto done;
     }
+    /* Unless a modified/locked candidate, add system-only-config data */
+    if ((de = xmldb_find(h, db)) != NULL){
+        if (xmldb_candidate_get(de) == 0 ||
+            (xmldb_modified_get(de) == 0 &&
+             xmldb_islocked(h, db) == 0)){
+            if (clicon_option_bool(h, "CLICON_XMLDB_SYSTEM_ONLY_CONFIG"))
+                if (xmldb_system_only_config(h, xpath?xpath:"/", nsc, &x1t) < 0)
+                    goto done;
+        }
+    }
     /* If empty NACM config, then disable NACM if loaded
      */
     if (clicon_option_bool(h, "CLICON_NACM_DISABLED_ON_EMPTY")){
-        if (disable_nacm_on_empty(x1t, yspec) < 0)
+        if (disable_nacm_on_empty(x1t, yspec0) < 0)
             goto done;
     }
     clixon_debug_xml(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, x1t, "");
@@ -898,6 +1132,13 @@ xmldb_get_cache(clixon_handle     h,
     retval = 1;
  done:
     clixon_debug(CLIXON_DBG_DATASTORE | CLIXON_DBG_DETAIL, "retval:%d", retval);
+    /* FILE-only: x0t is not a persistent cache; free after use */
+    if (x0t != NULL &&
+        (de = xmldb_find(h, db)) != NULL &&
+        xmldb_cache_status_get(de) == XMLDB_CACHE_FILE){
+        xml_free(x0t);
+        xmldb_cache_set(de, NULL);
+    }
     if (xvec)
         free(xvec);
     return retval;
@@ -928,28 +1169,27 @@ xmldb_get_cache(clixon_handle     h,
  * XXX: OBSOLETE: use xmldb_get0 directly
  */
 int
-xmldb_get(clixon_handle    h,
-          const char      *db,
-          cvec            *nsc,
-          char            *xpath,
-          cxobj          **xret)
+xmldb_get(clixon_handle h,
+          const char   *db,
+          cvec         *nsc,
+          const char   *xpath,
+          cxobj       **xret)
 {
-    return xmldb_get0(h, db, YB_MODULE, nsc, xpath, 1, 0, xret, NULL, NULL);
+    return xmldb_get0(h, db, YB_MODULE, nsc, xpath, 0, 0, xret, NULL, NULL);
 }
 
 /*! Get content of datastore, use cache if present
  *
  * The function returns a minimal tree that includes all sub-trees that match
- * xpath. 
+ * xpath.
  * @param[in]  h      Clixon handle
  * @param[in]  db     Name of datastore, eg "running"
  * @param[in]  yb     How to bind yang to XML top-level when parsing (if YB_NONE, no defaults)
  * @param[in]  nsc    External XML namespace context, or NULL
  * @param[in]  xpath  String with XPath syntax. or NULL for all
- * @param[in]  copy   Force copy. Overrides cache_zerocopy -> cache 
+ * @param[in]  copy   Force copy. Overrides cache_zerocopy -> cache
  * @param[in]  wdef   With-defaults parameter, see RFC 6243
  * @param[out] xret   Single return XML tree. Free with xml_free()
- * @param[out] msdiff If set, return modules-state differences (upgrade code)
  * @param[out] xerr   XML error if retval is 0
  * @retval     1      OK
  * @retval     0      Parse OK but yang assigment not made (or only partial) and xerr set
@@ -969,38 +1209,38 @@ xmldb_get(clixon_handle    h,
  * @see xml_nsctx_node  to get a XML namespace context from XML tree
  * @see xmldb_get for a copy version (old-style)
  * @note An annoying issue is one with default values and xpath miss:
- *   Assume a yang spec: 
- *      module m { 
- *         container c { 
- *            leaf x { 
+ *   Assume a yang spec:
+ *      module m {
+ *         container c {
+ *            leaf x {
  *               default 0;
  *   And a db content:
  *      <c><x>1</x></c>
  *   With the following call:
  *      xmldb_get0(h, "running", NULL, NULL, "/c[x=0]", 1, 0, &xt, NULL, NULL)
- *   which result in a miss (there is no c with x=0), but when the returned xt is printed 
+ *   which result in a miss (there is no c with x=0), but when the returned xt is printed
  *   (the existing tree is discarded), the default (empty) xml tree is:
  *      <c><x>0</x></c>
  */
 int
-xmldb_get0(clixon_handle    h,
-           const char      *db,
-           yang_bind        yb,
-           cvec            *nsc,
-           const char      *xpath,
-           int              copy,
+xmldb_get0(clixon_handle     h,
+           const char       *db,
+           int               notused0,
+           cvec             *nsc,
+           const char       *xpath,
+           int               notused1,
            withdefaults_type wdef,
-           cxobj          **xret,
-           modstate_diff_t *msdiff,
-           cxobj          **xerr)
+           cxobj           **xret,
+           void             *notused2,
+           cxobj           **xerr)
 {
     int    retval = -1;
-    int    ret;
     cxobj *x = NULL;
+    int    ret;
 
     if (wdef != WITHDEFAULTS_EXPLICIT)
-        return xmldb_get_cache(h, db, yb, nsc, xpath, 0, xret, msdiff, xerr);
-    if ((ret = xmldb_get_cache(h, db, yb, nsc, xpath, 0, &x, msdiff, xerr)) < 0)
+        return xmldb_get_copy(h, db, nsc, xpath, xret, xerr);
+    if ((ret = xmldb_get_copy(h, db, nsc, xpath, &x, xerr)) < 0)
         goto done;
     if (ret == 0)
         goto fail;

@@ -50,11 +50,18 @@
 /* cligen */
 #include <cligen/cligen.h>
 
-/* libclixon */
-#include <clixon/clixon.h>
-
-#include "clixon_cli_api.h"
-#include "cli_autocli.h"
+/* clixon */
+#include "clixon_queue.h"
+#include "clixon_hash.h"
+#include "clixon_handle.h"
+#include "clixon_string.h"
+#include "clixon_yang.h"
+#include "clixon_xml.h"
+#include "clixon_options.h"
+#include "clixon_data.h"
+#include "clixon_map.h"
+#include "clixon_err.h"
+#include "clixon_autocli.h"
 
 /* Mapping from YANG autocli-op to C enum */
 static const map_str2int autocli_op_map[] = {
@@ -72,6 +79,12 @@ static const map_str2int list_kw_map[] = {
     {NULL,      -1}
 };
 
+/* Mapping from YANG autocli cache-type to C enum */
+static const map_str2int autocli_cache_map[] = {
+    {"disabled",  AUTOCLI_CACHE_DISABLED},
+    {"read",      AUTOCLI_CACHE_READ},
+    {NULL,       -1}
+};
 
 static int
 autocli_str2op(char *str)
@@ -79,27 +92,49 @@ autocli_str2op(char *str)
     return clicon_str2int(autocli_op_map, str);
 }
 
-#ifdef NOTUSED
-static const char *
-autocli_op2str(int op)
-{
-    return clicon_int2str(autocli_op_map, op);
-}
-#endif
-
 static int
 autocli_listkw_str2int(char *str)
 {
     return clicon_str2int(list_kw_map, str);
 }
 
-#ifdef NOTUSED
-static const char *
-autocli_listkw_int2str(int listkw)
+static int
+autocli_cache_str2int(char *str)
 {
-    return clicon_int2str(list_kw_map, listkw);
+    return clicon_str2int(autocli_cache_map, str);
 }
-#endif
+
+/*! Check if autocli is enabled
+ *
+ * @param[in]  h        Clixon handle
+ * @param[out] enablep  Return value:
+ * @retval     0        OK
+ * @retval    -1        Error
+ */
+int
+autocli_enabled(clixon_handle h,
+                int          *enablep)
+{
+    int    retval = -1;
+    cxobj *xautocli;
+    char  *str;
+
+    if (enablep == NULL){
+        clixon_err(OE_YANG, EINVAL, "Argument is NULL");
+        goto done;
+    }
+    if ((xautocli = clicon_conf_autocli(h)) == NULL)
+        goto ok;
+    if ((str = xml_find_body(xautocli, "enabled")) == NULL){
+        clixon_err(OE_XML, EINVAL, "No enabled element");
+        goto done;
+    }
+    *enablep = strcmp(str, "true") == 0;
+ ok:
+    retval = 0;
+ done:
+    return retval;
+}
 
 /*! Filter module name according to cli_autocli.yang setting
  *
@@ -112,9 +147,9 @@ autocli_listkw_int2str(int listkw)
  * Special rule: module-default=false and no operation=enable rules is disable
  */
 int
-autocli_module(clixon_handle    h,
-               char            *modname,
-               int             *enablep)
+autocli_module(clixon_handle h,
+               const char   *modname,
+               int          *enablep)
 {
     int    retval = -1;
     cxobj *xrule;
@@ -125,6 +160,8 @@ autocli_module(clixon_handle    h,
     int    op;
     cxobj *xautocli;
     char  *body;
+    int    ix;
+    int    ixc;
 
     if (enablep == NULL){
         clixon_err(OE_YANG, EINVAL, "Argument is NULL");
@@ -141,8 +178,8 @@ autocli_module(clixon_handle    h,
     enable = strcmp(str, "true") == 0;
     if (enable && modname == NULL)
         goto ok;
-    xrule = NULL;
-    while ((xrule = xml_child_each(xautocli, xrule, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xrule = xml_child_iter(xautocli, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(xrule), "rule") != 0)
             continue;
         if ((str = xml_find_body(xrule, "operation")) == NULL)
@@ -153,8 +190,8 @@ autocli_module(clixon_handle    h,
             /* Enable rules logic is:
              * - If match, break, done
              */
-            xmod = NULL;
-            while ((xmod = xml_child_each(xrule, xmod, CX_ELMNT)) != NULL) {
+            ixc = 0;
+            while ((xmod = xml_child_iter(xrule, &ixc, CX_ELMNT)) != NULL) {
                 if ((element = xml_name(xmod)) == NULL)
                     continue;
                 if (strcmp(element, "module-name") == 0){
@@ -172,8 +209,8 @@ autocli_module(clixon_handle    h,
             }
         }
         else if (enable && op == AUTOCLI_OP_DISABLE) {
-            xmod = NULL;
-            while ((xmod = xml_child_each(xrule, xmod, CX_ELMNT)) != NULL) {
+            ixc = 0;
+            while ((xmod = xml_child_iter(xrule, &ixc, CX_ELMNT)) != NULL) {
                 if ((element = xml_name(xmod)) == NULL)
                     continue;
                 if (strcmp(element, "module-name") == 0){
@@ -247,7 +284,7 @@ autocli_compress_extension(yang_stmt *ys,
  * - At least one compress rules that match
  *
  * @param[in]  h        Clixon handle
- * @param[out] compress 
+ * @param[out] compress
  * @retval     0        OK, and compress set
  * @retval    -1        Error
  * Canonical examples:
@@ -277,9 +314,11 @@ autocli_compress(clixon_handle h,
     char      *element;
     char      *nodeid;
     enum rfc_6020 keyw;
-    char      *keywstr;
+    const char *keywstr;
     int        match = 0;
     char      *body;
+    int        ix;
+    int        ixc;
 
     if (compress == NULL){
         clixon_err(OE_YANG, EINVAL, "Argument is NULL");
@@ -294,8 +333,8 @@ autocli_compress(clixon_handle h,
     keyw = yang_keyword_get(ys);
     keywstr = yang_key2str(keyw);
     nodeid = yang_argument_get(ys);
-    xrule = NULL;
-    while ((xrule = xml_child_each(xautocli, xrule, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xrule = xml_child_iter(xautocli, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(xrule), "rule") != 0)
             continue;
         if ((str = xml_find_body(xrule, "operation")) == NULL)
@@ -309,8 +348,8 @@ autocli_compress(clixon_handle h,
          * - If not match, continue to next rule
          */
         match = 1;
-        xmod = NULL;
-        while ((xmod = xml_child_each(xrule, xmod, CX_ELMNT)) != NULL) {
+        ixc = 0;
+        while ((xmod = xml_child_iter(xrule, &ixc, CX_ELMNT)) != NULL) {
             if ((element = xml_name(xmod)) == NULL)
                 continue;
             if (strcmp(element, "name") == 0 ||
@@ -376,8 +415,8 @@ autocli_completion(clixon_handle h,
     char   *str;
     uint8_t val;
     char   *reason = NULL;
-    int     ret;
     cxobj  *xautocli;
+    int     ret;
 
     if (completion == NULL){
         clixon_err(OE_YANG, EINVAL, "Argument is NULL");
@@ -419,8 +458,8 @@ autocli_grouping_treeref(clixon_handle h,
     char   *str;
     uint8_t val;
     char   *reason = NULL;
-    int     ret;
     cxobj  *xautocli;
+    int     ret;
 
     if (treeref == NULL){
         clixon_err(OE_YANG, EINVAL, "Argument is NULL");
@@ -495,8 +534,8 @@ autocli_treeref_state(clixon_handle h,
     char   *str;
     uint8_t val;
     char   *reason = NULL;
-    int     ret;
     cxobj  *xautocli;
+    int     ret;
 
     if (treeref_state == NULL){
         clixon_err(OE_YANG, EINVAL, "Argument is NULL");
@@ -533,7 +572,7 @@ autocli_treeref_state(clixon_handle h,
  */
 int
 autocli_edit_mode(clixon_handle h,
-                  char         *keyw,
+                  const char   *keyw,
                   int          *flag)
 {
     int     retval = -1;
@@ -557,7 +596,7 @@ autocli_edit_mode(clixon_handle h,
         clixon_err(OE_XML, EINVAL, "No edit-mode-default rule");
         goto done;
     }
-    if ((vec = clicon_strsep(str, " ", &nvec)) == NULL)
+    if ((vec = clixon_strsep3(str, " ", &nvec)) == NULL)
         goto done;
     for (i=0; i<nvec; i++){
         v = vec[i];
@@ -570,5 +609,380 @@ autocli_edit_mode(clixon_handle h,
  done:
     if (vec)
         free(vec);
+    return retval;
+}
+
+/*! Return clispec cache setting
+ *
+ * @param[in]  h    Clixon handle
+ * @param[out] dir  Cache dir
+ * @retval     0    OK
+ * @retval    -1    Error
+ */
+int
+autocli_cache(clixon_handle    h,
+              autocli_cache_t *type,
+              char           **dir)
+{
+    int    retval = -1;
+    cxobj *xautocli;
+    char  *str;
+
+    if ((xautocli = clicon_conf_autocli(h)) == NULL){
+        clixon_err(OE_YANG, 0, "No clixon-autocli");
+        goto done;
+    }
+    if ((str = xml_find_body(xautocli, "clispec-cache")) == NULL){
+        clixon_err(OE_XML, EINVAL, "No clispec-cache rule");
+        goto done;
+    }
+    if (type)
+        *type = autocli_cache_str2int(str);
+    if (dir)
+        *dir = clicon_option_str(h, "CLICON_AUTOCLI_CACHE_DIR");
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Translate to CLI commands in cbuf
+ *
+ * Howto: join strings and pass them down.
+ * Identify unique/index keywords for correct set syntax.
+ * @param[in]     h       Clixon handle
+ * @param[in,out] cb      Cligen buffer to write to
+ * @param[in]     xn      XML Parse-tree (to translate)
+ * @param[in]     prepend Print this text in front of all commands.
+ * @retval        0       OK
+ * @retval       -1       Error
+ * @see clixon_cli2file
+ */
+static int
+cli2cbuf(clixon_handle h,
+         cbuf         *cb,
+         cxobj        *xn,
+         const char   *prepend)
+{
+    int              retval = -1;
+    cxobj           *xe = NULL;
+    cbuf            *cbpre = NULL;
+    yang_stmt       *ys;
+    int              match;
+    char            *body;
+    int              compress = 0;
+    autocli_listkw_t listkw;
+    int              exist = 0;
+    char            *name;
+    int              ix;
+
+    if (autocli_list_keyword(h, &listkw) < 0)
+        goto done;
+    if (xml_type(xn)==CX_ATTR)
+        goto ok;
+    if ((ys = xml_spec(xn)) == NULL)
+        goto ok;
+    if (yang_extension_value(ys, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
+        goto done;
+    if (exist)
+        goto ok;
+    exist = 0;
+    if (yang_extension_value(ys, "alias", CLIXON_AUTOCLI_NS, &exist, &name) < 0)
+        goto done;
+    if (!exist)
+        name = xml_name(xn);
+    /* If leaf/leaf-list or presence container, then print line */
+    if (yang_keyword_get(ys) == Y_LEAF ||
+        yang_keyword_get(ys) == Y_LEAF_LIST){
+        if (prepend)
+            cprintf(cb, "%s", prepend);
+        if (listkw != AUTOCLI_LISTKW_NONE)
+            cprintf(cb, "%s ", name);
+        if ((body = xml_body(xn)) != NULL){
+            if (index(body, ' '))
+                cprintf(cb, "\"%s\"", body);
+            else
+                cprintf(cb, "%s", body);
+        }
+        cprintf(cb, "\n");
+        goto ok;
+    }
+    /* Create prepend variable string */
+    if ((cbpre = cbuf_new()) == NULL){
+        clixon_err(OE_PLUGIN, errno, "cbuf_new");
+        goto done;
+    }
+    if (prepend)
+        cprintf(cbpre, "%s", prepend);
+
+    /* If non-presence container && HIDE mode && only child is
+     * a list, then skip container keyword
+     * See also yang2cli_container */
+    if (autocli_compress(h, ys, &compress) < 0)
+        goto done;
+    if (!compress)
+        cprintf(cbpre, "%s ", xml_name(xn));
+
+    /* If list then first loop through keys */
+    if (yang_keyword_get(ys) == Y_LIST){
+        ix = 0;
+        while ((xe = xml_child_iter(xn, &ix, -1)) != NULL) {
+            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
+                goto done;
+            if (!match)
+                continue;
+            if (listkw == AUTOCLI_LISTKW_ALL)
+                cprintf(cbpre, "%s ", xml_name(xe));
+            cprintf(cbpre, "%s ", xml_body(xe));
+        }
+    }
+    else if ((yang_keyword_get(ys) == Y_CONTAINER) &&
+             yang_find(ys, Y_PRESENCE, NULL) != NULL){
+        /* If presence container, then print as leaf (but continue to children) */
+        if (prepend)
+            cprintf(cb, "%s", prepend);
+        if (listkw != AUTOCLI_LISTKW_NONE)
+            cprintf(cb, "%s ", xml_name(xn));
+        if ((body = xml_body(xn)) != NULL){
+            if (index(body, ' '))
+                cprintf(cb, "\"%s\"", body);
+            else
+                cprintf(cb, "%s", body);
+        }
+        cprintf(cb, "\n");
+    }
+
+    /* For lists, print cbpre before its elements */
+    if (yang_keyword_get(ys) == Y_LIST)
+        cprintf(cb, "%s\n", cbuf_get(cbpre));
+    /* Then loop through all other (non-keys) */
+    ix = 0;
+    while ((xe = xml_child_iter(xn, &ix, -1)) != NULL) {
+        if (yang_keyword_get(ys) == Y_LIST){
+            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
+                goto done;
+            if (match)
+                continue; /* Not key itself */
+        }
+        if (cli2cbuf(h, cb, xe, cbuf_get(cbpre)) < 0)
+            goto done;
+    }
+ ok:
+    retval = 0;
+ done:
+    if (cbpre)
+        cbuf_free(cbpre);
+    return retval;
+}
+
+/*! Translate from XML to CLI commands, internal
+ *
+ * Howto: join strings and pass them down.
+ * Identify unique/index keywords for correct set syntax.
+ * @param[in] h        Clixon handle
+ * @param[in] f        Output FILE (eg stdout)
+ * @param[in] xn       XML Parse-tree (to translate)
+ * @param[in] prepend  Print this text in front of all commands.
+ * @param[in] fn       Callback to make print function
+ * @retval    0        OK
+ * @retval   -1        Error
+ */
+static int
+cli2file(clixon_handle     h,
+         FILE             *f,
+         cxobj            *xn,
+         const char       *prepend,
+         clicon_output_cb *fn)
+{
+    int              retval = -1;
+    cxobj           *xe = NULL;
+    cbuf            *cbpre = NULL;
+    yang_stmt       *ys;
+    int              match;
+    char            *body;
+    int              compress = 0;
+    autocli_listkw_t listkw;
+    int              exist = 0;
+    char            *name;
+    int              ix;
+
+    if (autocli_list_keyword(h, &listkw) < 0)
+        goto done;
+    if (xml_type(xn)==CX_ATTR)
+        goto ok;
+    if ((ys = xml_spec(xn)) == NULL)
+        goto ok;
+    if (yang_extension_value(ys, "hide-show", CLIXON_AUTOCLI_NS, &exist, NULL) < 0)
+        goto done;
+    if (exist)
+        goto ok;
+    exist = 0;
+    if (yang_extension_value(ys, "alias", CLIXON_AUTOCLI_NS, &exist, &name) < 0)
+        goto done;
+    if (!exist)
+        name = xml_name(xn);
+    /* If leaf/leaf-list or presence container, then print line */
+    if (yang_keyword_get(ys) == Y_LEAF ||
+        yang_keyword_get(ys) == Y_LEAF_LIST){
+        if (prepend)
+            (*fn)(f, "%s", prepend);
+        if (listkw != AUTOCLI_LISTKW_NONE)
+            (*fn)(f, "%s ", name);
+        if ((body = xml_body(xn)) != NULL){
+            if (index(body, ' '))
+                (*fn)(f, "\"%s\"", body);
+            else
+                (*fn)(f, "%s", body);
+        }
+        (*fn)(f, "\n");
+        goto ok;
+    }
+    /* Create prepend variable string */
+    if ((cbpre = cbuf_new()) == NULL){
+        clixon_err(OE_PLUGIN, errno, "cbuf_new");
+        goto done;
+    }
+    if (prepend)
+        cprintf(cbpre, "%s", prepend);
+
+    /* If non-presence container && HIDE mode && only child is
+     * a list, then skip container keyword
+     * See also yang2cli_container */
+    if (autocli_compress(h, ys, &compress) < 0)
+        goto done;
+    if (!compress)
+        cprintf(cbpre, "%s ", xml_name(xn));
+
+    /* If list then first loop through keys */
+    if (yang_keyword_get(ys) == Y_LIST){
+        ix = 0;
+        while ((xe = xml_child_iter(xn, &ix, -1)) != NULL) {
+            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
+                goto done;
+            if (!match)
+                continue;
+            if (listkw == AUTOCLI_LISTKW_ALL)
+                cprintf(cbpre, "%s ", xml_name(xe));
+            cprintf(cbpre, "%s ", xml_body(xe));
+        }
+    }
+    else if ((yang_keyword_get(ys) == Y_CONTAINER) &&
+             yang_find(ys, Y_PRESENCE, NULL) != NULL){
+        /* If presence container, then print as leaf (but continue to children) */
+        if (prepend)
+            (*fn)(f, "%s", prepend);
+        if (listkw != AUTOCLI_LISTKW_NONE)
+            (*fn)(f, "%s ", xml_name(xn));
+        if ((body = xml_body(xn)) != NULL){
+            if (index(body, ' '))
+                (*fn)(f, "\"%s\"", body);
+            else
+                (*fn)(f, "%s", body);
+        }
+        (*fn)(f, "\n");
+    }
+
+    /* For lists, print cbpre before its elements */
+    if (yang_keyword_get(ys) == Y_LIST)
+        (*fn)(f, "%s\n", cbuf_get(cbpre));
+    /* Then loop through all other (non-keys) */
+    ix = 0;
+    while ((xe = xml_child_iter(xn, &ix, -1)) != NULL) {
+        if (yang_keyword_get(ys) == Y_LIST){
+            if ((match = yang_key_match(ys, xml_name(xe), NULL)) < 0)
+                goto done;
+            if (match)
+                continue; /* Not key itself */
+        }
+        if (cli2file(h, f, xe, cbuf_get(cbpre), fn) < 0)
+            goto done;
+    }
+ ok:
+    retval = 0;
+ done:
+    if (cbpre)
+        cbuf_free(cbpre);
+    return retval;
+}
+
+/*! Translate from XML to autocli commands
+ *
+ * Howto: join strings and pass them down.
+ * Identify unique/index keywords for correct set syntax.
+ * @param[in] h        Clixon handle
+ * @param[in] f        Output FILE (eg stdout)
+ * @param[in] xn       XML Parse-tree (to translate)
+ * @param[in] prepend  Print this text in front of all commands.
+ * @param[in] fn       File print function (if NULL, use fprintf)
+ * @param[in] skiptop  0: Include top object 1: Skip top-object, only children,
+ * @retval    0        OK
+ * @retval   -1        Error
+ * @see clixon_cli2cbuf
+ */
+int
+clixon_cli2file(clixon_handle     h,
+                FILE             *f,
+                cxobj            *xn,
+                const char       *prepend,
+                clicon_output_cb *fn,
+                int               skiptop)
+{
+    int    retval = 1;
+    cxobj *xc;
+    int    ix;
+
+    if (fn == NULL)
+        fn = fprintf;
+    if (skiptop){
+        ix = 0;
+        while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL)
+            if (cli2file(h, f, xc, prepend, fn) < 0)
+                goto done;
+    }
+    else {
+        if (cli2file(h, f, xn, prepend, fn) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Translate from XML to autocli commands
+ *
+ * Howto: join strings and pass them down.
+ * Identify unique/index keywords for correct set syntax.
+ * @param[in] h        Clixon handle
+ * @param[in] f        Output FILE (eg stdout)
+ * @param[in] xn       XML Parse-tree (to translate)
+ * @param[in] prepend  Print this text in front of all commands.
+ * @param[in] fn       File print function (if NULL, use fprintf)
+ * @param[in] skiptop  0: Include top object 1: Skip top-object, only children,
+ * @retval    0        OK
+ * @retval   -1        Error
+ * @see clixon_cli2file
+ */
+int
+clixon_cli2cbuf(clixon_handle h,
+                cbuf         *cb,
+                cxobj        *xn,
+                const char   *prepend,
+                int           skiptop)
+{
+    int   retval = 1;
+    cxobj *xc;
+    int   ixc;
+
+    if (skiptop){
+        ixc = 0;
+        while ((xc = xml_child_iter(xn, &ixc, CX_ELMNT)) != NULL)
+            if (cli2cbuf(h, cb, xc, prepend) < 0)
+                goto done;
+    }
+    else {
+        if (cli2cbuf(h, cb, xn, prepend) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
     return retval;
 }

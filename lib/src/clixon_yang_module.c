@@ -84,12 +84,6 @@
 #include "clixon_xml_map.h"
 #include "clixon_yang_parse_lib.h"
 
-/*! Force add ietf-yang-library@2019-01-04 on all mount-points
- *
- * This is a limitation of of the current implementation
- */
-#define YANG_SCHEMA_MOUNT_YANG_LIB_FORCE
-
 /*! Create modstate structure
  *
  * @retval     md    modstate struct
@@ -124,6 +118,8 @@ modstate_diff_free(modstate_diff_t *md)
        free(md->md_content_id);
     if (md->md_diff)
         xml_free(md->md_diff);
+    if (md->md_xmodfile)
+        xml_free(md->md_xmodfile);
     free(md);
     return 0;
 }
@@ -190,33 +186,35 @@ yang_modules_revision(clixon_handle h)
 
 /*! Actually build the yang modules state XML tree according to RFC8525
  *
- * @param[in]  h     Clixon handle
+ * @param[in]  h      Clixon handle
  * @param[in]  yspec
- * @param[in]  msid
+ * @param[in]  msid   Module-set-id, used as content-id in yang-library
+ * @param[in]  msname Module-set name, used as domain name in yang mounts
  * @param[in]  brief
  * @param[out] cb
- * @retval     0     OK
- * @retval    -1     Error
+ * @retval     0      OK
+ * @retval    -1      Error
  * This assumes CLICON_YANG_LIBRARY is enabled
- * @see RFC8525 
+ * @see RFC8525
  */
-int
+static int
 yang_modules_state_build(clixon_handle    h,
                          yang_stmt       *yspec,
-                         char            *msid,
+                         const char      *msid,
+                         const char      *msname,
                          int              brief,
                          cbuf            *cb)
 {
-    int         retval = -1;
-    yang_stmt  *ylib = NULL; /* ietf-yang-library */
-    char       *module = "ietf-yang-library";
-    yang_stmt  *ys;
-    yang_stmt  *yc;
-    yang_stmt  *ymod;        /* generic module */
-    yang_stmt  *yns = NULL;  /* namespace */
-    yang_stmt  *yinc;
-    yang_stmt  *ysub;
-    char       *name;
+    int        retval = -1;
+    yang_stmt *ylib = NULL; /* ietf-yang-library */
+    char      *module = "ietf-yang-library";
+    yang_stmt *ys;
+    yang_stmt *yc;
+    yang_stmt *ymod;        /* generic module */
+    yang_stmt *yns = NULL;  /* namespace */
+    yang_stmt *yinc;
+    yang_stmt *ysub;
+    char      *name;
     int        inext;
     int        inext2;
 
@@ -234,7 +232,7 @@ yang_modules_state_build(clixon_handle    h,
     /* RFC 8525 */
     cprintf(cb,"<yang-library xmlns=\"%s\">", yang_argument_get(yns));
     cprintf(cb,"<content-id>%s</content-id>", msid);
-    cprintf(cb,"<module-set><name>default</name>");
+    cprintf(cb,"<module-set><name>%s</name>", msname);
     inext = 0;
     while ((ymod = yn_iter(yspec, &inext)) != NULL) {
         if (yang_keyword_get(ymod) != Y_MODULE)
@@ -292,7 +290,7 @@ yang_modules_state_build(clixon_handle    h,
     return retval;
 }
 
-/*! Get modules state according to RFC 7895
+/*! Get modules state according to RFC 8525
  *
  * @param[in]     h       Clixon handle
  * @param[in]     yspec   Yang spec
@@ -320,12 +318,14 @@ x            +--ro namespace           inet:uri
                +--ro name        yang:yang-identifier
                +--ro revision    union
                +--ro schema?     inet:uri
+ * Previously RFC 7895
  * @see netconf_hello_server
+ * @note as a side-effect sets cache. This is useful for backend but need a version that is functional only.
  */
 int
 yang_modules_state_get(clixon_handle    h,
                        yang_stmt       *yspec,
-                       char            *xpath,
+                       const char      *xpath,
                        cvec            *nsc,
                        int              brief,
                        cxobj          **xret)
@@ -335,10 +335,11 @@ yang_modules_state_get(clixon_handle    h,
     char       *msid; /* modules-set-id */
     cxobj      *xc;   /* original cache */
     cbuf       *cb = NULL;
-    int         ret;
     cxobj     **xvec = NULL;
     size_t      xlen;
     int         i;
+    char       *domain;
+    int         ret;
 
     msid = clicon_option_str(h, "CLICON_MODULE_SET_ID"); /* In RFC 8525 changed to "content-id" */
     if ((xc = clicon_modst_cache_get(h, brief)) != NULL){
@@ -360,8 +361,14 @@ yang_modules_state_get(clixon_handle    h,
             clixon_err(OE_UNIX, 0, "cligen buffer");
             goto done;
         }
+#ifdef YANGLIB_MODSET_NAME_DEFAULT
+        domain = "default";
+#else
+        domain = yang_argument_get(yang_parent_get(yspec));
+#endif
         /* Build a cb string: <modules-state>... */
-        if (yang_modules_state_build(h, yspec, msid, brief, cb) < 0)
+        if (yang_modules_state_build(h, yspec, msid, domain, brief, cb) < 0)
+            if (yang_modules_state_build(h, yspec, msid, "default", brief, cb) < 0)
             goto done;
         /* Parse cb, x is on the form: <top><modules-state>... 
          * Note, list is not sorted since it is state (should not be)
@@ -434,8 +441,8 @@ mod_ns_upgrade(clixon_handle h,
     yang_stmt *yrev;
     uint32_t   from = 0;
     uint32_t   to = 0;
-    int        ret;
     yang_stmt *yspec;
+    int        ret;
 
     /* If modified or removed get from revision from file */
     if (xml_flag(xmod, (XML_FLAG_CHANGE|XML_FLAG_DEL)) != 0x0){
@@ -491,6 +498,7 @@ clixon_module_upgrade(clixon_handle    h,
     char   *ns;           /* Namespace */
     cxobj  *xmod;           /* XML module state diff */
     int     ret;
+    int     ix;
 
     if (msd == NULL){
         clixon_err(OE_CFG, EINVAL, "No modstate");
@@ -501,8 +509,8 @@ clixon_module_upgrade(clixon_handle    h,
     /* Iterate through xml modified module state 
      * Note top-level here is typically module-set
      */
-    xmod = NULL;
-    while ((xmod = xml_child_each(msd->md_diff, xmod, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xmod = xml_child_iter(msd->md_diff, &ix, CX_ELMNT)) != NULL) {
         /* Extract namespace */
         if ((ns = xml_find_body(xmod, "namespace")) == NULL)
             goto done;
@@ -521,6 +529,94 @@ clixon_module_upgrade(clixon_handle    h,
     goto done;
 }
 
+/*! Iterate over import statements in the lexical scope of a statement/module
+ *
+ * Start at the module/submodule that lexically owns the statement (ys or ys->ys_orig),
+ * then walk upwards to its belongs-to module. Sibling submodules are not visited.
+ *
+ * @param[in]  ys     Any statement in the scope (module, submodule, or descendant)
+ * @param[in]  yspec  Yang spec root
+ * @param[in]  cb     Callback invoked for each Y_IMPORT node
+ * @param[in]  arg    Callback argument
+ * @retval     0      OK (all callbacks returned 0)
+ * @retval    >0      Callback returned this value (early exit)
+ * @retval    -1      Error
+ */
+int
+yang_imports_foreach_scope(yang_stmt *ys,
+                           yang_stmt *yspec,
+                           int (*cb)(yang_stmt *yimport, void *arg),
+                           void *arg)
+{
+    int retval = -1;
+    int ret;
+    int inext;
+    yang_stmt *ymod;
+    yang_stmt *ycur;
+    yang_stmt *ybel;
+    char      *bname;
+
+    if (ys == NULL || yspec == NULL || cb == NULL)
+        goto done;
+    /* Use the lexical origin if present (eg, grouping definition) */
+    if (yang_orig_get(ys))
+        ys = yang_orig_get(ys);
+    if ((ymod = ys_module(ys)) == NULL)
+        goto done;
+
+    ycur = ymod;
+    while (ycur){
+        inext = 0;
+        while (1){
+            yang_stmt *yimp;
+            if ((yimp = yn_iter(ycur, &inext)) == NULL)
+                break;
+            if (yang_keyword_get(yimp) != Y_IMPORT)
+                continue;
+            if ((ret = cb(yimp, arg)) != 0){
+                retval = ret;
+                goto done;
+            }
+        }
+        if (yang_keyword_get(ycur) == Y_MODULE)
+            break;
+        /* Climb to belongs-to module */
+        if ((ybel = yang_find(ycur, Y_BELONGS_TO, NULL)) == NULL)
+            break;
+        if ((bname = yang_argument_get(ybel)) == NULL)
+            break;
+        if ((ycur = yang_find(yspec, Y_MODULE, bname)) == NULL)
+            break;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/* Context for matching an import by prefix and capturing its module */
+struct import_prefix_ctx {
+    const char *target;
+    yang_stmt *yspec;
+    yang_stmt *found;
+};
+
+/*! Callback used by yang_imports_foreach_scope: match import prefix and capture module */
+static int
+import_match_prefix_cb(yang_stmt *yimport, void *arg)
+{
+    struct import_prefix_ctx *c = arg;
+    yang_stmt *yprefix;
+
+    if ((yprefix = yang_find(yimport, Y_PREFIX, NULL)) == NULL)
+        return 0;
+    if (strcmp(yang_argument_get(yprefix), c->target) != 0)
+        return 0;
+    c->found = yang_find(c->yspec, Y_MODULE, yang_argument_get(yimport));
+    if (c->found == NULL)
+        return 0;
+    return 1; /* stop */
+}
+
 /*! Given a yang statement and a prefix, return yang module to that relative prefix
  *
  * Note, not the other module but the proxy import statement only
@@ -534,8 +630,8 @@ clixon_module_upgrade(clixon_handle    h,
  * @see yang_find_namespace_by_prefix
  */
 yang_stmt *
-yang_find_module_by_prefix(yang_stmt *ys,
-                           char      *prefix)
+yang_find_module_by_prefix(yang_stmt  *ys,
+                           const char *prefix)
 {
     yang_stmt *yimport;
     yang_stmt *yprefix;
@@ -544,20 +640,34 @@ yang_find_module_by_prefix(yang_stmt *ys,
     yang_stmt *yspec;
     char      *myprefix;
     int        inext;
+    yang_stmt *yscope; /* lexical origin */
+    yang_stmt *yinst;  /* instantiated node */
+    yang_stmt *yscope_mod; /* lexical module/submodule */
+    char      *yscope_prefix;
+    struct import_prefix_ctx ctx;
 
-    if ((yspec = ys_spec(ys)) == NULL){
+    yscope = yang_orig_get(ys) ? yang_orig_get(ys) : ys;
+    yinst = ys;
+    if ((yspec = ys_spec(yinst)) == NULL) {
         clixon_err(OE_YANG, 0, "My yang spec not found");
         goto done;
     }
     /* First try own module */
-    if ((my_ymod = ys_module(ys)) == NULL){
-        clixon_err(OE_YANG, 0, "My yang module not found");
+    if ((my_ymod = ys_module(yinst)) == NULL)
         goto done;
-    }
-    myprefix = yang_find_myprefix(ys);
+    myprefix = yang_find_myprefix(yinst);
     if (myprefix && strcmp(myprefix, prefix) == 0){
         ymod = my_ymod;
         goto done;
+    }
+    /* If the lexical origin lives in another module, honor its own prefix too */
+    yscope_mod = ys_module(yscope);
+    if (yscope_mod && yscope_mod != my_ymod){
+        yscope_prefix = yang_find_myprefix(yscope);
+        if (yscope_prefix && strcmp(yscope_prefix, prefix) == 0){
+            ymod = yscope_mod;
+            goto done;
+        }
     }
     /* If no match, try imported modules */
     inext = 0;
@@ -576,6 +686,17 @@ yang_find_module_by_prefix(yang_stmt *ys,
             yimport = NULL;
             goto done; /* unresolved */
         }
+    } else {
+        ctx.target = prefix;
+        ctx.yspec = yspec;
+        ctx.found = NULL;
+        /* Then search imports in lexical scope (module/submodule and parents) */
+        if (yang_imports_foreach_scope(yscope, yspec,
+                                       import_match_prefix_cb,
+                                       &ctx) < 0)
+            goto done;
+        if (ctx.found)
+            ymod = ctx.found;
     }
  done:
     return ymod;
@@ -585,8 +706,8 @@ yang_find_module_by_prefix(yang_stmt *ys,
  *
  */
 yang_stmt *
-yang_find_module_by_prefix_yspec(yang_stmt *yspec,
-                                 char      *prefix)
+yang_find_module_by_prefix_yspec(yang_stmt  *yspec,
+                                 const char *prefix)
 {
     yang_stmt *ymod;
     yang_stmt *yprefix;
@@ -612,9 +733,12 @@ yang_find_module_by_prefix_yspec(yang_stmt *yspec,
  * @see yang_find_prefix_by_namespace
  */
 yang_stmt *
-yang_find_module_by_namespace(yang_stmt *yspec,
-                              char      *ns)
+yang_find_module_by_namespace(yang_stmt  *yspec,
+                              const char *ns)
 {
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+    return yspec_nscache_get(yspec, ns);
+#else
     yang_stmt *ymod = NULL;
     int        inext;
 
@@ -627,6 +751,7 @@ yang_find_module_by_namespace(yang_stmt *yspec,
     }
  done:
     return ymod;
+#endif
 }
 
 /*! Given a yang spec, a namespace and revision, return yang module 
@@ -671,7 +796,7 @@ yang_find_module_by_namespace_revision(yang_stmt  *yspec,
  *
  * @param[in]  yspec      A yang specification
  * @param[in]  name       Name
- * @param[in]  rev        Revision
+ * @param[in]  rev        Revision, if NULL match first
  * @retval     ymod       Yang module statement if found
  * @retval     NULL       not found
  * @see yang_find_module_by_namespace
@@ -688,7 +813,7 @@ yang_find_module_by_name_revision(yang_stmt  *yspec,
     int        inext;
 
     if (name == NULL){
-        clixon_err(OE_CFG, EINVAL, "No ns or rev");
+        clixon_err(OE_CFG, EINVAL, "No name");
         goto done;
     }
     inext = 0;
@@ -720,8 +845,8 @@ yang_find_module_by_name_revision(yang_stmt  *yspec,
  * @see yang_find_module_by_prefix    module-specific prefix
  */
 yang_stmt *
-yang_find_module_by_name(yang_stmt *yspec,
-                         char      *name)
+yang_find_module_by_name(yang_stmt  *yspec,
+                         const char *name)
 {
     yang_stmt *ymod;
     int        inext;
@@ -851,10 +976,10 @@ yang_metadata_init(clixon_handle h)
  * This function is used where a yang-lib module-set is available to populate
  * an XML mount-point.
  * @param[in] h        Clixon handle
- * @param[in] xyanglib XML tree on the form <yang-lib>...
- * @param[in] mntpnt   Name of mount-point for logs
+ * @param[in] xyanglib XML tree on the form <any><module-set><module>*
+ * @param[in] mntpnt   Name of mount-point for logs (debug)
  * @param[in] domain   YANG domain (NULL is default)
- * @param[in] yspec    Will be populated with YANGs, is consumed
+ * @param[in] yspec    Will be populated with YANGs
  * @retval    1        OK
  * @retval    0        Parse error
  * @retval   -1        Error
@@ -864,8 +989,8 @@ yang_metadata_init(clixon_handle h)
 int
 yang_lib2yspec(clixon_handle h,
                cxobj        *xyanglib,
-               char         *mntpnt,
-               char         *domain,
+               const char   *mntpnt,
+               const char   *domain,
                yang_stmt    *yspec)
 {
     int        retval = -1;
@@ -926,7 +1051,7 @@ yang_lib2yspec(clixon_handle h,
         strcmp(yang_argument_get(yrev), "2019-01-04") == 0){
         modmin++;
     }
-    else if (yang_parse_module(h, "ietf-yang-library", "2019-01-04", yspec, domain, NULL) < 0)
+    else if (NULL == yang_parse_module(h, "ietf-yang-library", "2019-01-04", yspec, domain, NULL))
         goto fail;
 #endif
     if ((modmin = yang_len_get(yspec) - (1+veclen - modmin)) < 0)

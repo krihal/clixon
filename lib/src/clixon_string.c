@@ -68,7 +68,7 @@
  *   char **vec = NULL;
  *   char  *v;
  *   int    nvec;
- *   if ((vec = clicon_strsep("/home/user/src/clixon", "/", &nvec)) == NULL)
+ *   if ((vec = clixon_strsep1("/home/user/src/clixon", "/", &nvec)) == NULL)
  *     err;
  *   for (i=0; i<nvec; i++){
  *     v = vec[i]; 
@@ -84,23 +84,23 @@
  * @see clixon_strsplit
  */
 char **
-clicon_strsep(char *string,
-              char *delim,
-              int  *nvec0)
+clixon_strsep1(const char *string,
+               const char *delim,
+               int        *nvec0)
 {
     char **vec = NULL;
     char  *ptr;
     char  *p;
-    int   nvec = 1;
-    int   i;
+    int    nvec = 1;
+    int    i;
     size_t siz;
-    char *s;
-    char *d;
+    const char *s;
+    char  *d;
 
     if ((s = string)==NULL)
         goto done;
     while (*s){
-        if ((d = index(delim, *s)) != NULL)
+        if ((d = strchr(delim, *s)) != NULL)
             nvec++;
         s++;
     }
@@ -127,7 +127,7 @@ clicon_strsep(char *string,
  * where delim1="${" and delim2="}"
  * returns vec: "foo ", "NAME", "bar"
  * Both delim1 and delim2 must match
- * @param[in]  str
+ * @param[in]  str     Input string, can be modified
  * @param[in]  delim1  prefix delimiter string
  * @param[in]  delim2  postfix delimiter string
  * @param[out] cvp     Created cligen variable vector, deallocate w cvec_free
@@ -135,13 +135,13 @@ clicon_strsep(char *string,
  * @retval    -1       Error
  */
 int
-clixon_strsep2(char   *str,
-               char   *delim1,
-               char   *delim2,
-               char ***vcp,
-               int    *nvec)
+clixon_strsep2(char       *str,
+               const char *delim1,
+               const char *delim2,
+               char     ***vcp,
+               int        *nvec)
 {
-    int   retval = -1;
+    int    retval = -1;
     size_t sz;
     char **vec = NULL;
     char  *s1;
@@ -187,17 +187,79 @@ clixon_strsep2(char   *str,
     return retval;
 }
 
+/*! Split string into a vector based on char delimiters. Using malloc
+ *
+ * Like clixon_strsep1 but iterates over delimiters so that a sequence of
+ * delimiters is treated as one
+ * @endcode
+ * @param[in]   string     String to be split
+ * @param[in]   delim      String of delimiter characters
+ * @param[out]  nvec       Number of entries in returned vector
+ * @retval      vec        Vector of strings. NULL terminated. Free after use
+ * @retval      NULL       Error *
+ * @see clixon_strsplit
+ */
+char **
+clixon_strsep3(const char *string,
+               const char *delim,
+               int        *nvec0)
+{
+    char **vec = NULL;
+    char  *ptr;
+    char  *p;
+    int    nvec = 1;
+    int    i;
+    size_t siz;
+    const char *s;
+    char  *d;
+    int    prev;
+
+    if ((s = string)==NULL)
+        goto done;
+    prev = 0;
+    while (*s){
+        if ((d = strchr(delim, *s)) != NULL){
+            if (!prev)
+                nvec++;
+            prev = 1;
+        }
+        else
+            prev = 0;
+        s++;
+    }
+    /* alloc vector and append copy of string */
+    siz = (nvec+1)* sizeof(char*) + strlen(string)+1;
+    if ((vec = (char**)malloc(siz)) == NULL){
+        clixon_err(OE_UNIX, errno, "malloc");
+        goto done;
+    }
+    memset(vec, 0, siz);
+    ptr = (char*)vec + (nvec+1)* sizeof(char*); /* this is where ptr starts */
+    strcpy(ptr, string);
+    i = 0;
+    while ((p = strsep(&ptr, delim)) != NULL){
+        if (*p != '\0')
+            vec[i++] = p;
+    }
+    *nvec0 = nvec;
+ done:
+    return vec;
+}
+
 /*! Concatenate elements of a string array into a string. 
  *
  * An optional delimiter string can be specified which will be inserted between 
  * each element. 
- * @retval  str   Joined string. Free after use.
- * @retval  NULL  Failure
+ * @param[in] argc   Number of elements in argv
+ * @param[in] argv   Vector of string arguments
+ * @param[in] delim  Delimiter
+ * @retval    str    Joined string. Free after use.
+ * @retval    NULL   Failure
  */
 char *
-clicon_strjoin(int    argc,
-               char **argv,
-               char  *delim)
+clicon_strjoin(int         argc,
+               char *const argv[],
+               const char *delim)
 {
     int i;
     int len;
@@ -229,9 +291,9 @@ clicon_strjoin(int    argc,
  * This is somewhat of a special case.
  */
 char*
-clixon_string_del_join(char *str1,
-                       char *del,
-                       char *str2)
+clixon_string_del_join(char       *str1,
+                       const char *del,
+                       const char *str2)
 {
     char *str;
     int   len;
@@ -272,13 +334,13 @@ clixon_string_del_join(char *str1,
  *    if (b)
  *       free(b);
  * @note caller need to free prefix and suffix after use
- * @see clicon_strsep  not just single split
+ * @see clixon_strsep1  not just single split
  */
 int
-clixon_strsplit(char     *string,
-                const int delim,
-                char    **prefix,
-                char    **suffix)
+clixon_strsplit(const char *string,
+                const int   delim,
+                char      **prefix,
+                char      **suffix)
 {
     int   retval = -1;
     char *str;
@@ -413,15 +475,16 @@ uri_percent_encode(char **encp,
  * @see uri_percent_encode
  */
 int
-uri_percent_decode(char  *enc,
-                   char **strp)
+uri_percent_decode(const char *enc,
+                   char      **strp)
 {
-    int   retval = -1;
-    char *str = NULL;
-    int   i, j;
-    char  hstr[3];
+    int    retval = -1;
+    char  *str = NULL;
+    int    i;
+    int    j;
+    char   hstr[3];
     size_t len;
-    char *ptr;
+    char  *ptr;
 
     if (enc == NULL){
         clixon_err(OE_UNIX, EINVAL, "enc is NULL");
@@ -648,16 +711,16 @@ xml_chardata_encode(char      **escp,
  * @see xml_chardata_encode for the generic function
  */
 int
-xml_chardata_cbuf_append(cbuf *cb,
-                         int   quote,
-                         char *str)
+xml_chardata_cbuf_append(cbuf       *cb,
+                         int         quote,
+                         const char *str)
 {
     int    retval = -1;
     int    i;
     int    cdata; /* when set, skip encoding */
     size_t len;
 
-    /* The orignal of this code is in xml_chardata_encode */
+    /* The original of this code is in xml_chardata_encode */
     /* Step: encode and expand str --> enc */
     /* Same code again, but now actually encode into output buffer */
     cdata = 0;
@@ -729,7 +792,7 @@ xml_chardata_decode_ampersand(char *str,
     cbuf    *cb = NULL;
     int      ret;
 
-    if ((semi = index(str, ';')) == NULL)
+    if ((semi = strchr(str, ';')) == NULL)
         goto fail;
     *semi = '\0';
     len = strlen(str);
@@ -850,7 +913,6 @@ xml_chardata_decode(char      **decp,
     return retval;
 }
 
-
 /*! Split a string into a cligen variable vector using 1st and 2nd delimiter
  * 
  * (1) Split a string into elements delimited by delim1, 
@@ -875,11 +937,11 @@ xml_chardata_decode(char      **decp,
  * XXX differentiate between error and null cvec.
  */
 int
-uri_str2cvec(char  *string,
-             char   delim1,
-             char   delim2,
-             int    decode,
-             cvec **cvp)
+uri_str2cvec(const char *string,
+             const char  delim1,
+             const char  delim2,
+             int         decode,
+             cvec      **cvp)
 {
     int     retval = -1;
     char   *s;
@@ -907,9 +969,9 @@ uri_str2cvec(char  *string,
          * |     |      |
          * s     val    snext
          */
-        if ((snext = index(s, delim1)) != NULL)
+        if ((snext = strchr(s, delim1)) != NULL)
             *(snext++) = '\0';
-        if ((val = index(s, delim2)) != NULL){
+        if ((val = strchr(s, delim2)) != NULL){
             *(val++) = '\0';
             if (decode){
                 if (uri_percent_decode(val, &valu) < 0)
@@ -979,17 +1041,20 @@ uri_str2cvec(char  *string,
  * @note caller need to free id and prefix after use
  */
 int
-nodeid_split(char  *nodeid,
-             char **prefix,
-             char **id)
+nodeid_split(const char *nodeid,
+             char      **prefix,
+             char      **id)
 {
     return clixon_strsplit(nodeid, ':', prefix, id);
 }
 
 /*! Trim blanks from front and end of a string, return new string
  *
- * @param[in]  str 
- * @retval     s   Pointer into existing str after trimming blanks
+ * The function modifies the input string
+ * The return value is a pointer into the existing string
+ * @param[in]  str  May be modified
+ * @retval     s    Pointer into existing str after trimming blanks
+ * @see clixon_trim2  generic trim characters
  */
 char *
 clixon_trim(char *str)
@@ -1008,23 +1073,25 @@ clixon_trim(char *str)
     return s;
 }
 
-/*! Trim blanks from front and end of a string, return new string 
+/*! Generic trim chars from front and end of a string destructively
  *
- * @param[in]  str 
+ * The function modifies the input string
+ * The return value is a pointer into the existing string
+ * @param[in]  str    Input string may be modified
  * @param[in]  trims  Characters to trim: a vector of characters
  * @retval     s      Pointer into existing str after trimming blanks
  */
 char *
-clixon_trim2(char *str,
-             char *trims)
+clixon_trim2(char       *str,
+             const char *trims)
 {
     char *s = str;
     int   i;
 
-    while (strlen(s) && index(trims, s[0])) /* trim from front */
+    while (strlen(s) && strchr(trims, s[0])) /* trim from front */
         s++;
     for (i=strlen(s)-1; i>=0; i--){ /* trim from rear */
-        if (index(trims, s[i]))
+        if (strchr(trims, s[i]))
             s[i] = '\0';
         else
             break;
@@ -1041,8 +1108,8 @@ clixon_trim2(char *str,
  * @retval    >0   s1 is greater than s2
  */
 int
-clicon_strcmp(char *s1,
-              char *s2)
+clicon_strcmp(const char *s1,
+              const char *s2)
 {
     if (s1 == NULL && s2 == NULL)
         return 0;
@@ -1094,15 +1161,16 @@ clixon_unicode2utf8_one(uint16_t uc16,
 
 /*! Translate unicode hexstring on the form "ABCD" to UTF-8 in string form
  *
- * @param[in]  unicode  Unicode as string of 2-byte hex codes
- * @param[out] utf8     UTF-8 character string must be length >=5
+ * @param[in]  ucstr    Unicode as string of 2-byte hex codes
+ * @param[out] utfstr   UTF-8 character string must be length >=5
+ * @param[out] utflen   Length of utfstr
  * @retval     0        OK
  * @retval    -1        Error
  */
 int
-clixon_unicode2utf8(char  *ucstr,
-                    char  *utfstr,
-                    size_t utflen)
+clixon_unicode2utf8(const char *ucstr,
+                    char       *utfstr,
+                    size_t      utflen)
 {
     int      retval = -1;
     size_t   len;
@@ -1144,7 +1212,7 @@ clixon_unicode2utf8(char  *ucstr,
 
 /*! Substitute ${var} in string with variables in cvv
  *
- * @param[in]  str  Input string
+ * @param[in]  str  Input string, can be modified
  * @param[in]  cvv  Variable name/value vector
  * @param[out] cb   Result buffer (assumed created on entry)
  * @retval     0    OK
@@ -1184,7 +1252,7 @@ clixon_str_subst(char *str,
                 if (strcmp(varname, var) != 0)
                     continue;
                 varval = cv_string_get(cv);
-                cprintf(cb, "%s", varval);
+                cprintf(cb, "%s", varval?varval:"");
                 break;
             }
         }
@@ -1253,7 +1321,7 @@ main(int argc, char **argv)
         return 0;
     }
     str0 = argv[1];
-    if ((vec = clicon_strsep(str0, " \t", &nvec)) == NULL)
+    if ((vec = clixon_strsep3(str0, " \t", &nvec)) == NULL)
         return -1;
     fprintf(stderr, "nvec: %d\n", nvec);
     for (i=0; i<nvec+1; i++)

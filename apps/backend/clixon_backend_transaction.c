@@ -275,7 +275,7 @@ transaction_dbg(clixon_handle    h,
     }
     for (i=0; i<td->td_dlen; i++){
         xn = td->td_dvec[i];
-        if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
     }
     if (i)
@@ -284,7 +284,7 @@ transaction_dbg(clixon_handle    h,
     cbuf_reset(cb);
     for (i=0; i<td->td_alen; i++){
         xn = td->td_avec[i];
-        if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
     }
     if (i)
@@ -294,11 +294,11 @@ transaction_dbg(clixon_handle    h,
     for (i=0; i<td->td_clen; i++){
         if (td->td_scvec){
             xn = td->td_scvec[i];
-            if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
         }
         xn = td->td_tcvec[i];
-        if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
     }
     if (i)
@@ -330,33 +330,33 @@ transaction_log(clixon_handle      h,
     }
     for (i=0; i<td->td_dlen; i++){
         xn = td->td_dvec[i];
-        if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
     }
     if (i)
         clixon_log(h, level, "%s %" PRIu64 " %s del: %s",
-                   __FUNCTION__,  td->td_id, op, cbuf_get(cb));
+                   __func__,  td->td_id, op, cbuf_get(cb));
     cbuf_reset(cb);
     for (i=0; i<td->td_alen; i++){
         xn = td->td_avec[i];
-        if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
     }
     if (i)
-        clixon_log(h, level, "%s %" PRIu64 " %s add: %s", __FUNCTION__, td->td_id, op, cbuf_get(cb));
+        clixon_log(h, level, "%s %" PRIu64 " %s add: %s", __func__, td->td_id, op, cbuf_get(cb));
     cbuf_reset(cb);
     for (i=0; i<td->td_clen; i++){
         if (td->td_scvec){
             xn = td->td_scvec[i];
-            if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+            if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
                 goto done;
         }
         xn = td->td_tcvec[i];
-        if (clixon_xml2cbuf(cb, xn, 0, 0, NULL, -1, 0) < 0)
+        if (clixon_xml2cbuf1(cb, xn, 0, 0, NULL, -1, 0, 0, WITHDEFAULTS_REPORT_ALL) < 0)
             goto done;
     }
     if (i)
-        clixon_log(h, level, "%s %" PRIu64 " %s change: %s", __FUNCTION__, td->td_id, op, cbuf_get(cb));
+        clixon_log(h, level, "%s %" PRIu64 " %s change: %s", __func__, td->td_id, op, cbuf_get(cb));
  done:
     if (cb)
         cbuf_free(cb);

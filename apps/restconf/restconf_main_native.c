@@ -191,10 +191,10 @@ static int             session_id_context = 1;
  * @retval    -1    Error
  */
 static int
-restconf_native_handle_set(clixon_handle   h,
+restconf_native_handle_set(clixon_handle           h,
                            restconf_native_handle *rh)
 {
-    clicon_hash_t  *cdat = clicon_data(h);
+    clicon_hash_t *cdat = clicon_data(h);
 
     /* It is the pointer to ys that should be copied by hash,
        so we send a ptr to the ptr to indicate what to copy.
@@ -204,10 +204,12 @@ restconf_native_handle_set(clixon_handle   h,
     return 0;
 }
 
-/* util function to append log string
+/*! util function to append log string
  */
 static int
-print_cb(const char *str, size_t len, void *cb)
+print_cb(const char *str,
+         size_t      len,
+         void       *cb)
 {
     return cbuf_append_str((cbuf*)cb, (char*)str); /* Assume string */
 }
@@ -339,7 +341,7 @@ alpn_select_proto_cb(SSL                  *ssl,
         len = *inp;
         inp++;
         if (clixon_debug_get()) /* debug print the protoocol */
-            alpn_proto_dump(__FUNCTION__, (const char*)inp, len);
+            alpn_proto_dump(__func__, (const char*)inp, len);
 #ifdef HAVE_HTTP1
         if (pref < 10 && len == 8 && strncmp((char*)inp, "http/1.1", len) == 0){
             *outlen = len;
@@ -426,7 +428,6 @@ restconf_ssl_context_configure(clixon_handle h,
                            restconf_verify_certs);
         SSL_CTX_set_verify_depth(ctx, VERIFY_DEPTH+1);
     }
-
 
     X509_STORE_set_flags(SSL_CTX_get_cert_store(ctx), 0);
 
@@ -530,14 +531,14 @@ static int
 restconf_accept_client(int   fd,
                        void *arg)
 {
-    int                     retval = -1;
-    restconf_socket        *rsock;
-    clixon_handle           h;
-    int                     s = -1;
-    struct sockaddr         from = {0,};
-    socklen_t               len;
-    char                   *name = NULL;
-    void                   *addr;
+    int              retval = -1;
+    restconf_socket *rsock;
+    clixon_handle    h;
+    int              s = -1;
+    struct sockaddr  from = {0,};
+    socklen_t        len;
+    char             *name = NULL;
+    void             *addr;
 
     clixon_debug(CLIXON_DBG_RESTCONF, "%d", fd);
     if ((rsock = (restconf_socket *)arg) == NULL){
@@ -613,7 +614,7 @@ restconf_native_terminate(clixon_handle h)
                     close(rc->rc_s);
                 }
                 DELQ(rc, rsock->rs_conns, restconf_conn *);
-                restconf_close_ssl_socket(rc, __FUNCTION__, 0);
+                restconf_close_ssl_socket(rc, __func__, 0);
             }
             if (rsock->rs_callhome){
                 restconf_callhome_timer_unreg(rsock);
@@ -677,13 +678,17 @@ restconf_clixon_backend(clixon_handle h,
         clicon_session_id_set(h, id);
         break;
     }
+    /* XXX HARDCODED NAMESPACE NEEDS GENERIC MECHANISM
+     * It works if one uses "import clixon-restconf"
+     * But not if one does uses clixon-restdonf in which case the namespace is
+     * the local (top-level).
+     */
     if ((nsc = xml_nsctx_init(NULL, CLIXON_RESTCONF_NS)) == NULL)
         goto done;
     if ((pw = getpwuid(getuid())) == NULL){
         clixon_err(OE_UNIX, errno, "getpwuid");
         goto done;
     }
-    /* XXX xconfig leaked */
     if (clicon_rpc_get_config(h, pw->pw_name, "running", "/restconf", nsc, NULL, &xconfig) < 0)
         goto done;
     if ((xerr = xpath_first(xconfig, NULL, "/rpc-error")) != NULL){
@@ -816,15 +821,15 @@ openssl_init_socket(clixon_handle h,
  * @param[in]  h         Clixon handle
  * @param[in]  dbg0      Manually set debug flag, if set overrides configuration setting
  * @param[in]  xrestconf XML tree containing restconf config
- * @param[in]  timeout   Terminate notification stream after number of seconds
+ * @param[in]  timeout0  Command-line timeout (overrides if set config timeout)
  * @retval     0         OK
  * @retval    -1         Error
  */
-int
+static int
 restconf_openssl_init(clixon_handle h,
                       int           dbg0,
                       cxobj        *xrestconf,
-                      int           timeout)
+                      int           timeout0)
 {
     int                retval = -1;
     SSL_CTX           *ctx; /* SSL context */
@@ -841,12 +846,22 @@ restconf_openssl_init(clixon_handle h,
     cxobj            **vec = NULL;
     size_t             veclen;
     int                i;
+    int                timeout = 0;
 
     clixon_debug(CLIXON_DBG_RESTCONF, "");
     /* flag used for sanity of certs */
     ssl_enable = xpath_first(xrestconf, nsc, "socket[ssl='true']") != NULL;
     /* Auth type set in config */
     auth_type = restconf_auth_type_get(h);
+    /* Timeout */
+    if ((x = xpath_first(xrestconf, nsc, "timeout")) != NULL &&
+        (bstr = xml_body(x)) != NULL){
+        timeout = atoi(bstr);
+    }
+    /* Command-line overrides */
+    if (timeout0 != 0)
+        timeout = timeout0;
+
     /* Only set debug from config if not set manually */
     if (dbg0 == 0 &&
         (x = xpath_first(xrestconf, nsc, "debug")) != NULL &&
@@ -872,7 +887,7 @@ restconf_openssl_init(clixon_handle h,
         }
         status = setrlimit(RLIMIT_CORE, &rlp);
         if (status != 0) {
-            clixon_log(h, LOG_INFO, "%s: setrlimit() failed, %s", __FUNCTION__, strerror(errno));
+            clixon_log(h, LOG_INFO, "%s: setrlimit() failed, %s", __func__, strerror(errno));
         }
     }
     if (init_openssl() < 0)
@@ -944,8 +959,8 @@ restconf_clixon_init(clixon_handle h,
     cvec          *nsctx_global = NULL; /* Global namespace context */
     cxobj         *xrestconf = NULL;
     cxobj         *xerr = NULL;
-    int            ret;
     size_t         sz;
+    int            ret;
 
     /* Set default namespace according to CLICON_NAMESPACE_NETCONF_DEFAULT */
     xml_nsctx_namespace_netconf_default(h);
@@ -1106,7 +1121,7 @@ restconf_sig_term(int arg)
     static int i=0;
 
     clixon_log(NULL, LOG_NOTICE, "%s: %s: pid: %u Signal %d",
-               __PROGRAM__, __FUNCTION__, getpid(), arg);
+               __PROGRAM__, __func__, getpid(), arg);
     if (i++ > 0) /* Allow one sigterm before proper exit */
         exit(-1);
     /* This should ensure no more accepts or incoming packets are processed because next time eventloop
@@ -1165,7 +1180,6 @@ main(int    argc,
     int                     dbg = 0;
     int                     logdst = CLIXON_LOG_SYSLOG;
     restconf_native_handle *rn = NULL;
-    int                     ret;
     cxobj                  *xrestconf = NULL;
     char                   *inline_config = NULL;
     int                     config_dump = 0;
@@ -1173,6 +1187,7 @@ main(int    argc,
     int                     print_version = 0;
     int                     stream_timeout = 0;
     int32_t                 d;
+    int                     ret;
 
     /* Create handle */
     if ((h = restconf_handle_init()) == NULL)
@@ -1194,11 +1209,15 @@ main(int    argc,
             break;
         case 'D' :  /* debug. Note this overrides any setting in the config */
             /* Try first symbolic, then numeric match */
-            if ((d = clixon_debug_str2key(optarg)) < 0 &&
-                sscanf(optarg, "%d", &d) != 1){
-                usage(h, argv[0]);
+            if ((d = clixon_debug_str2key(optarg)) < 0){
+                uint32_t u;
+                if (parse_uint32(optarg, &u, NULL) <= 0)
+                    usage(h, argv[0]);
+                else
+                    dbg |= u;
             }
-            dbg |= d;
+            else
+                dbg |= d;
             break;
          case 'f': /* override config file */
             if (!strlen(optarg))
@@ -1263,6 +1282,7 @@ main(int    argc,
         clixon_err(OE_DAEMON, errno, "Setting signal");
         goto done;
     }
+    xml_init(h);
     yang_init(h);
     /* Find and read configfile */
     if (clicon_options_main(h) < 0)
@@ -1305,7 +1325,7 @@ main(int    argc,
             if (clicon_option_add(h, "CLICON_RESTCONF_PRIVILEGES", "none") < 0)
                 goto done;
             break;
-        case 'W':  /* Run restconf daemon as this user (afetr drop) */
+        case 'W':  /* Run restconf daemon as this user (after drop) */
             if (clicon_option_add(h, "CLICON_RESTCONF_USER", optarg) < 0)
                 goto done;
             break;
@@ -1338,6 +1358,9 @@ main(int    argc,
     /* Access the remaining argv/argc options (after --) w clicon-argv_get() */
     clicon_argv_set(h, argv0, argc, argv);
 
+    /* Init event handler */
+    clixon_event_init(h);
+
     /* Init restconf auth-type */
     restconf_auth_type_set(h, CLIXON_AUTH_NONE);
 
@@ -1366,7 +1389,7 @@ main(int    argc,
         retval = 0;
         goto done;
     }
-    /* Create and stroe global openssl handle */
+    /* Create and store global openssl handle */
     if ((rn = malloc(sizeof *rn)) == NULL){
         clixon_err(OE_UNIX, errno, "malloc");
         goto done;
@@ -1387,7 +1410,7 @@ main(int    argc,
      * @see clicon_hello_req
      */
     clicon_data_set(h, "session-transport", "cl:restconf");
-
+    clixon_log(h, LOG_NOTICE, "%s: %u Started", __PROGRAM__, getpid());
     /* Main event loop */
     if (clixon_event_loop(h) < 0)
         goto done;
@@ -1397,7 +1420,11 @@ main(int    argc,
     clixon_debug(CLIXON_DBG_RESTCONF, "restconf_main_openssl done");
     if (xrestconf)
         xml_free(xrestconf);
-    restconf_native_terminate(h);
-    restconf_terminate(h);
+    if (h){
+        clixon_log_init(h, __PROGRAM__, LOG_INFO, 0); /* Log on syslog no stderr */
+        clixon_log(h, LOG_NOTICE, "%s: %u Terminated", __PROGRAM__, getpid());
+        restconf_native_terminate(h);
+        restconf_terminate(h);
+    }
     return retval;
 }

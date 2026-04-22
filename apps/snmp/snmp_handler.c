@@ -60,6 +60,12 @@
 #include "snmp_register.h"
 #include "snmp_handler.h"
 
+struct snmp_getnext_cache {
+    cxobj         *sg_xml;
+    char          *sg_xpath;
+    struct timeval sg_timer;
+};
+
 /*! Common code for handling incoming SNMP request
  * 
  * Get clixon handle from snmp request, print debug data
@@ -145,8 +151,8 @@ snmp_scalar_return(cxobj                      *xs,
     size_t                 snmplen = 0;
     char                  *reason = NULL;
     netsnmp_variable_list *requestvb = request->requestvb;
-    int                    ret;
     char                  *body = NULL;
+    int                    ret;
 
     /* SMI default value, How is this different from yang defaults?
      */
@@ -239,12 +245,12 @@ snmp_scalar_get(clixon_handle               h,
     char   *xmlstr = NULL;
     u_char *snmpval = NULL;
     size_t  snmplen = 0;
-    int     ret;
     int     asn1type;
     char   *reason = NULL;
     netsnmp_variable_list *requestvb = request->requestvb;
     cxobj  *xcache = NULL;
     char   *body = NULL;
+    int     ret;
 
     clixon_debug(CLIXON_DBG_SNMP, "");
     /* Prepare backend call by constructing namespace context */
@@ -340,13 +346,13 @@ snmp_yang2xml(cxobj     *xtop,
               cvec      *cvk,
               cxobj    **xbot)
 {
-    int   retval = -1;
-    cvec *cvk1 = NULL;
-    char *api_path = NULL;
-    char *api_path_fmt = NULL;
-    int   i;
-    int   ret;
+    int        retval = -1;
+    cvec      *cvk1 = NULL;
+    char      *api_path = NULL;
+    char      *api_path_fmt = NULL;
+    int        i;
     yang_stmt *yspec;
+    int        ret;
 
     yspec = ys_spec(ys);
     if (yang2api_path_fmt(ys, 0, &api_path_fmt) < 0)
@@ -401,12 +407,12 @@ snmp_scalar_set(clixon_handle               h,
     cxobj     *xtop = NULL;
     cxobj     *xbot = NULL;
     cxobj     *xb;
-    int        ret;
     char      *valstr = NULL;
     cbuf      *cb = NULL;
     netsnmp_variable_list *requestvb = request->requestvb;
     int        asn1_type;
     enum operation_type op = OP_MERGE;
+    int        ret;
 
     clixon_debug(CLIXON_DBG_SNMP, "");
     if ((xtop = xml_new(NETCONF_INPUT_CONFIG, NULL, CX_ELMNT)) == NULL)
@@ -549,13 +555,13 @@ snmp_cache_set(clixon_handle               h,
     cxobj     *xtop = NULL;
     cxobj     *xbot = NULL;
     cxobj     *xb;
-    int        ret;
     char      *valstr = NULL;
     netsnmp_variable_list *requestvb = request->requestvb;
     int        asn1_type;
     yang_stmt *yspec;
     int        isrowstatus = 0;
     cxobj     *xcache = NULL;
+    int        ret;
 
     clixon_debug(CLIXON_DBG_SNMP, "");
     if ((yspec = clicon_dbspec_yang(h)) == NULL){
@@ -616,7 +622,7 @@ snmp_cache_set(clixon_handle               h,
         clicon_ptr_set(h, "snmp-rowstatus-tree", xcache);
     }
     if (!isrowstatus || strcmp(valstr, "destroy") != 0)
-        if (xml_merge(xcache, xtop, yspec, NULL) < 0)
+        if (xml_merge1(xcache, xtop, yspec, 0, NULL) < 0)
             goto done;
     /* Special case: push active to clixon */
     if (isrowstatus && strcmp(valstr, "active") == 0){
@@ -969,12 +975,12 @@ snmp_table_set(clixon_handle               h,
     cvec      *cvk_val = NULL;
     int        i;
     cg_var    *cv;
-    int        ret;
     int        asn1_type;
     netsnmp_variable_list  *requestvb;
     int        rowstatus = 0;
     char      *origtype;
     int        inext;
+    int        ret;
 
     /* Get OID from table /list  */
     if ((ret = yangext_oid_get(yt, oidt, &oidtlen, NULL)) < 0)
@@ -1143,6 +1149,84 @@ snmp_table_set(clixon_handle               h,
     goto done;
 }
 
+/*! Use a cache for getnext tables instead of an RPC to the backend every time
+ *
+ * The cache works as follows:
+ * It has three parts:
+ * - xpath     Of the requested YANG
+ * - xml tree  Saved from previous rpc to this xpath
+ * - timestamp Time of last rpc call for this xpath
+ * On a new call, the cache is used if:
+ * - the cache exist, and
+ * - the xpath is the same as the requested xpath, and
+ * - the age of the cache entry is less than a threshold
+ * @param[in]  h      Clixon handle
+ * @param[in]  xpath  XPath of requetsed YANG
+ * @param[in]  nsc    Namespace context
+ * @param[out] xt     XML, either cached or new, dont free
+ * @retval     0      OK
+ * @retval    -1      Error
+ */
+#define GETNEXT_THRESHOLD_US 1000000
+static int
+table_getnext_cache(clixon_handle h,
+                    char         *xpath,
+                    cvec         *nsc,
+                    cxobj       **xtp)
+{
+    int                        retval = -1;
+    cxobj                     *xerr;
+    cxobj                     *xt = NULL;
+    int64_t                    tdiff_us = 0;
+    struct timeval             now;
+    struct timeval             td;
+    struct snmp_getnext_cache *sg = NULL;
+
+    clicon_ptr_get(h, "snmp-getnext-cache", (void**)&sg);
+    if (sg == NULL){
+        if ((sg = calloc(1, sizeof(*sg))) == NULL){
+            clixon_err(OE_UNIX, errno, "calloc");
+            goto done;
+        }
+        clicon_ptr_set(h, "snmp-getnext-cache", sg);
+    }
+    if (timerisset(&sg->sg_timer)){
+        gettimeofday(&now, NULL);
+        timersub(&now, &sg->sg_timer, &td);
+        tdiff_us = 1000000*td.tv_sec + td.tv_usec;
+    }
+    if (sg->sg_xml == NULL || sg->sg_xpath == NULL ||
+        strcmp(xpath, sg->sg_xpath) != 0 || tdiff_us > 1000000){ // gettime
+        if (sg->sg_xml){
+            xml_free(sg->sg_xml);
+            sg->sg_xml = NULL;
+        }
+        if (sg->sg_xpath){
+            free(sg->sg_xpath);
+            sg->sg_xpath = NULL;
+        }
+        if (clicon_rpc_get(h, xpath, nsc, CONTENT_ALL, -1, NULL, &xt) < 0)
+            goto done;
+        if ((xerr = xpath_first(xt, NULL, "/rpc-error")) != NULL){
+            clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Get configuration");
+            goto done;
+        }
+        gettimeofday(&sg->sg_timer, NULL);
+        if ((sg->sg_xpath = strdup(xpath)) == NULL){
+            clixon_err(OE_UNIX, errno, "strdup");
+            goto done;
+        }
+        sg->sg_xml = xt;
+        xt = NULL;
+    }
+    *xtp = sg->sg_xml;
+    retval = 0;
+ done:
+    if (xt)
+        xml_free(xt);
+    return retval;
+}
+
 /*! Find "next" object from oids minus key and return that.
  *
  * @param[in]  h        Clixon handle
@@ -1168,14 +1252,14 @@ snmp_table_getnext(clixon_handle               h,
     cvec      *nsc = NULL;
     char      *xpath = NULL;
     cxobj     *xt = NULL;
-    cxobj     *xerr;
     cxobj     *xtable;
     cxobj     *xrow;
     cxobj     *xcol;
     yang_stmt *ycol;
     yang_stmt *ys;
-    int        ret;
     cvec      *cvk_name;
+    int        ixrow;
+    int        ixcol;
     oid        oidc[MAX_OID_LEN] = {0,}; /* Table / list oid */
     size_t     oidclen = MAX_OID_LEN;
     oid        oidk[MAX_OID_LEN] = {0,}; /* Key oid */
@@ -1186,6 +1270,7 @@ snmp_table_getnext(clixon_handle               h,
     cxobj     *xnext = NULL;
     yang_stmt *ynext = NULL;
     cbuf      *cb = NULL;
+    int        ret;
 
     clixon_debug(CLIXON_DBG_SNMP, "");
     if ((ys = yang_parent_get(ylist)) == NULL ||
@@ -1197,27 +1282,24 @@ snmp_table_getnext(clixon_handle               h,
         goto done;
     if (snmp_yang2xpath(ys, NULL, &xpath) < 0)
         goto done;
-    if (clicon_rpc_get(h, xpath, nsc, CONTENT_ALL, -1, NULL, &xt) < 0)
+    /* Get next via cache */
+    if (table_getnext_cache(h, xpath, nsc, &xt) < 0)
         goto done;
-    if ((xerr = xpath_first(xt, NULL, "/rpc-error")) != NULL){
-        clixon_err_netconf(h, OE_NETCONF, 0, xerr, "Get configuration");
-        goto done;
-    }
     if ((xtable = xpath_first(xt, nsc, "%s", xpath)) != NULL) {
         /* Make a clone of key-list, but replace names with values */
         if ((cvk_name = yang_cvec_get(ylist)) == NULL){
             clixon_err(OE_YANG, 0, "No keys");
             goto done;
         }
-        xrow = NULL;
-        while ((xrow = xml_child_each(xtable, xrow, CX_ELMNT)) != NULL) {
+        ixrow = 0;
+        while ((xrow = xml_child_iter(xtable, &ixrow, CX_ELMNT)) != NULL) {
             /* Get key part of OID from XML list entry */
             if ((ret = snmp_xmlkey2val_oid(xrow, cvk_name, NULL, /*&cvk_oid,*/ oidk, &oidklen)) < 0)
                 goto done;
             if (ret == 0)
                 continue; /* skip row, not all indexes */
-            xcol = NULL;
-            while ((xcol = xml_child_each(xrow, xcol, CX_ELMNT)) != NULL) {
+            ixcol = 0;
+            while ((xcol = xml_child_iter(xrow, &ixcol, CX_ELMNT)) != NULL) {
                 if ((ycol = xml_spec(xcol)) == NULL)
                     continue;
                 if (yang_keyword_get(ycol) != Y_LEAF)
@@ -1253,12 +1335,10 @@ snmp_table_getnext(clixon_handle               h,
     }
     retval = found;
  done:
-    if (cb)
-        cbuf_free(cb);
     if (xpath)
         free(xpath);
-    if (xt)
-        xml_free(xt);
+    if (cb)
+        cbuf_free(cb);
     if (nsc)
         xml_nsctx_free(nsc);
     return retval;
@@ -1284,9 +1364,9 @@ clixon_snmp_table_handler1(netsnmp_mib_handler          *handler,
     cvec                   *nsc = NULL;
     cxobj                  *xt = NULL;
     cbuf                   *cb = NULL;
-    int                     ret;
     netsnmp_variable_list  *requestvb;
     int                     err = 0;
+    int                     ret;
 
     clixon_debug(CLIXON_DBG_SNMP | CLIXON_DBG_DETAIL, "");
     if ((ret = snmp_common_handler(handler, nhreg, reqinfo, request, 1, &sh)) < 0)
@@ -1422,4 +1502,21 @@ clixon_snmp_table_handler(netsnmp_mib_handler          *handler,
     retval = SNMP_ERR_NOERROR;
  done:
     return retval;
+}
+
+/*! Clear cache
+ */
+int
+clixon_snmp_table_exit(clixon_handle h)
+{
+    struct snmp_getnext_cache *sg = NULL;
+
+    if (clicon_ptr_get(h, "snmp-getnext-cache", (void**)&sg) == 0 && sg){
+        if (sg->sg_xml)
+            xml_free(sg->sg_xml);
+        if (sg->sg_xpath)
+            free(sg->sg_xpath);
+        free(sg);
+    }
+    return 0;
 }

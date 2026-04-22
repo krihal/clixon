@@ -37,7 +37,8 @@
  *   cli-edit-mode - This is the api-path of the current cli mode in the loaded yang context
  *   cli-edit-cvv  - These are the assigned cligen list of variables with values at the edit-mode
  *   cli-edit-filter - Label filters for this mode
- *   cli-edit-mtpoint - If edit modes are used, which mountpoint to use if any
+ *   cli-edit-mtdomain - If edit modes are used, which mountpoint domain to use if any
+ *   cli-edit-mtspec - If edit modes are used, which mountpoint spec to use if any
  */
 
 #ifdef HAVE_CONFIG_H
@@ -52,9 +53,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <ctype.h>
-
 #include <unistd.h>
-#include <dirent.h>
 #include <syslog.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -74,7 +73,7 @@
 #include <clixon/clixon.h>
 
 #include "clixon_cli_api.h"
-#include "cli_autocli.h"
+#include "cli_generate.h"
 #include "cli_common.h"
 
 /*
@@ -126,14 +125,14 @@ cli_auto_edit(clixon_handle h,
     cg_obj       *co;
     cg_obj       *coorig;
     cvec         *cvv2 = NULL; /* cvv2 = cvv0 + cvv1 */
+    cg_var       *cv;
     int           argc = 0;
-    char         *str;
-    char         *mtpoint = NULL;
+    char         *mtdomain = NULL;
+    char         *mtspec = NULL;
     yang_stmt    *yspec0;
-    char         *mtpoint2 = NULL;
 
     if (cvec_len(argv) != 2 && cvec_len(argv) != 3){
-        clixon_err(OE_PLUGIN, EINVAL, "Usage: %s(api_path_fmt>*, <treename>)", __FUNCTION__);
+        clixon_err(OE_PLUGIN, EINVAL, "Usage: %s(api_path_fmt>*, <treename>)", __func__);
         goto done;
     }
     if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
@@ -141,14 +140,16 @@ cli_auto_edit(clixon_handle h,
         goto done;
     }
     api_path_fmt = cv_string_get(cvec_i(argv, argc++));
-    str = cv_string_get(cvec_i(argv, argc++));
-    if (str && strncmp(str, "mtpoint:", strlen("mtpoint:")) == 0){
-        mtpoint = str + strlen("mtpoint:");
-        clixon_debug(CLIXON_DBG_CLI, "mtpoint:%s", mtpoint);
-        treename = cv_string_get(cvec_i(argv, argc++));
+    cv = cvec_i(argv, argc++);
+    if (mtpoint_decode(cv_string_get(cv), ":", &mtdomain, &mtspec) < 0)
+        goto done;
+    if (mtdomain){
+        cv = cvec_i(argv, argc++);
+        treename = cv_string_get(cv);
     }
-    else
-        treename = str;
+    else{
+        treename = cv_string_get(cv);
+    }
     /* Find current cligen tree */
     if ((ph = cligen_ph_find(cli_cligen(h), treename)) == NULL){
         clixon_err(OE_PLUGIN, 0, "No such parsetree header: %s", treename);
@@ -178,9 +179,9 @@ cli_auto_edit(clixon_handle h,
         clixon_err(OE_YANG, EINVAL, "No apipath found");
         goto done;
     }
-    if (mtpoint){
+    if (mtdomain){
         /* Get and combine api-path01 */
-        if (mtpoint_paths(yspec0, mtpoint, api_path_fmt, &api_path_fmt01) < 0)
+        if (mtpoint_paths(h, yspec0, mtdomain, mtspec, api_path_fmt, &api_path_fmt01) < 0)
             goto done;
         if (api_path_fmt2api_path(api_path_fmt01, cvv2, yspec0, &api_path, NULL) < 0)
             goto done;
@@ -193,12 +194,17 @@ cli_auto_edit(clixon_handle h,
     /* Store this as edit-mode */
     if (clicon_data_set(h, "cli-edit-mode", api_path) < 0)
         goto done;
-    if (mtpoint){
-        if ((mtpoint2 = strdup(mtpoint)) == NULL){
-            clixon_err(OE_UNIX, errno, "strdup");
+    if (mtdomain){
+        char *str;
+        str = NULL;
+        if (clicon_data_get(h, "cli-edit-mtdomain", &str) == 0 && str != NULL)
+            free(str);
+        if (clicon_data_set(h, "cli-edit-mtdomain", mtdomain) < 0)
             goto done;
-        }
-        if (clicon_data_set(h, "cli-edit-mtpoint", mtpoint2) < 0)
+        str = NULL;
+        if (clicon_data_get(h, "cli-edit-mtspec", &str) == 0 && str != NULL)
+            free(str);
+        if (clicon_data_set(h, "cli-edit-mtspec", mtspec) < 0)
             goto done;
     }
     if (clicon_data_cvec_set(h, "cli-edit-cvv", cvv2) < 0)
@@ -214,10 +220,12 @@ cli_auto_edit(clixon_handle h,
     }
     retval = 0;
  done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
     if (api_path_fmt01)
         free(api_path_fmt01);
-    if (mtpoint2)
-        free(mtpoint2);
     if (api_path)
         free(api_path);
     return retval;
@@ -255,10 +263,12 @@ cli_auto_up(clixon_handle h,
     size_t   len;
     cvec    *cvv_filter = NULL;
     yang_stmt *yspec0;
+    char            *mtdomain = NULL;
+    char            *mtspec = NULL;
     char    *mtpoint = "";
 
     if (cvec_len(argv) != 1){
-        clixon_err(OE_PLUGIN, EINVAL, "Usage: %s(<treename>)", __FUNCTION__);
+        clixon_err(OE_PLUGIN, EINVAL, "Usage: %s(<treename>)", __func__);
         goto done;
     }
     if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
@@ -296,7 +306,8 @@ cli_auto_up(clixon_handle h,
         clicon_data_set(h, "cli-edit-mode", "");
         clicon_data_cvec_del(h, "cli-edit-cvv");
         clicon_data_cvec_del(h, "cli-edit-filter");
-        clicon_data_set(h, "cli-edit-mtpoint", "");
+        clicon_data_set(h, "cli-edit-mtdomain", "");
+        clicon_data_set(h, "cli-edit-mtspec", "");
         goto ok;
     }
     /* get before and after api-path-fmt (as generated from yang) */
@@ -316,8 +327,10 @@ cli_auto_up(clixon_handle h,
         cvec_append_var(cvv1, cv);
     }
     clicon_data_get(h, "cli-edit-mtpoint", &mtpoint);
-    if (strlen(mtpoint)) {
-        if (mtpoint_paths(yspec0, mtpoint, api_path_fmt1, &api_path_fmt2) < 0)
+    if (mtpoint_decode(mtpoint, ":", &mtdomain, &mtspec) < 0)
+        goto done;
+    if (mtdomain){
+        if (mtpoint_paths(h, yspec0, mtdomain, mtspec, api_path_fmt1, &api_path_fmt2) < 0)
             goto done;
         if (api_path_fmt2api_path(api_path_fmt2, cvv1, yspec0, &api_path, NULL) < 0)
             goto done;
@@ -333,6 +346,10 @@ cli_auto_up(clixon_handle h,
  ok:
     retval = 0;
  done:
+    if (mtdomain)
+        free(mtdomain);
+    if (mtspec)
+        free(mtspec);
     if (api_path_fmt2)
         free(api_path_fmt2);
     if (api_path)
@@ -371,7 +388,8 @@ cli_auto_top(clixon_handle h,
     clicon_data_set(h, "cli-edit-mode", "");
     clicon_data_cvec_del(h, "cli-edit-cvv");
     clicon_data_cvec_del(h, "cli-edit-filter");
-    clicon_data_set(h, "cli-edit-mtpoint", "");
+    clicon_data_set(h, "cli-edit-mtdomain", "");
+    clicon_data_set(h, "cli-edit-mtspec", "");
     retval = 0;
  done:
     return retval;
@@ -548,7 +566,7 @@ cli_auto_sub_enter(clixon_handle h,
     yang_stmt        *yspec0;
 
     if (cvec_len(argv) < 2){
-        clixon_err(OE_PLUGIN, EINVAL, "Usage: %s(<tree> <api_path_fmt> (,vars)*)", __FUNCTION__);
+        clixon_err(OE_PLUGIN, EINVAL, "Usage: %s(<tree> <api_path_fmt> (,vars)*)", __func__);
         goto done;
     }
     if ((yspec0 = clicon_dbspec_yang(h)) == NULL){
@@ -576,12 +594,12 @@ cli_auto_sub_enter(clixon_handle h,
     }
     /* Append static variables (skip first treename) */
     for (i=1; i<cvec_len(argv); i++){
-        if (cvec_append_var(cvv1, cvec_i(argv, i)) < 0)
+        if (NULL == cvec_append_var(cvv1, cvec_i(argv, i)))
             goto done;
     }
     /* Append dynamic variables from the command line (skip first contains whole command line) */
     for (i=1; i<cvec_len(cvv); i++){
-        if (cvec_append_var(cvv1, cvec_i(cvv, i)) < 0)
+        if (NULL == cvec_append_var(cvv1, cvec_i(cvv, i)))
             goto done;
     }
     if (api_path_fmt2api_path(api_path_fmt, cvv1, yspec0, &api_path, NULL) < 0)
@@ -615,4 +633,420 @@ cli_auto_sub_enter(clixon_handle h,
     if (cvv1)
         cvec_free(cvv1);
     return retval;
+}
+
+/*! Create pre-5.5 tree-refs for backward compatibility
+ *
+ * should probably be moved to clispec default
+ */
+static int
+autocli_trees_default(clixon_handle h)
+{
+    int         retval = -1;
+    cbuf       *cb = NULL;
+    int         mode = 0;
+    parse_tree *pt = NULL;
+    pt_head    *ph;
+
+    /* Create backward compatible tree: @datamodel */
+    if ((ph = cligen_ph_add(cli_cligen(h), "datamodel")) == NULL)
+        goto done;
+    if ((pt = pt_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "pt_new");
+        goto done;
+    }
+    if (clispec_parse_str(cli_cligen(h),
+                         "@basemodel, @remove:act-prekey, @remove:act-list, @remove:act-leafconst, @remove:ac-state;",
+                         "datamodel", NULL, pt, NULL) < 0)
+        goto done;
+    if (cligen_ph_parsetree_set(ph, pt) < 0)
+        goto done;
+
+    /* Create backward compatible tree: @datamodelshow */
+    if ((ph = cligen_ph_add(cli_cligen(h), "datamodelshow")) == NULL)
+        goto done;
+    if ((pt = pt_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "pt_new");
+        goto done;
+    }
+    if (clispec_parse_str(cli_cligen(h),
+                         "@basemodel, @remove:act-leafvar, @remove:ac-state;",
+                         "datamodelshow", NULL, pt, NULL) < 0)
+        goto done;
+    if (cligen_ph_parsetree_set(ph, pt) < 0)
+        goto done;
+    /* Create backward compatible tree: @datamodelstate */
+    if ((ph = cligen_ph_add(cli_cligen(h), "datamodelstate")) == NULL)
+        goto done;
+    if ((pt = pt_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "pt_new");
+        goto done;
+    }
+    if (clispec_parse_str(cli_cligen(h),
+                         "@basemodel, @remove:act-leafvar;",
+                         "datamodelstate", NULL, pt, NULL) < 0)
+        goto done;
+    if (cligen_ph_parsetree_set(ph, pt) < 0)
+        goto done;
+
+    /* Create new tree: @datamodelmode */
+    if ((ph = cligen_ph_add(cli_cligen(h), "datamodelmode")) == NULL)
+        goto done;
+    if ((pt = pt_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "pt_new");
+        goto done;
+    }
+    if ((cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    cprintf(cb, "@basemodel, @remove:act-prekey, @remove:act-leafconst, @remove:ac-state");
+    /* Check if container and list are allowed edit modes */
+    mode = 0;
+    if (autocli_edit_mode(h, "container", &mode) < 0)
+        goto done;
+    if (mode == 0)
+        cprintf(cb, ", @remove:act-container");
+    mode = 0;
+    if (autocli_edit_mode(h, "listall", &mode) < 0)
+        goto done;
+    if (mode == 0)
+        cprintf(cb, ", @remove:act-list");
+    mode = 0;
+    if (autocli_edit_mode(h, "list", &mode) < 0)
+        goto done;
+    if (mode == 0)
+        cprintf(cb, ", @remove:act-lastkey");
+    mode = 0;
+    if (autocli_edit_mode(h, "leaf", &mode) < 0)
+        goto done;
+    if (mode == 0)
+        cprintf(cb, ", @remove:ac-leaf");
+    cprintf(cb, ";");
+    if (clispec_parse_str(cli_cligen(h), cbuf_get(cb), "datamodelmode", NULL, pt, NULL) < 0)
+        goto done;
+    if (cligen_ph_parsetree_set(ph, pt) < 0)
+        goto done;
+    retval = 0;
+ done:
+    if (cb)
+        cbuf_free(cb);
+    return retval;
+}
+
+/*! Recursively prepend parent CO_COMMAND names to path_cb
+ *
+ * Climbs co_up() chain and writes ancestor names as /name path components
+ * in root-first order.  CO_VARIABLE nodes (list key variables) are skipped.
+ *
+ * @param[in]  co      Start node
+ * @param[in]  path_cb Output buffer
+ */
+static void
+nacm_prepend_parents(cg_obj *co,
+                     cbuf   *path_cb)
+{
+    cg_obj *parent = co_up(co);
+
+    if (parent == NULL)
+        return;
+    nacm_prepend_parents(parent, path_cb);
+    if (parent->co_type == CO_COMMAND)
+        cprintf(path_cb, "/%s", parent->co_command);
+}
+
+/*! CLIgen treeref-flags callback: mark YANG data nodes with CO_FLAGS_TREEREF
+ *
+ * Implements the application-side logic for CLIgen's treeref-flags mechanism.
+ * CO_FLAGS_TREEREF is set on all copies produced within the YANG basemodel tree
+ * (AUTOCLI_TREENAME) and any tree transitively referenced from it.
+ * This flag allows nacm_is_yang_node to cheaply identify YANG data nodes.
+ *
+ * @param[in]  h         CLIgen handle
+ * @param[in]  treename  Name of the tree being expanded
+ * @param[in]  inherit   Flags from the enclosing expansion
+ * @param[out] flagsp    Flags to OR onto all copies within this expansion
+ * @retval     0         OK
+ */
+static int
+clixon_treeref_flags_cb(cligen_handle h,
+                        const char   *treename,
+                        uint32_t      inherit,
+                        uint32_t     *flagsp)
+{
+    if ((inherit & CO_FLAGS_TREEREF) ||
+        strcmp(treename, AUTOCLI_TREENAME) == 0)
+        *flagsp = CO_FLAGS_TREEREF;
+    else
+        *flagsp = 0;
+    return 0;
+}
+
+/*! Return 1 if co is a YANG data node that should be NACM-filtered
+ *
+ * Two paths:
+ * - Fast: CO_FLAGS_TREEREF is set on TOPOFTREE copies from @basemodel at expand time.
+ * - Slow: for originals in @basemodel reached by navigating deeper into the tree,
+ *   walk to root and check if the root is in the "basemodel" parse tree.
+ *
+ * CLI spec nodes (set, show, …) are rooted in the CLI spec parse tree, not in
+ * "basemodel", and therefore return 0.
+ *
+ * @param[in]  h   CLIgen handle
+ * @param[in]  co  Candidate node
+ * @retval     1   Is a YANG data node
+ * @retval     0   Is a CLI spec node (do not filter)
+ */
+static int
+nacm_is_yang_node(cligen_handle h,
+                  cg_obj       *co)
+{
+    cg_obj     *top;
+    pt_head    *ph;
+    parse_tree *pt;
+
+    /* Fast path: marked at expansion time for all TOPOFTREE copies from @basemodel */
+    if (co_flags_get(co, CO_FLAGS_TREEREF))
+        return 1;
+    /* Slow path: originals in @basemodel reached by navigating into the yang tree */
+    top = co;
+    while (co_up(top) != NULL)
+        top = co_up(top);
+    if ((ph = cligen_ph_find(h, AUTOCLI_TREENAME)) == NULL)
+        return 0;
+    if ((pt = cligen_ph_parsetree_get(ph)) == NULL)
+        return 0;
+    return co_find_one(pt, top->co_command) != NULL;
+}
+
+/*! Return 1 if co is rooted in the @basemodel parse tree (an original yang tree node)
+ *
+ * Used only by nacm_build_yang_path to check whether co_up of a TOPOFTREE copy
+ * still lies within @basemodel (e.g. "config" for a mountpoint copy) or has
+ * escaped to the CLI spec tree (e.g. "set" for a top-level @basemodel copy).
+ *
+ * @param[in]  h   CLIgen handle
+ * @param[in]  co  Node to check
+ * @retval     1   Node is rooted in @basemodel
+ * @retval     0   Node is in CLI spec (not @basemodel)
+ */
+static int
+nacm_is_in_yang_tree(cligen_handle h,
+                     cg_obj       *co)
+{
+    cg_obj     *top;
+    pt_head    *ph;
+    parse_tree *pt;
+
+    top = co;
+    while (co_up(top) != NULL)
+        top = co_up(top);
+    if ((ph = cligen_ph_find(h, AUTOCLI_TREENAME)) == NULL)
+        return 0;
+    if ((pt = cligen_ph_parsetree_get(ph)) == NULL)
+        return 0;
+    return co_find_one(pt, top->co_command) != NULL;
+}
+
+/*! Build the full YANG schema path for candidate node co
+ *
+ * Builds a path like "/devices/device/address" by walking co's parent chain.
+ * Works correctly in normal mode, CLI edit mode, and across YANG mount points.
+ *
+ * For CO_FLAGS_TOPOFTREE copies two cases arise:
+ * - co_up points to a CLI spec node (e.g. "set"): the copy is a top-level @basemodel
+ *   node (e.g. "secret").  co_up escapes the yang tree so use co_treeref_orig whose
+ *   parent chain lives inside @basemodel (co_up = NULL for root nodes), giving path
+ *   simply "/secret".
+ * - co_up points to an original @basemodel node (e.g. "config"): the copy came from a
+ *   nested treeref (@mountpoint inside @basemodel).  co_up is still in the yang tree,
+ *   so walk co_up directly to get the full path "/devices/device/config/interfaces".
+ *
+ * @param[in]  h       CLIgen handle
+ * @param[in]  co      Candidate cligen object (CO_COMMAND, CO_FLAGS_TREEREF set)
+ * @param[out] path_cb Buffer to write path into
+ */
+static void
+nacm_build_yang_path(cligen_handle h,
+                     cg_obj       *co,
+                     cbuf         *path_cb)
+{
+    cg_obj *parent;
+
+    /* For TOPOFTREE copies: if co_up has escaped the yang tree (CLI spec node),
+     * use co_treeref_orig so the path stays within @basemodel. */
+    if (co_flags_get(co, CO_FLAGS_TOPOFTREE) && co->co_treeref_orig != NULL){
+        parent = co_up(co);
+        if (parent == NULL || !nacm_is_in_yang_tree(h, parent))
+            co = co->co_treeref_orig;
+    }
+    nacm_prepend_parents(co, path_cb);
+    cprintf(path_cb, "/%s", co->co_command);
+}
+
+
+/*! CLIgen node filter callback: hide NACM-denied nodes from tab-completion
+ *
+ * Called by CLIgen for each candidate CO_COMMAND node during expand/completion.
+ * Builds the full YANG schema path directly from co's parent chain within
+ * @basemodel — this works in both normal mode and CLI edit mode without any
+ * hard-coded depth values.
+ *
+ * @param[in]  h    CLIgen handle
+ * @param[in]  co   Candidate cligen object being considered
+ * @param[in]  cvv  Accumulated matched tokens so far (unused for path building)
+ * @param[in]  arg  nacm_autocli_filter_t *
+ * @param[out] skip Set to 1 to exclude this node
+ * @retval     0    OK
+ * @retval    -1    Error
+ */
+static int
+clixon_nacm_node_filter(cligen_handle h,
+                        cg_obj       *co,
+                        cvec         *cvv,
+                        void         *arg,
+                        int          *skip)
+{
+    nacm_autocli_filter_t *naf = (nacm_autocli_filter_t *)arg;
+    cbuf                  *path_cb = NULL;
+    int                    retval = -1;
+
+    if (co->co_type != CO_COMMAND)  /* don't filter variable nodes */
+        return 0;
+    if (naf == NULL || !nacm_autocli_filter_active(naf))
+        return 0;
+    /* Only filter YANG data nodes; CLI spec nodes (set, show, …) must not be
+     * filtered even if the NACM policy is deny-default. */
+    if (!nacm_is_yang_node(h, co))
+        goto ok;
+    if ((path_cb = cbuf_new()) == NULL){
+        clixon_err(OE_UNIX, errno, "cbuf_new");
+        goto done;
+    }
+    nacm_build_yang_path(h, co, path_cb);
+    if (nacm_autocli_yang_skip(cbuf_get(path_cb), naf, skip) < 0)
+        goto done;
+ ok:
+    retval = 0;
+ done:
+    if (path_cb)
+        cbuf_free(path_cb);
+    return retval;
+}
+
+/*! Generate autocli, ie if enabled, generate clispec from YANG and add to cligen parse-trees
+ *
+ * Generate clispec (basemodel) from YANG dataspec and add to the set of cligen trees
+ * This tree is referenced from the main CLI spec (CLICON_CLISPEC_DIR) using the
+ * "tree reference" syntax.
+ * A tree is generated either locally or by querying the backend, depending on the autocli_cache setting.
+ * Dont generate if basemodel tree already exists.
+ * @param[in]  h        Clixon handle
+ * @retval     0        OK
+ * @retval    -1        Error
+ */
+int
+autocli_start(clixon_handle h)
+{
+    int                       retval = -1;
+    yang_stmt                *yspec;
+    int                       enable = 0;
+    autocli_cache_t           cache = AUTOCLI_CACHE_DISABLED;
+    cxobj                    *xylib = NULL;
+    cxobj                    *xylib1 = NULL; /* malloced */
+    cxobj                    *xmodset;
+    char                     *treename = AUTOCLI_TREENAME;
+    nacm_autocli_filter_t    *naf = NULL;
+
+    clixon_debug(CLIXON_DBG_CLI, "");
+    if (cligen_ph_find(cli_cligen(h), treename) != NULL){
+        clixon_debug(CLIXON_DBG_CLI, "Autocli not generated, cligen tree %s already exists)", treename);
+        goto ok;
+    }
+    if (autocli_module(h, NULL, &enable) < 0)
+        goto done;
+    if (!enable){
+        clixon_debug(CLIXON_DBG_CLI, "Autocli not enabled (clixon-autocli)");
+        goto ok;
+    }
+    /* Init yang2cli */
+    if (yang2cli_init(h) < 0)
+        goto done;
+    /* Register treeref-flags callback so CLIgen marks copies from the YANG
+     * basemodel tree (and any tree transitively referenced from it) with
+     * CO_FLAGS_TREEREF.  Used by nacm_is_yang_node for fast YANG node detection. */
+    if (cligen_treeref_flags_fn_set(cli_cligen(h), clixon_treeref_flags_cb) < 0)
+        goto done;
+    if (autocli_cache(h, &cache, NULL) < 0)
+        goto done;
+    yspec = clicon_dbspec_yang(h);
+    switch (cache){
+    case AUTOCLI_CACHE_DISABLED: /* Generate locally */
+        /* The actual generating call from yang to clispec for the complete yang spec, @basemodel */
+        if (yang2cli_yspec(h, yspec, treename) < 0)
+            goto done;
+        break;
+    case AUTOCLI_CACHE_READ: /* Query backend */
+        if ((xylib = clicon_modst_cache_get(h, 1)) == NULL){
+            cxobj *x;
+            if (yang_modules_state_get(h, yspec, NULL, NULL, 1, &xylib1) < 0)
+                goto done;
+            /* Kludge to remove cache which is useful only in the backend */
+            if ((x = clicon_modst_cache_get(h, 1)) != NULL)
+                xml_free(x);
+            if (xml_rootchild(xylib1, 0, &xylib1) < 0)
+                goto done;
+        }
+        else
+            xylib1 = xml_dup(xylib);
+        xmodset = xml_find(xylib1, "module-set");
+#ifdef YANGLIB_MODSET_NAME_DEFAULT
+        xml_purge(xml_find(xmodset, "name"));
+        xml_new_body("name", xmodset, yang_argument_get(yang_parent_get(yspec)));
+#endif
+        xml_sort(xmodset);
+        if (yang2cli_yanglib(h, yang_argument_get(yspec), xylib1, treename) < 0)
+            goto done;
+        /* Register NACM node-filter callback so CLIgen hides denied nodes at
+         * completion time.  The filter is fetched once from the backend and
+         * stored locally; CLIgen calls it for every candidate node during ?/Tab. */
+        if (clicon_option_bool(h, "CLICON_NACM_AUTOCLI")){
+            if (clixon_rpc_nacm_autocli_filter(h, &naf) < 0)
+                goto done;
+            if (nacm_autocli_filter_active(naf)){
+                if (cligen_node_filter_set(cli_cligen(h), clixon_nacm_node_filter, naf) < 0)
+                    goto done;
+                naf = NULL; /* handed over to CLIgen handle; freed on exit */
+            }
+        }
+        break;
+    }
+    /* Create pre-5.5 tree-refs for backward compatibility */
+    if (autocli_trees_default(h) < 0)
+        goto done;
+ ok:
+    retval = 0;
+ done:
+    if (naf)
+        nacm_autocli_filter_free(naf);
+    if (xylib1)
+        xml_free(xylib1);
+    return retval;
+}
+
+/*! Free all autocli resources
+ *
+ * @param[in]  h        Clixon handle
+ */
+int
+autocli_exit(clixon_handle h)
+{
+    nacm_autocli_filter_t *naf = NULL;
+
+    clicon_data_cvec_del(h, "cli-edit-cvv");;
+    clicon_data_cvec_del(h, "cli-edit-filter");;
+    if (cligen_node_filter_get(cli_cligen(h), NULL, (void*)&naf) == 0 &&
+        naf != NULL)
+        nacm_autocli_filter_free(naf);
+    return 0;
 }

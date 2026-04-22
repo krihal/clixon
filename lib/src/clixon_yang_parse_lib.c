@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -24,7 +24,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -38,14 +38,14 @@
  *
  * CALLING ORDER OF YANG PARSE FILES
  *                                      yang_spec_parse_module
- *                                     |                       | 
- *                                     v                       v   v
+ *                                     |                       |
+ *                                     v        |v             v
  * yang_spec_parse_file-> yang_parse_post->yang_parse_recurse->yang_parse_module
  *                    \   /                                         v
  * yang_spec_load_dir ------------------------------------> yang_parse_filename
- *                                                                 v  
+ *                                                                 v
  *                                                          yang_parse_file
- *                                                                 v  
+ *                                                                 v
  *                                                          yang_parse_str
  */
 
@@ -111,9 +111,9 @@ static int yang_expand_grouping(clixon_handle h, yang_stmt *yn);
 /*! Resolve a grouping name from a module, includes looking in submodules
  */
 static yang_stmt *
-ys_grouping_module_resolve(yang_stmt *ymod,
-                           yang_stmt *yspec,
-                           char      *name)
+ys_grouping_module_resolve(yang_stmt  *ymod,
+                           yang_stmt  *yspec,
+                           const char *name)
 {
     yang_stmt *yinc;
     yang_stmt *ysubm;
@@ -150,9 +150,9 @@ ys_grouping_module_resolve(yang_stmt *ymod,
     return ygrouping;
 }
 
-/*! Resolve a grouping name from a point in the yang tree 
+/*! Resolve a grouping name from a point in the yang tree
  *
- * @param[in]  ys         Yang statement of "uses" statement doing the lookup
+ * @param[in]  yuses      Yang statement of "uses" statement doing the lookup
  * @param[in]  prefix     Prefix of grouping to look for
  * @param[in]  name       Name of grouping to look for
  * @param[out] ygrouping0 A found grouping yang structure as result
@@ -161,8 +161,8 @@ ys_grouping_module_resolve(yang_stmt *ymod,
  */
 int
 ys_grouping_resolve(yang_stmt  *yuses,
-                    char       *prefix,
-                    char       *name,
+                    const char *prefix,
+                    const char *name,
                     yang_stmt **ygrouping0)
 {
     int             retval = -1;
@@ -205,37 +205,7 @@ ys_grouping_resolve(yang_stmt  *yuses,
     return retval;
 }
 
-/*! Recursively add pointer from derived node to original grouping
- *
- * Cannot use yang_apply since one needs to traverse two trees simultaneously
- * @param[in] yp0  Original statement
- * @param[in] yp1  Instantiated statement
- * @retval    0    Ok
- * @retval   -1    Error
- */
-static int
-ys_add_orig_ptr(yang_stmt *yp0,
-                yang_stmt *yp1)
-{
-    int        retval = -1;
-    yang_stmt *y0;
-    yang_stmt *y1;
-    int        inext;
-
-    inext = 0;
-    while ((y1 = yn_iter(yp1, &inext)) != NULL) {
-        if ((y0 = yang_find(yp0, yang_keyword_get(y1), yang_argument_get(y1))) == NULL)
-            continue;
-        yang_orig_set(y1, y0);
-        if (ys_add_orig_ptr(y0, y1) < 0)
-            goto done;
-    }
-    retval = 0;
- done:
-    return retval;
-}
-
-/*! This is an augment node, augment the original datamodel. 
+/*! This is an augment node, augment the original datamodel.
  *
  * @param[in]  h    Clicon handle
  * @param[in]  ys   The augment statement
@@ -244,14 +214,14 @@ ys_add_orig_ptr(yang_stmt *yp0,
  * @see RFC7950 Sec 7.17
  * The target node MUST be either a container, list, choice, case, input,
  * output, or notification node.
- * If the "augment" statement is on the top level the absolute form MUST be 
+ * If the "augment" statement is on the top level the absolute form MUST be
  * used.
  * All data nodes defined in the "augment" statement are defined as XML
  * elements in the XML namespace of the module where the "augment" is
  * specified.
- * 
- * @note If the augment has a when statement, which is commonplace, the when statement is not 
- * copied as datanodes are, since it should not apply to the target node. Instead it is added as 
+ *
+ * @note If the augment has a when statement, which is commonplace, the when statement is not
+ * copied as datanodes are, since it should not apply to the target node. Instead it is added as
  * a special "when" struct to the yang statements being inserted.
  * @see yang_expand_uses_node  similar but for uses/grouping
  */
@@ -267,6 +237,7 @@ yang_augment_node(clixon_handle h,
     yang_stmt    *ymod;
     yang_stmt    *ywhen = NULL;
     yang_stmt    *ywhen0;
+    yang_stmt    *yp;
     enum rfc_6020 targetkey;
     enum rfc_6020 childkey;
     int           inext;
@@ -277,10 +248,19 @@ yang_augment_node(clixon_handle h,
     }
     schema_nodeid = yang_argument_get(ys);
     clixon_debug(CLIXON_DBG_YANG | CLIXON_DBG_DETAIL, "%s", schema_nodeid);
-    /* Find the target */
-    if (yang_abs_schema_nodeid(ys, schema_nodeid, &ytarget) < 0)
+    /* Find the target  RFC7950 Sec 7.17
+     * If the "augment" statement is on the top level in a module or
+     * submodule, the absolute form of a schema node identifier
+     * MUST be used.  If the "augment" statement is a substatement to the
+     * "uses" statement, the descendant form MUST be used.
+     */
+    yp = yang_parent_get(ys);
+    if (yang_keyword_get(yp) == Y_USES){
+        if (yang_desc_schema_nodeid(yang_parent_get(yp), schema_nodeid, &ytarget) < 0)
+            goto done;
+    }
+    else if (yang_abs_schema_nodeid(ys, schema_nodeid, &ytarget) < 0)
         goto done;
-
     if (ytarget == NULL){
         if (clicon_option_bool(h, "CLICON_YANG_AUGMENT_ACCEPT_BROKEN")){
             /* Log a warning and proceed if augment target not found
@@ -292,7 +272,7 @@ yang_augment_node(clixon_handle h,
             goto ok;
         }
         else{
-            /* Fail with fatal error if augment target not found 
+            /* Fail with fatal error if augment target not found
              * This is "correct"
              */
             clixon_err(OE_YANG, 0, "Augment failed in module %s: target node %s not found",
@@ -320,6 +300,8 @@ yang_augment_node(clixon_handle h,
 #endif
             )
             continue;
+        if (yang_flag_get(yc0, YANG_FLAG_DISABLED)) /* disabled by if-feature */
+            continue;
         switch (targetkey){
         case Y_CONTAINER:
         case Y_LIST:
@@ -328,15 +310,20 @@ yang_augment_node(clixon_handle h,
             */
             if (childkey != Y_ACTION && childkey != Y_NOTIFICATION && childkey != Y_UNKNOWN &&
                 childkey != Y_CONTAINER && childkey != Y_LEAF && childkey != Y_LIST &&
-                childkey != Y_LEAF_LIST && childkey != Y_USES && childkey != Y_CHOICE){
+                childkey != Y_LEAF_LIST && childkey != Y_USES && childkey != Y_CHOICE
+#ifdef AUGMENT_ALLOW_ANYDATA
+                && childkey != Y_ANYDATA
+#endif
+                ){
                 /* Special case if yc0 is disabled by if-feature=false, then it is transformed to ANYDATA
                  */
                 if (yang_flag_get(yc0, YANG_FLAG_DISABLED) == 0)
-                    clixon_log(h, LOG_WARNING, "Warning: Augment failed in module %s: node %s of type %s cannot be added to target node %s (see RFC 7950 Sec 17)",
-                           yang_argument_get(ys_module(ys)),
-                           yang_argument_get(yc0),
-                           yang_key2str(childkey),
-                           schema_nodeid);
+                    clixon_log(h, LOG_WARNING, "Warning: Augment failed in module %s: node %s of type %s cannot be added to target node %s of type %s (see RFC 7950 Sec 7.17)",
+                               yang_argument_get(ys_module(ys)),
+                               yang_argument_get(yc0),
+                               yang_key2str(childkey),
+                               schema_nodeid,
+                               yang_key2str(targetkey));
                 continue;
             }
             break;
@@ -350,12 +337,17 @@ yang_augment_node(clixon_handle h,
                statement. */
             if (childkey != Y_CONTAINER && childkey != Y_LEAF && childkey != Y_LIST &&
                 childkey != Y_LEAF_LIST && childkey != Y_USES && childkey != Y_CHOICE &&
-                childkey != Y_UNKNOWN){
-                clixon_log(h, LOG_WARNING, "Warning: Augment failed in module %s: node %s %d cannot be added to target node %s",
+                childkey != Y_UNKNOWN
+#ifdef AUGMENT_ALLOW_ANYDATA
+                && childkey != Y_ANYDATA
+#endif
+                ){
+                clixon_log(h, LOG_WARNING, "Warning: Augment failed in module %s: node %s of type %s cannot be added to target node %s of type %s (see RFC 7950 Sec 7.17)",
                            yang_argument_get(ys_module(ys)),
+                           yang_argument_get(yc0),
                            yang_key2str(childkey),
-                           childkey,
-                           schema_nodeid);
+                           schema_nodeid,
+                           yang_key2str(targetkey));
                 goto ok;
             }
             break;
@@ -366,17 +358,21 @@ yang_augment_node(clixon_handle h,
                XXX could be more or less anything?
                As a shorthand, the "case" statement can be omitted if the branch
                contains a single "anydata", "anyxml", "choice", "container", "leaf",
-               "list", or "leaf-list" statement. 
+               "list", or "leaf-list" statement.
             */
             if (childkey != Y_CASE && childkey != Y_ANYDATA && childkey != Y_ANYXML &&
                 childkey != Y_CHOICE && childkey != Y_CONTAINER && childkey != Y_LEAF &&
-                childkey != Y_LIST && childkey != Y_LEAF_LIST){
-
-                clixon_log(h, LOG_WARNING, "Warning: Augment failed in module %s: node %s %d cannot be added to target node %s",
+                childkey != Y_LIST && childkey != Y_LEAF_LIST
+#ifdef AUGMENT_ALLOW_ANYDATA
+                && childkey != Y_ANYDATA
+#endif
+                ){
+                clixon_log(h, LOG_WARNING, "Warning: Augment failed in module %s: node %s of type %s cannot be added to target node %s of type %s (see RFC 7950 Sec 7.17)",
                            yang_argument_get(ys_module(ys)),
+                           yang_argument_get(yc0),
                            yang_key2str(childkey),
-                           childkey,
-                           schema_nodeid);
+                           schema_nodeid,
+                           yang_key2str(targetkey));
                 goto ok;
             }
             break;
@@ -384,7 +380,7 @@ yang_augment_node(clixon_handle h,
             break;
         }
         /* If expanded by uses / when */
-        if ((yc = ys_dup(yc0)) == NULL)
+        if ((yc = ys_dup(yc0, clicon_option_bool(h, "CLICON_YANG_USE_ORIGINAL"), 1)) == NULL)
             goto done;
 #ifdef YANG_GROUPING_AUGMENT_SKIP
         /* cornercase: always expand uses under augment */
@@ -393,11 +389,9 @@ yang_augment_node(clixon_handle h,
         yang_mymodule_set(yc, ymod);
         /* Add backpointer to orig. */
         yang_orig_set(yc, yc0);
-        if (ys_add_orig_ptr(yc0, yc) < 0)
-            goto done;
         if (yn_insert(ytarget, yc) < 0)
             goto done;
-        /* If there is an associated when statement, add a special when struct to the yang 
+        /* If there is an associated when statement, add a special when struct to the yang
          * see xml_yang_validate_all
          */
         /* ywhen of uses node (already present) */
@@ -429,7 +423,324 @@ yang_augment_node(clixon_handle h,
     return retval;
 }
 
-/*! Find all top-level augments in a module and change original datamodels. 
+/*! Given a refine node, perform the refinement action on the target refine node
+ *
+ * The RFC is somewhat complicated in the rules for refine.
+ * Most nodes will be replaced, but some are added
+ * @param[in]  h    Clixon handle
+ * @param[in]  yr   Refine node, ie the refine X statement
+ * @param[in]  yt   Refine target node (may be modified or replaced)
+ * @retval     0    OK
+ * @retval    -1    Error
+ * @see RFC7950 Sec 7.13.2
+ * There may be some missed cornercases
+ */
+static int
+ys_do_refine(clixon_handle h,
+             yang_stmt    *yr,
+             yang_stmt    *yt)
+{
+    int           retval = -1;
+    yang_stmt    *yrc; /* refine child */
+    yang_stmt    *yrc1;
+    yang_stmt    *ytc; /* target child */
+    enum rfc_6020 keyw;
+    int           i;
+    int           inext;
+
+    /* Loop through refine node children. First if remove do that first
+     * In some cases remove a set of nodes.
+     */
+    inext = 0;
+    while ((yrc = yn_iter(yr, &inext)) != NULL) {
+        keyw = yang_keyword_get(yrc);
+        switch (keyw){
+        case Y_DEFAULT: /* remove old, add new */
+        case Y_DESCRIPTION:
+        case Y_REFERENCE:
+        case Y_CONFIG:
+        case Y_MANDATORY:
+        case Y_PRESENCE:
+        case Y_MIN_ELEMENTS:
+        case Y_MAX_ELEMENTS:
+        case Y_EXTENSION: /* non-terminal */
+            /* Remove old matching, dont increment due to prune in loop */
+            for (i=0; i<yang_len_get(yt); ){
+                ytc = yt->ys_stmt[i];
+                if (keyw != yang_keyword_get(ytc)){
+                    i++;
+                    continue;
+                }
+                ys_prune(yt, i);
+                ys_free(ytc);
+            }
+            /* fall through and add if not found */
+        case Y_MUST:   /* keep old, add new, non-terminal */
+        case Y_IF_FEATURE:
+            break;
+        default:
+            break;
+        }
+    }
+    /* Second, add the node(s) */
+    inext = 0;
+    while ((yrc = yn_iter(yr, &inext)) != NULL) {
+        keyw = yang_keyword_get(yrc);
+        /* Make copy */
+        if ((yrc1 = ys_dup(yrc, clicon_option_bool(h, "CLICON_YANG_USE_ORIGINAL"), 0)) == NULL)
+            goto done;
+        if (yn_insert(yt, yrc1) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Check if Yang node y is a leaf in yang node list yp
+ *
+ * Could be made to a generic function used elsewhere as well
+ * @param[in]  y    Yang leaf
+ * @param[in]  yp   Yang list parent
+ * @retval     1    Yes, y is a key leaf in list yp
+ * @retval     0    No, y is not a key leaf in list yp
+ */
+static int
+ys_iskey(yang_stmt *y,
+         yang_stmt *yp)
+{
+    cvec      *cvv;
+    cg_var    *cv;
+    char     *name;
+
+    if (yang_keyword_get(y) != Y_LEAF)
+        return 0;
+    if (yang_keyword_get(yp) != Y_LIST)
+        return 0;
+    if ((cvv = yang_cvec_get(yp)) == NULL)
+        return 0;
+    name = yang_argument_get(y);
+    cv = NULL;
+    while ((cv = cvec_each(cvv, cv)) != NULL) {
+        if (strcmp(name, cv_string_get(cv)) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/*! Helper function to yang_expand_grouping
+ *
+ * @param[in]  h   Clixon handle
+ * @param[in]  yn  Yang parent node of uses statement
+ * @param[in]  ys  Uses statement
+ * @param[in]  ysi ys is i:th element of yn:s children
+ * @retval     0   OK
+ * @retval    -1   Error
+ * @see yang_augment_node  similar but for augment
+ */
+static int
+yang_expand_uses_node(clixon_handle h,
+                      yang_stmt    *yn,
+                      yang_stmt    *ys,
+                      int           ysi)
+{
+    int        retval = -1;
+    char      *id = NULL;
+    char      *prefix = NULL;
+    yang_stmt *ygrouping;  /* grouping original */
+    yang_stmt *ygrouping2; /* grouping copy */
+    yang_stmt *ygp;        /* parent of ygrouping */
+    yang_stmt *yg;         /* grouping child */
+    yang_stmt *yr;         /* refinement */
+    yang_stmt *yp;
+    yang_stmt *ym;
+    int        glen;
+    size_t     size;
+    int        j;
+    int        k;
+    yang_stmt *ywhen;
+    int        inext;
+
+    /* Split argument into prefix and name */
+    if (nodeid_split(yang_argument_get(ys), &prefix, &id) < 0)
+        goto done;
+    ygrouping = NULL;
+    if (ys_grouping_resolve(ys, prefix, id, &ygrouping) < 0)
+        goto done;
+    if (ygrouping == NULL){
+        if ((ym = ys_module(yn)) != NULL){
+#ifdef YANG_SPEC_LINENR
+            clixon_err(OE_YANG, 0, "Yang error : grouping \"%s\" not found in module \"%s\" in file: %s:%u",
+                       yang_argument_get(ys), yang_argument_get(ys_module(ys)),
+                       yang_filename_get(ym), yang_linenum_get(yn));
+#else
+            clixon_err(OE_YANG, 0, "Yang error : grouping \"%s\" not found in module \"%s\" in file: %s",
+                       yang_argument_get(ys), yang_argument_get(ys_module(ys)),
+                       yang_filename_get(ym));
+#endif
+        }
+        else
+            clixon_err(OE_YANG, 0, "Yang error : grouping \"%s\" not found in module \"%s\"",
+                       yang_argument_get(ys), yang_argument_get(ys_module(ys)));
+        goto done;
+    }
+    /* Check so that this uses statement is not a descendant of the grouping
+     */
+    yp = yn;
+    do {
+        if (yp == ygrouping){
+            clixon_err(OE_YANG, EFAULT, "Yang use of grouping %s in module %s is defined inside the grouping (recursion), see RFC 7950 Sec 7.12: A grouping MUST NOT reference itself",
+                       yang_argument_get(ys),
+                       yang_argument_get(ys_module(yn))
+                       );
+            goto done;
+        }
+    } while((yp = yang_parent_get(yp)) != NULL);
+    if (yang_flag_get(ygrouping, YANG_FLAG_GROUPING) == 0){
+        /* Check mark flag to see if this grouping has been expanded before,
+         * here below in the traverse section
+         * A mark could be completely normal (several uses) or it could be a recursion.
+         */
+        yang_flag_set(ygrouping, YANG_FLAG_GROUPING); /* Mark as (being)  expanded */
+        if (yang_expand_grouping(h, ygrouping) < 0)
+            goto done;
+    }
+    /* Find when statement, if present */
+    ywhen = yang_find(ys, Y_WHEN, NULL);
+    /* Make a copy of the grouping, then make refinements to this copy
+     * Note this ygrouping2 object does not have a parent and does not work in many
+     * functions which assume a full hierarchy, use the original ygrouping in those cases.
+     */
+    if ((ygrouping2 = ys_new(ygrouping->ys_keyword)) == NULL)
+        goto done;
+    if (ys_cp_one(ygrouping2, ygrouping) < 0){
+        ys_free(ygrouping2);
+        goto done;
+    }
+    {
+        yang_stmt *ycn; /* new child */
+        yang_stmt *yco; /* old child */
+        int        i;
+
+        for (i=0; i<ygrouping2->ys_len; i++){
+            yco = ygrouping->ys_stmt[i];
+            if ((ycn = ys_dup(yco, clicon_option_bool(h, "CLICON_YANG_USE_ORIGINAL"), 1)) == NULL)
+                goto done;
+            ygrouping2->ys_stmt[i] = ycn;
+            ycn->ys_parent = ygrouping2;
+        }
+    }
+    /* Only replace data/schemanodes and unknowns:
+     * Compute the number of such nodes, and extend the child vector with that below
+     */
+    glen = 0;
+    inext = 0;
+    while ((yg = yn_iter(ygrouping2, &inext)) != NULL) {
+        if (yang_schemanode(yg) || yang_keyword_get(yg) == Y_UNKNOWN)
+            glen++;
+    }
+    ygp = yang_parent_get(ygrouping);
+    /*
+     * yn is parent: the children of ygrouping replaces ys.
+     * Is there a case when glen == 0?  YES AND THIS BREAKS
+     */
+    if (glen > 0){
+        int oldbuflen = yn->ys_len;
+        /* size of existing elements up from i+1 (not uses-stmt) */
+        size = (yang_len_get(yn) - ysi - 1)*sizeof(struct yang_stmt *);
+        yn->ys_len += glen;
+        if ((yn->ys_stmt = realloc(yn->ys_stmt, (yang_len_get(yn))*sizeof(yang_stmt *))) == 0){
+            clixon_err(OE_YANG, errno, "realloc");
+            goto done;
+        }
+        /* Here, glen last elements are not initialized.
+         * Zeroed here but will be assigned later in the "j" loop below
+         */
+        memset(&yn->ys_stmt[oldbuflen], 0, glen*sizeof(yang_stmt *));
+        /* Move existing elements if any */
+        if (size)
+            memmove(&yn->ys_stmt[ysi+glen+1], &yn->ys_stmt[ysi+1], size);
+    }
+    /* Note: yang_desc_schema_nodeid() requires ygrouping2 to be in yspec tree,
+     * due to correct module prefixes etc.
+     * cannot be dangling, insert into tree here and then prune immediately after while loop
+     */
+    if (yn_insert(ygp, ygrouping2) < 0)
+        goto done;
+    /* Iterate through refinements and modify grouping copy
+     * See RFC 7950 7.13.2 yrt is the refine target node
+     */
+    inext = 0;
+    while ((yr = yn_iter(ys, &inext)) != NULL) {
+        yang_stmt *yrt; /* refine target node */
+        if (yang_keyword_get(yr) != Y_REFINE)
+            continue;
+        /* Find a node */
+        if (yang_desc_schema_nodeid(ygrouping2,
+                                    yang_argument_get(yr),
+                                    &yrt) < 0)
+            goto done;
+        /* Not found, try next */
+        if (yrt == NULL)
+            continue;
+        /* Refine ANYDATA does not make sense */
+        if (yang_keyword_get(yrt) == Y_ANYDATA || yang_keyword_get(yrt) == Y_ANYXML)
+            continue;
+        /* Do the actual refinement */
+        if (ys_do_refine(h, yr, yrt) < 0)
+            goto done;
+    } /* while yr */
+    /* Note: prune here to make dangling again after while loop */
+    if (ys_prune_self(ygrouping2) < 0)
+        goto done;
+    /* Then copy and insert each child element from ygrouping2 to yn */
+    k=0;
+    for (j=0; j<yang_len_get(ygrouping2); j++){
+        yg = ygrouping2->ys_stmt[j]; /* Child of refined copy */
+        /* Only replace data/schemanodes */
+        if (!yang_schemanode(yg) && yang_keyword_get(yg) != Y_UNKNOWN){
+            ys_free(yg);
+            continue;
+        }
+        /* If there is an associated when statement, add a special when struct to the yang
+         * see xml_yang_validate_all
+         */
+        if (ywhen){
+            if (ys_iskey(yg, yn)){
+                /* RFC 7950 Sec 7.21.5:
+                 * If a key leaf is defined in a grouping that is used in a list, the
+                 * "uses" statement MUST NOT have a "when" statement.
+                 */
+                clixon_err(OE_YANG, 0, "Key leaf '%s' defined in grouping '%s' is used in a 'uses' statement, This is not allowed according to RFC 7950 Sec 7.21.5",
+                       yang_argument_get(yg),
+                       yang_argument_get(ygrouping)
+                       );
+                goto done;
+            }
+            if (yang_when_set(h, yg, ywhen) < 0)
+                goto done;
+        }
+        /* This is for extensions that allow list keys to be optional, see restconf_main_extension_cb */
+        if (yang_flag_get(ys, YANG_FLAG_NOKEY))
+            yang_flag_set(yg, YANG_FLAG_NOKEY);
+        yn->ys_stmt[ysi+k+1] = yg;
+        yg->ys_parent = yn;
+        yang_flag_set(yg, YANG_FLAG_GROUPING);
+        k++;
+    }
+    /* Remove the grouping copy */
+    ygrouping2->ys_len = 0; /* Cant do with get access function */
+    ys_free(ygrouping2);
+    retval = 0;
+ done:
+    if (prefix)
+        free(prefix);
+    if (id)
+        free(id);
+    return retval;
+}
+
+/*! Find all top-level augments in a module and change original datamodels.
  *
  * @param[in]  h     Clicon handle
  * @param[in]  ymod  Yang statement of type module/sub-module
@@ -463,327 +774,12 @@ yang_augment_module(clixon_handle h,
     return retval;
 }
 
-/*! Given a refine node, perform the refinement action on the target refine node
- *
- * The RFC is somewhat complicate in the rules for refine.
- * Most nodes will be replaced, but some are added
- * @param[in]  yr   Refine node
- * @param[in]  yt   Refine target node (will be modified)
- * @retval     0    OK
- * @retval    -1    Error
- * @see RFC7950 Sec 7.13.2
- * There may be some missed cornercases
- */
-static int
-ys_do_refine(yang_stmt *yr,
-             yang_stmt *yt)
-{
-    int           retval = -1;
-    yang_stmt    *yrc; /* refine child */
-    yang_stmt    *yrc1;
-    yang_stmt    *ytc; /* target child */
-    enum rfc_6020 keyw;
-    int           i;
-    int           inext;
-
-    /* Loop through refine node children. First if remove do that first 
-     * In some cases remove a set of nodes.
-     */
-    inext = 0;
-    while ((yrc = yn_iter(yr, &inext)) != NULL) {
-        keyw = yang_keyword_get(yrc);
-        switch (keyw){
-        case Y_DEFAULT: /* remove old, add new */
-        case Y_DESCRIPTION:
-        case Y_REFERENCE:
-        case Y_CONFIG:
-        case Y_MANDATORY:
-        case Y_PRESENCE:
-        case Y_MIN_ELEMENTS:
-        case Y_MAX_ELEMENTS:
-        case Y_EXTENSION:
-            /* Remove old matching, dont increment due to prune in loop */
-            for (i=0; i<yang_len_get(yt); ){
-                ytc = yt->ys_stmt[i];
-                if (keyw != yang_keyword_get(ytc)){
-                    i++;
-                    continue;
-                }
-                ys_prune(yt, i);
-                ys_free(ytc);
-            }
-            /* fall through and add if not found */
-        case Y_MUST:   /* keep old, add new */
-        case Y_IF_FEATURE:
-            break;
-        default:
-            break;
-        }
-    }
-    /* Second, add the node(s) */
-    inext = 0;
-    while ((yrc = yn_iter(yr, &inext)) != NULL) {
-        keyw = yang_keyword_get(yrc);
-        /* Make copy */
-        if ((yrc1 = ys_dup(yrc)) == NULL)
-            goto done;
-        if (yn_insert(yt, yrc1) < 0)
-            goto done;
-    }
-    retval = 0;
- done:
-    return retval;
-}
-
-/*! Check if Yang node y is a leaf in yang node list yp
- *
- * Could be made to a generic function used elsewhere as well
- * @param[in]  y    Yang leaf
- * @param[in]  yp   Yang list parent 
- * @retval     1    Yes, y is a key leaf in list yp
- * @retval     0    No, y is not a key leaf in list yp
- */
-static int
-ys_iskey(yang_stmt *y,
-         yang_stmt *yp)
-{
-    cvec      *cvv;
-    cg_var    *cv;
-    char     *name;
-
-    if (yang_keyword_get(y) != Y_LEAF)
-        return 0;
-    if (yang_keyword_get(yp) != Y_LIST)
-        return 0;
-    if ((cvv = yang_cvec_get(yp)) == NULL)
-        return 0;
-    name = yang_argument_get(y);
-    cv = NULL;
-    while ((cv = cvec_each(cvv, cv)) != NULL) {
-        if (strcmp(name, cv_string_get(cv)) == 0)
-            return 1;
-    }
-    return 0;
-}
-
-/*! Helper function to yang_expand_grouping
- *
- * @param[in]  h   Clixon handle
- * @param[in]  yn  Yang parent node of uses ststement
- * @param[in]  ys  Uses statement
- * @param[in]  i   ys is i:th element of yn:s children
- * @retval     0   OK
- * @retval    -1   Error
- * @see yang_augment_node  similar but for augment
- */
-static int
-yang_expand_uses_node(clixon_handle h,
-                      yang_stmt    *yn,
-                      yang_stmt    *ys,
-                      int           i)
-{
-    int        retval = -1;
-    char      *id = NULL;
-    char      *prefix = NULL;
-    yang_stmt *ygrouping;  /* grouping original */
-    yang_stmt *ygrouping2; /* grouping copy */
-    yang_stmt *yg;         /* grouping child */
-    yang_stmt *yr;         /* refinement */
-    yang_stmt *yp;
-    yang_stmt *ym;
-    int        glen;
-    size_t     size;
-    int        j;
-    int        k;
-    yang_stmt *ywhen;
-    int        inext;
-
-    /* Split argument into prefix and name */
-    if (nodeid_split(yang_argument_get(ys), &prefix, &id) < 0)
-        goto done;
-    if (ys_grouping_resolve(ys, prefix, id, &ygrouping) < 0)
-        goto done;
-    if (ygrouping == NULL){
-        if ((ym = ys_module(yn)) != NULL){
-#ifdef YANG_SPEC_LINENR
-            clixon_err(OE_YANG, 0, "Yang error : grouping \"%s\" not found in module \"%s\" in file: %s:%u",
-                       yang_argument_get(ys), yang_argument_get(ys_module(ys)),
-                       yang_filename_get(ym), yang_linenum_get(yn));
-#else
-            clixon_err(OE_YANG, 0, "Yang error : grouping \"%s\" not found in module \"%s\" in file: %s",
-                       yang_argument_get(ys), yang_argument_get(ys_module(ys)),
-                       yang_filename_get(ym));
-#endif
-        }
-        else
-            clixon_err(OE_YANG, 0, "Yang error : grouping \"%s\" not found in module \"%s\"",
-                       yang_argument_get(ys), yang_argument_get(ys_module(ys)));
-        goto done;
-    }
-    /* Check so that this uses statement is not a descendant of the grouping
-     */
-    yp = yn;
-    do {
-        if (yp == ygrouping){
-            clixon_err(OE_YANG, EFAULT, "Yang use of grouping %s in module %s is defined inside the grouping (recursion), see RFC 7950 Sec 7.12: A grouping MUST NOT reference itself",
-                       yang_argument_get(ys),
-                       yang_argument_get(ys_module(yn))
-                       );
-            goto done;
-        }
-    } while((yp = yang_parent_get(yp)) != NULL);
-    if (yang_flag_get(ygrouping, YANG_FLAG_GROUPING) == 0){
-        /* Check mark flag to see if this grouping has been expanded before, 
-         * here below in the traverse section 
-         * A mark could be completely normal (several uses) or it could be a recursion.
-         */
-        yang_flag_set(ygrouping, YANG_FLAG_GROUPING); /* Mark as (being)  expanded */
-        if (yang_expand_grouping(h, ygrouping) < 0)
-            goto done;
-    }
-    /* Find when statement, if present */
-    ywhen = yang_find(ys, Y_WHEN, NULL);
-    /* Make a copy of the grouping, then make refinements to this copy
-     * Note this ygrouping2 object does not have a parent and does not work in many
-     * functions which assume a full hierarchy, use the original ygrouping in those cases.
-     */
-    if ((ygrouping2 = ys_new(ygrouping->ys_keyword)) == NULL)
-        goto done;
-    if (ys_cp_one(ygrouping2, ygrouping) < 0){
-        ys_free(ygrouping2);
-        goto done;
-    }
-    {
-        yang_stmt *ycn; /* new child */
-        yang_stmt *yco; /* old child */
-        int        i;
-
-        for (i=0; i<ygrouping2->ys_len; i++){
-            yco = ygrouping->ys_stmt[i];
-            if ((ycn = ys_dup(yco)) == NULL)
-                goto done;
-            ygrouping2->ys_stmt[i] = ycn;
-            ycn->ys_parent = ygrouping2;
-        }
-    }
-    /* Only replace data/schemanodes and unknowns:
-     * Compute the number of such nodes, and extend the child vector with that below
-     */
-    glen = 0;
-    inext = 0;
-    while ((yg = yn_iter(ygrouping2, &inext)) != NULL) {
-        if (yang_schemanode(yg) || yang_keyword_get(yg) == Y_UNKNOWN)
-            glen++;
-    }
-    /* 
-     * yn is parent: the children of ygrouping replaces ys.
-     * Is there a case when glen == 0?  YES AND THIS BREAKS
-     */
-    if (glen > 0){
-        int oldbuflen = yn->ys_len;
-        /* size of existing elements up from i+1 (not uses-stmt) */
-        size = (yang_len_get(yn) - i - 1)*sizeof(struct yang_stmt *);
-        yn->ys_len += glen;
-        if ((yn->ys_stmt = realloc(yn->ys_stmt, (yang_len_get(yn))*sizeof(yang_stmt *))) == 0){
-            clixon_err(OE_YANG, errno, "realloc");
-            goto done;
-        }
-        /* Here, glen last elements are not initialized. 
-         * Zeroed here but will be assigned later in the "j" loop below
-         */
-        memset(&yn->ys_stmt[oldbuflen], 0, glen*sizeof(yang_stmt *));
-        /* Move existing elements if any */
-        if (size)
-            memmove(&yn->ys_stmt[i+glen+1], &yn->ys_stmt[i+1], size);
-    }
-    /* Note: yang_desc_schema_nodeid() requires ygrouping2 to be in yspec tree,
-     * due to correct module prefixes etc.
-     * cannot be dangling, insert into tree here and then prune immediately after while loop
-     */
-    if (yn_insert(yang_parent_get(ygrouping), ygrouping2) < 0)
-        goto done;
-    /* Iterate through refinements and modify grouping copy 
-     * See RFC 7950 7.13.2 yrt is the refine target node
-     */
-    inext = 0;
-    while ((yr = yn_iter(ys, &inext)) != NULL) {
-        yang_stmt *yrt; /* refine target node */
-        if (yang_keyword_get(yr) != Y_REFINE)
-            continue;
-        /* Find a node */
-        if (yang_desc_schema_nodeid(ygrouping2,
-                                    yang_argument_get(yr),
-                                    &yrt) < 0)
-            goto done;
-        /* Not found, try next */
-        if (yrt == NULL)
-            continue;
-        /* Refine ANYDATA does not make sense */
-        if (yang_keyword_get(yrt) == Y_ANYDATA || yang_keyword_get(yrt) == Y_ANYXML)
-            continue;
-        /* Do the actual refinement */
-        if (ys_do_refine(yr, yrt) < 0)
-            goto done;
-    } /* while yr */
-    /* Note: prune here to make dangling again after while loop */
-    if (ys_prune_self(ygrouping2) < 0)
-        goto done;
-    /* Add backpointer to orig. */
-    if (ys_add_orig_ptr(ygrouping, ygrouping2) < 0)
-        goto done;
-    /* Then copy and insert each child element from ygrouping2 to yn */
-    k=0;
-    for (j=0; j<yang_len_get(ygrouping2); j++){
-        yg = ygrouping2->ys_stmt[j]; /* Child of refined copy */
-        /* Only replace data/schemanodes */
-        if (!yang_schemanode(yg) && yang_keyword_get(yg) != Y_UNKNOWN){
-            ys_free(yg);
-            continue;
-        }
-        /* If there is an associated when statement, add a special when struct to the yang 
-         * see xml_yang_validate_all
-         */
-        if (ywhen){
-            if (ys_iskey(yg, yn)){
-                /* RFC 7950 Sec 7.21.5:
-                 * If a key leaf is defined in a grouping that is used in a list, the
-                 * "uses" statement MUST NOT have a "when" statement.
-                 */
-                clixon_err(OE_YANG, 0, "Key leaf '%s' defined in grouping '%s' is used in a 'uses' statement, This is not allowed according to RFC 7950 Sec 7.21.5",
-                       yang_argument_get(yg),
-                       yang_argument_get(ygrouping)
-                       );
-                goto done;
-            }
-            if (yang_when_set(h, yg, ywhen) < 0)
-                goto done;
-        }
-        /* This is for extensions that allow list keys to be optional, see restconf_main_extension_cb */
-        if (yang_flag_get(ys, YANG_FLAG_NOKEY))
-            yang_flag_set(yg, YANG_FLAG_NOKEY);
-        yn->ys_stmt[i+k+1] = yg;
-        yg->ys_parent = yn;
-        yang_flag_set(yg, YANG_FLAG_GROUPING);
-        k++;
-    }
-    /* Remove the grouping copy */
-    ygrouping2->ys_len = 0; /* Cant do with get access function */
-    ys_free(ygrouping2);
-    retval = 0;
- done:
-    if (prefix)
-        free(prefix);
-    if (id)
-        free(id);
-    return retval;
-}
-
-/*! Macro expansion of grouping/uses done in step 2 of yang parsing 
+/*! Macro expansion of grouping/uses done in step 2 of yang parsing
  *
  * RFC7950: Identifiers appearing inside the grouping are resolved
  * relative to the scope in which the  grouping is defined, not where it is
  * used.  Prefix mappings, type names, grouping  names, and extension usage are
- * evaluated in the hierarchy where the "grouping" statement appears. 
+ * evaluated in the hierarchy where the "grouping" statement appears.
  *   The identifiers defined in the grouping are not bound to a namespace
  * until the contents of the grouping are added to the schema tree via a
  * "uses" statement that does not appear inside a "grouping" statement,
@@ -811,6 +807,8 @@ yang_expand_grouping(clixon_handle h,
                 if (yang_expand_uses_node(h, yn, ys, i) < 0)
                     goto done;
                 yang_flag_set(ys, YANG_FLAG_GROUPING);
+                if (yang_augment_module(h, ys) < 0)
+                    goto done;
             }
             break;
         default:
@@ -844,26 +842,26 @@ yang_expand_grouping(clixon_handle h,
 }
 
 /*! Parse a string containing a YANG spec into a parse-tree
- * 
- * Syntax parsing. A string is input and a YANG syntax-tree is returned (or error). 
- * As a side-effect, Yang modules present in the text will be inserted under the global Yang 
+ *
+ * Syntax parsing. A string is input and a YANG syntax-tree is returned (or error).
+ * As a side-effect, Yang modules present in the text will be inserted under the global Yang
  * specification
  * @param[in] str    String of yang statements
  * @param[in] name   Log string, typically filename
- * @param[in] yspec  Yang specification. 
+ * @param[in] yspec  Yang specification.
  * @retval    ymod   Top-level yang (sub)module
  * @retval    NULL   Error encountered
  * See top of file for diagram of calling order
  */
 yang_stmt *
-yang_parse_str(char         *str,
-               const char   *name, /* just for errs */
-               yang_stmt    *yspec)
+yang_parse_str(const char *str,
+               const char *name, /* just for errs */
+               yang_stmt  *yspec)
 {
     clixon_yang_yacc yy = {0,};
     yang_stmt       *ymod = NULL;
 
-    clixon_debug(CLIXON_DBG_PARSE, "%s", str);
+    clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_DETAIL, "%s", str);
     if (yspec == NULL){
         clixon_err(OE_YANG, 0, "Yang parse need top level yang spec");
         goto done;
@@ -900,8 +898,11 @@ yang_parse_str(char         *str,
     /* Add filename for debugging and errors, see also ys_linenum on (each symbol?) */
     if (yang_filename_set(ymod, name) < 0)
         goto done;
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+    yspec_nscache_clear(yspec);
+#endif
  done:
-    clixon_debug(CLIXON_DBG_PARSE, "retval:%p", ymod);
+    clixon_debug(CLIXON_DBG_PARSE|CLIXON_DBG_DETAIL, "retval:%p", ymod);
     ystack_pop(&yy);
     if (yy.yy_stack)
         free (yy.yy_stack);
@@ -914,7 +915,7 @@ yang_parse_str(char         *str,
  * @param[in] name   For debug, eg filename
  * @param[in] yspec  Yang specification. Should have been created by caller using yspec_new
  * @retval ymod      Top-level yang (sub)module
- * @retval NULL      Error 
+ * @retval NULL      Error
  * @note this function simply parse a yang spec, no dependencies or checks
  */
 yang_stmt *
@@ -922,12 +923,12 @@ yang_parse_file(FILE       *fp,
                 const char *name,
                 yang_stmt  *yspec)
 {
-    char         *buf = NULL;
-    int           i;
-    char          c;
-    int           len;
-    yang_stmt    *ymod = NULL;
-    int           ret;
+    char      *buf = NULL;
+    int        i;
+    char       c;
+    int        len;
+    yang_stmt *ymod = NULL;
+    size_t     sz;
 
     len = BUFLEN; /* any number is fine */
     if ((buf = malloc(len)) == NULL){
@@ -937,23 +938,27 @@ yang_parse_file(FILE       *fp,
     memset(buf, 0, len);
     i = 0; /* position in buf */
     while (1){ /* read the whole file */
-        if ((ret = fread(&c, 1, 1, fp)) < 0){
-            clixon_err(OE_XML, errno, "read");
+        sz = fread(&c, 1, 1, fp);
+        if (sz == 0 && feof(fp)){
             break;
         }
-        if (ret == 0)
-            break; /* eof */
-        if (i == len-1){
-            if ((buf = realloc(buf, 2*len)) == NULL){
-                clixon_err(OE_XML, errno, "realloc");
-                goto done;
+        else if (sz == 1) {
+            if (i == len-1){
+                if ((buf = realloc(buf, 2*len)) == NULL){
+                    clixon_err(OE_XML, errno, "realloc");
+                    goto done;
+                }
+                memset(buf+len, 0, len);
+                len *= 2;
             }
-            memset(buf+len, 0, len);
-            len *= 2;
+            buf[i++] = (char)(c&0xff);
         }
-        buf[i++] = (char)(c&0xff);
+        else {
+            clixon_err(OE_XML, errno, "fread %lu", sz);
+            goto done;
+        }
     } /* read a line */
-    if ((ymod = yang_parse_str(buf, name, yspec)) < 0)
+    if (NULL == (ymod = yang_parse_str(buf, name, yspec)))
         goto done;
   done:
     if (buf != NULL)
@@ -963,7 +968,7 @@ yang_parse_file(FILE       *fp,
 
 /*! Given a yang filename, extract the revision as an integer as YYYYMMDD
  *
- * @param[in]  filename  Filename on the form: name [+ @rev ] + .yang  
+ * @param[in]  filename  Filename on the form: name [+ @rev ] + .yang
  * @param[out] basep     "Base" filename, stripped: [+ @rev ] + .yang (malloced)
  * @param[out] revp      Revision as YYYYMMDD (0 if not found)
  * @retval     0         OK
@@ -1007,13 +1012,13 @@ filename2revision(const char *filename,
  * Look first in CLICON_YANG_MAIN_DIR for top-level, or CLICON_YANG_DOMAIN_DIR for specific domains.
  * Then look in recursive CLICON_YANG_DIRs
  * @param[in]  h        CLICON handle
- * @param[in]  module   Name of main YANG module. 
+ * @param[in]  module   Name of main YANG module.
  * @param[in]  revision Revision or NULL
  * @param[in]  domain   YANG isolation device-domain or NULL for yang main
  * @param[out] fbuf     Buffer containing filename or NULL (if retval=1)
  * @retval     1        Match found, Entry returned in fbuf if given
  * @retval     0        No matching entry found
- * @retval    -1        Error 
+ * @retval    -1        Error
  * Returned entry in fbuf according to the following algorithm:
  * 1) Exact or most recent revision match in CLICON_YANG_MAIN_DIR or CLICON_YANG_DOMAIN_DIR
  * 2) Exact or most recent revision match in first CLICON_YANG_DIR recursively
@@ -1040,6 +1045,7 @@ yang_file_find_match(clixon_handle h,
     cbuf          *cb = NULL;
     struct dirent *dp = NULL;
     int            ndp;
+    int            ix;
 
     /* get clicon config file in xml form */
     if ((x = clicon_conf_xml(h)) == NULL)
@@ -1075,7 +1081,7 @@ yang_file_find_match(clixon_handle h,
                                       &dp,
                                       cbuf_get(regex),
                                       S_IFREG)) < 0)
-        goto done;
+            goto done;
         /* Entries are sorted, last entry should be most recent date
          */
         if (ndp != 0){
@@ -1085,8 +1091,8 @@ yang_file_find_match(clixon_handle h,
         }
     }
     /* Second look in recursive YANG lib dirs */
-    xc = NULL;
-    while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(x, &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(xc), "CLICON_YANG_DIR") == 0 &&
             (dir = xml_body(xc)) != NULL){
             /* get all matching files in this directory recursively */
@@ -1165,7 +1171,7 @@ yang_parse_filename(clixon_handle h,
         clixon_err(OE_YANG, errno, "fopen(%s)", filename);
         goto done;
     }
-    if ((ymod = yang_parse_file(fp, filename, yspec)) < 0)
+    if (NULL == (ymod = yang_parse_file(fp, filename, yspec)))
         goto done;
     /* YANG patch hook */
     if (ymod && h && clixon_plugin_yang_patch_all(h, ymod) < 0)
@@ -1196,8 +1202,8 @@ yang_parse_module(clixon_handle h,
                   const char   *module,
                   const char   *revision,
                   yang_stmt    *yspec,
-                  char         *domain,
-                  char         *origname)
+                  const char   *domain,
+                  const char   *origname)
 {
     cbuf      *fbuf = NULL;
     char      *filename;
@@ -1246,7 +1252,7 @@ yang_parse_module(clixon_handle h,
     }
     /* Sanity check that requested module name matches loaded module
      * If this does not match, the filename and containing module do not match
-     * RFC 7950 Sec 5.2 
+     * RFC 7950 Sec 5.2
      */
     if ((yrev = yang_find(ymod, Y_REVISION, NULL)) != NULL)
         revm = cv_uint32_get(yang_cv_get(yrev));
@@ -1270,7 +1276,7 @@ yang_parse_module(clixon_handle h,
  *
  * Find a yang module file, and then recursively parse all its imported modules.
  * @param[in] h        CLICON handle
- * @param[in] ymod     Yang module. 
+ * @param[in] ymod     Yang module.
  * @param[in] yspec    Yang specification.
  * @retval    0        OK
  * @retval   -1        Error
@@ -1287,14 +1293,18 @@ yang_parse_recurse(clixon_handle h,
     yang_stmt    *yrev;
     yang_stmt    *ybelongto;
     yang_stmt    *yrealmod;
+    yang_stmt    *ydomain;
     char         *submodule;
     char         *subrevision;
+    char         *domain = NULL;
     yang_stmt    *subymod;
     enum rfc_6020 keyw;
     int           inext;
 
     if (ys_real_module(ymod, &yrealmod) < 0)
         goto done;
+    if ((ydomain = ys_domain(ymod)) != NULL)
+        domain = yang_argument_get(ydomain);
     /* go through all import (modules) and include(submodules) of ysp */
     inext = 0;
     while ((yi = yn_iter(ymod, &inext)) != NULL){
@@ -1313,7 +1323,7 @@ yang_parse_recurse(clixon_handle h,
                       keyw==Y_IMPORT?Y_MODULE:Y_SUBMODULE,
                       submodule) == NULL){
             /* recursive call */
-            if ((subymod = yang_parse_module(h, submodule, subrevision, ysp, NULL, yang_argument_get(ymod))) == NULL)
+            if ((subymod = yang_parse_module(h, submodule, subrevision, ysp, domain, yang_argument_get(ymod))) == NULL)
                 goto done;
             /* Sanity check: if submodule, its belongs-to statement shall point to the module */
             if (keyw == Y_INCLUDE){
@@ -1374,6 +1384,7 @@ ys_list_check(clixon_handle h,
     keyw = yang_keyword_get(ys);
     /* Check if list and if keys do not exist */
     if (keyw == Y_LIST &&
+        yroot &&
         yang_find(ys, Y_KEY, NULL) == 0){
         ymod = ys_module(ys);
         /* Except nokey exceptions such as rrc 8040 yang-data */
@@ -1429,10 +1440,13 @@ ys_visit(struct yang_stmt   *yn,
     yspec = ys_spec(yn);
     /* if n has a permanent mark then return */
     if (yang_flag_get(yn, YANG_FLAG_MARK))
-        return 0;
+        goto ok;
     /* if n has a temporary mark then stop (not a DAG) */
     if (yang_flag_get(yn, YANG_FLAG_TMP)){
-        clixon_err(OE_YANG, EFAULT, "Yang module %s import/include is circular", yang_argument_get(yn));
+        /* RFC 7950 does not explicitly forbid circular includes */
+        if (yang_keyword_get(yn) == Y_SUBMODULE)
+            goto ok;
+        clixon_err(OE_YANG, EFAULT, "Yang module %s import is circular", yang_argument_get(yn));
         goto done;
     }
     /* mark n with a temporary mark */
@@ -1465,6 +1479,7 @@ ys_visit(struct yang_stmt   *yn,
         goto done;
     }
     (*ylist)[*ylen - 1] = yn;
+ ok:
     retval = 0;
  done:
     return retval;
@@ -1473,8 +1488,8 @@ ys_visit(struct yang_stmt   *yn,
 /*! Sort module/submodules according to import/include order and cycle detect
  *
  * Topological sort of a DAG
- * @param[in]  yspec   Yang specification. 
- * @param[in]  modmin  Start of interval of yspec:s module children 
+ * @param[in]  yspec   Yang specification.
+ * @param[in]  modmin  Start of interval of yspec:s module children
  * @param[in]  modmax  End of interval
  * @param[out] ylist   Result list of sorted nodes with "least significant" first
  * @param[out] ylen    Length of ylist
@@ -1503,6 +1518,7 @@ yang_sort_modules(yang_stmt          *yspec,
     }
     if (*ylen != modmax-modmin){
         clixon_err(OE_YANG, EFAULT, "Internal error: mismatch sort vector lengths");
+        goto done;
     }
     retval = 0;
  done:
@@ -1521,12 +1537,12 @@ yang_sort_modules(yang_stmt          *yspec,
  * - Augments
  * - Defaults
  * There is some complexity in how modules are loaded vs how they need to be augmented
- * Therefore, after full loading, a topological sort is made to ensure the modules are 
+ * Therefore, after full loading, a topological sort is made to ensure the modules are
  * non-circular (a DAG) and that the rest of the operations are made in the topology order.
  * The loading order of the yang models (under yang spec) is kept.
- * 
+ *
  * @param[in] h      CLICON handle
- * @param[in] yspec  Yang specification. 
+ * @param[in] yspec  Yang specification.
  * @param[in] modmin Perform checks after this number, prior are already complete
  * @retval    0      Everything OK
  * @retval   -1      Error encountered
@@ -1546,7 +1562,7 @@ yang_parse_post(clixon_handle h,
         clixon_err(OE_YANG, EINVAL, "modmin negative");
         goto done;
     }
-    /* 1: Parse from text to yang parse-tree. 
+    /* 1: Parse from text to yang parse-tree.
      * Iterate through modules and detect module/submodules to parse
      * NOTE: the list may grow on each iteration */
     for (i=modmin; i<yang_len_get(yspec); i++)
@@ -1583,38 +1599,38 @@ yang_parse_post(clixon_handle h,
     for (i=modmin; i<modmax; i++)
         if (yang_apply(yang_child_i(yspec, i), Y_TYPE, ys_resolve_type, 1, h) < 0)
             goto done;
-    /* Up to here resolving is made in the context they are defined, rather 
-     * than the context they are used (except for submodules being merged w 
-     * modules). Like static scoping. 
+    /* Up to here resolving is made in the context they are defined, rather
+     * than the context they are used (except for submodules being merged w
+     * modules). Like static scoping.
      * After this we expand all grouping/uses and unfold all macros into a
      * single tree as they are used.
      */
 
-    /* 6: Macro expansion of all uses/grouping pairs. 
+    /* 6: Macro expansion of all uses/grouping pairs.
      *    All uses expansion is made "in-place", ie not after expansion.
-     *    Exanded nodes are marked with "GROUPING" flag
+     *    Expanded nodes are marked with "GROUPING" flag
      *    This alters the original YANG: after this all YANG uses have been expanded
+     *    augments as sub-statements of uses are also done here
      */
     for (i=0; i<ylen; i++){
         if (yang_expand_grouping(h, ylist[i]) < 0)
             goto done;
     }
-    /* 7: Top-level augmentation of all modules. 
-     * Note: Clixon does not implement augment in USES 
+    /* 7: Top-level augmentation of all modules.
      * Note: There is an ordering problem, where an augment in one module depends on an augment in
      * another module not yet augmented.
      */
     for (i=0; i<ylen; i++)
         if (yang_augment_module(h, ylist[i]) < 0)
             goto done;
-    /* 8: Check deviations: not-supported add/delete/replace statements 
+    /* 8: Check deviations: not-supported add/delete/replace statements
      *    done late since eg groups must be expanded
      */
     for (i=modmin; i<modmax; i++) /* Really only under (sub)modules no need to traverse whole tree */
         if (yang_apply(yang_child_i(yspec, i), -1, yang_deviation, 1, (void*)h) < 0)
             goto done;
 
-    /* 9: Go through parse tree and do 2nd step populate (eg default) 
+    /* 9: Go through parse tree and do 2nd step populate (eg default)
      *    Note that augments in step 7 are not covered here since they apply to
      *    modules already loaded. Therefore the call to ys_populate2 is made inline in
      *    yang_augment_node()
@@ -1656,9 +1672,9 @@ yang_spec_parse_module(clixon_handle h,
                        const char   *revision,
                        yang_stmt    *yspec)
 {
-    int         retval = -1;
-    int         modmin;       /* Existing number of modules */
-    char       *base = NULL;;
+    int   retval = -1;
+    int   modmin;       /* Existing number of modules */
+    char *base = NULL;;
 
     if (yspec == NULL){
         clixon_err(OE_YANG, EINVAL, "yang spec is NULL");
@@ -1693,27 +1709,33 @@ yang_spec_parse_module(clixon_handle h,
  * @param[in]  yspec     Modules parse are added to this yangspec
  * @retval     0         OK
  * @retval    -1         Error
- * @see yang_spec_parse_module for yang dir,module,revision instead of 
+ * @see yang_spec_parse_module for yang dir,module,revision instead of
  *       actual filename
  * @see yang_spec_load_dir For loading all files in a directory
  */
 int
 yang_spec_parse_file(clixon_handle h,
-                     char         *filename,
+                     const char   *filename,
                      yang_stmt    *yspec)
 {
-    int         retval = -1;
-    int         modmin;       /* Existing number of modules */
-    char       *base = NULL;;
+    int   retval = -1;
+    int   modmin;       /* Existing number of modules */
+    char *base = NULL;;
+    char *filename1 = NULL;
+    char *bname;
 
     /* Apply steps 2.. on new modules, ie ones after modmin. */
     modmin = yang_len_get(yspec);
+    if ((filename1 = strdup(filename)) == NULL){
+        clixon_err(OE_UNIX, errno, "strdup");
+        goto done;
+    }
     /* Find module, and do not load file if module already exists */
-    if (basename(filename) == NULL){
+    if ((bname = basename(filename1)) == NULL){
         clixon_err(OE_YANG, errno, "No basename");
         goto done;
     }
-    if ((base = strdup(basename(filename))) == NULL){
+    if ((base = strdup(bname)) == NULL){
         clixon_err(OE_YANG, errno, "strdup");
         goto done;
     }
@@ -1728,6 +1750,8 @@ yang_spec_parse_file(clixon_handle h,
  ok:
     retval = 0;
  done:
+    if (filename1)
+        free(filename1);
     if (base)
         free(base);
     return retval;
@@ -1751,7 +1775,7 @@ yang_spec_parse_file(clixon_handle h,
  */
 int
 yang_spec_load_dir(clixon_handle h,
-                   char         *dir,
+                   const char   *dir,
                    yang_stmt    *yspec)
 {
     int            retval = -1;
@@ -1773,8 +1797,8 @@ yang_spec_load_dir(clixon_handle h,
 
     /* Get yang files names from yang module directory. Note that these
      * are sorted alphatetically:
-     * a.yang, 
-     * a@2000-01-01.yang, 
+     * a.yang,
+     * a@2000-01-01.yang,
      * a@2111-11-11.yang
      */
     if((ndp = clicon_file_dirent(dir, &dp, "\\.yang$", S_IFREG)) < 0)
@@ -1833,10 +1857,14 @@ yang_spec_load_dir(clixon_handle h,
             revm = cv_uint32_get(yang_cv_get(yrev));
         /* Sanity check that file revision does not match internal rev stmt */
         if (revf && revm && revm != revf){ /* XXX */
+#ifdef CLIXON_RELAX_VALIDATE
+            clixon_log(h, LOG_WARNING, "Yang module file revision and in yang does not match: %s(%u) vs %u", filename, revf, revm);
+#else
             clixon_err(OE_YANG, EINVAL, "Yang module file revision and in yang does not match: %s(%u) vs %u", filename, revf, revm);
             goto done;
+#endif
         }
-        /* If ym0 and ym exists, delete the yang with oldest revision 
+        /* If ym0 and ym exists, delete the yang with oldest revision
          * This is a failsafe in case anything else fails
          */
         if (revm && rev0){
@@ -1863,7 +1891,7 @@ yang_spec_load_dir(clixon_handle h,
     return retval;
 }
 
-/*! parse yang date-arg string and return a uint32 useful for arithmetics
+/*! Parse yang date-arg string and return a uint32 useful for arithmetics
  *
  * @param[in]  datearg  yang revision string as "YYYY-MM-DD"
  * @param[out] dateint  Integer version as YYYYMMDD
@@ -1871,13 +1899,17 @@ yang_spec_load_dir(clixon_handle h,
  * @retval    -1        Error, eg str is not on the format "YYYY-MM-DD"
  */
 int
-ys_parse_date_arg(char     *datearg,
-                  uint32_t *dateint)
+ys_parse_date_arg(const char *datearg,
+                  uint32_t   *dateint)
 {
     int      retval = -1;
     int      i;
     uint32_t d = 0;
 
+    if (strcmp(datearg, "latest") == 0){
+        d = 10000;
+        goto ok;
+    }
     if (strlen(datearg) != 10 || datearg[4] != '-' || datearg[7] != '-'){
         clixon_err(OE_YANG, EINVAL, "Revision date %s, but expected: YYYY-MM-DD", datearg);
         goto done;
@@ -1897,6 +1929,7 @@ ys_parse_date_arg(char     *datearg,
         goto done;
     }
     d += i; /* day */
+ ok:
     *dateint = d;
     retval = 0;
  done:
@@ -1905,17 +1938,19 @@ ys_parse_date_arg(char     *datearg,
 
 /*! Parse argument as CV and save result in yang cv variable
  *
- * Note that some CV:s are parsed directly (eg fraction-digits) while others are parsed 
- * in third pass (ys_populate). The reason being that all information is not 
+ * Note that some CV:s are parsed directly (eg fraction-digits) while others are parsed
+ * in third pass (ys_populate). The reason being that all information is not
  * available in the first pass. Prefer to do stuff in ys_populate
  */
 cg_var *
 ys_parse(yang_stmt   *ys,
          enum cv_type cvtype)
 {
-    int     cvret;
-    char   *reason = NULL;
-    cg_var *cv = NULL;
+    int        cvret;
+    char      *reason = NULL;
+    cg_var    *cv = NULL;
+    yang_stmt *ys2;
+    cg_var    *cv2 = NULL;
 
     if ((cv = yang_cv_get(ys)) != NULL){
         /* eg mandatory in uses is already set and then copied */
@@ -1933,6 +1968,13 @@ ys_parse(yang_stmt   *ys,
     if (cvret == 0){ /* parsing failed */
         clixon_err(OE_YANG, errno, "Parsing CV: %s", reason);
         goto done;
+    }
+    if ((ys2 = yang_orig_get(ys)) != NULL){
+        if ((cv2 = cv_dup(cv)) == NULL){
+            clixon_err(OE_YANG, errno, "cv_dup");
+            goto done;
+        }
+        yang_cv_set(ys2, cv2);
     }
     yang_cv_set(ys, cv);
     /* cvret == 1 means parsing is OK */
@@ -1971,10 +2013,10 @@ ys_parse_sub(yang_stmt  *ys,
     char      *arg;
     enum rfc_6020 keyword;
     char      *reason = NULL;
-    int        ret;
     uint32_t   minmax;
     cg_var    *cv = NULL;
     yang_stmt *yp;
+    int        ret;
 
     arg = yang_argument_get(ys);
     keyword = yang_keyword_get(ys);
@@ -2022,7 +2064,6 @@ ys_parse_sub(yang_stmt  *ys,
             strcmp(arg, "obsolete")){
             clixon_err(OE_YANG, errno, "Invalid status: \"%s\", expected current, deprecated, or obsolete", arg);
             goto done;
-
         }
         break;
     case Y_MAX_ELEMENTS:
@@ -2056,11 +2097,11 @@ ys_parse_sub(yang_stmt  *ys,
         }
         break;
     case Y_IF_FEATURE:
-        /* Invoke next level parser on if-feature-expr string. Note do not send ys since 
+        /* Invoke next level parser on if-feature-expr string. Note do not send ys since
          * pass 1 is not yet resolved, only check syntax, actual feature check made in next pass
          * @see yang_features
          */
-        if (yang_subparse(yang_argument_get(ys), ys, YA_IF_FEATURE, filename, yang_linenum_get(ys), NULL, NULL) < 0)
+        if (yang_subparse(NULL, yang_argument_get(ys), ys, YA_IF_FEATURE, filename, yang_linenum_get(ys), NULL) < 0)
             goto done;
         break;
     case Y_AUGMENT: /* If parent is module/submodule: absolute-schema-nodeid
@@ -2106,3 +2147,59 @@ ys_parse_sub(yang_stmt  *ys,
         free(extra);
     return retval;
 }
+
+#ifdef OPTIMIZE_YSPEC_NAMESPACE
+int
+yspec_nscache_clear(yang_stmt *yspec)
+{
+    if (yspec->ys_nscache){         /* Clear cache */
+        free(yspec->ys_nscache);
+        yspec->ys_nscache = NULL;
+    }
+    return 0;
+}
+
+/*!
+ */
+yang_stmt *
+yspec_nscache_get(yang_stmt  *yspec,
+                  const char *ns)
+{
+    if (yspec->ys_nscache == NULL){
+        if (yspec_nscache_new(yspec) < 0)
+            return NULL;
+    }
+    return clixon_str2ptr(yspec->ys_nscache, ns, yang_len_get(yspec));
+}
+
+/*!
+ */
+int
+yspec_nscache_new(yang_stmt *yspec)
+{
+    int          retval = -1;
+    map_str2ptr *mp;
+    yang_stmt   *ym;
+    int          i;
+    size_t       sz;
+
+    yspec_nscache_clear(yspec);
+    sz = sizeof(*yspec->ys_nscache);
+    if ((yspec->ys_nscache = calloc(yang_len_get(yspec)+1, sz)) == NULL){
+        clixon_err(OE_UNIX, errno, "calloc");
+        goto done;
+    }
+    for (i=0; i<yang_len_get(yspec); i++){
+        ym = yang_child_i(yspec, i);
+        if (yang_keyword_get(ym) != Y_MODULE)
+            continue;
+        mp = &yspec->ys_nscache[i];
+        mp->mp_str = yang_find_mynamespace(ym);
+        mp->mp_ptr = ym;
+    }
+    clixon_str2ptr_sort(yspec->ys_nscache, yang_len_get(yspec));
+    retval = 0;
+ done:
+    return retval;
+}
+#endif

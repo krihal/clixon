@@ -12,9 +12,13 @@ APPNAME=example
 cfg=$dir/conf_yang.xml
 fyang=$dir/clixon-example.yang
 clidir=$dir/clidir
+pipedir=$dir/pipedir
 
 if [ ! -d $clidir ]; then
     mkdir $clidir
+fi
+if [ ! -d $pipedir ]; then
+    mkdir $pipedir
 fi
 
 cat <<EOF > $cfg
@@ -24,6 +28,7 @@ cat <<EOF > $cfg
   <CLICON_YANG_MAIN_FILE>$fyang</CLICON_YANG_MAIN_FILE>
   <CLICON_BACKEND_DIR>/usr/local/lib/$APPNAME/backend</CLICON_BACKEND_DIR>
   <CLICON_CLISPEC_DIR>$clidir</CLICON_CLISPEC_DIR>
+  <CLICON_CLI_PIPE_DIR>$pipedir</CLICON_CLI_PIPE_DIR>
   <CLICON_CLI_DIR>/usr/local/lib/$APPNAME/cli</CLICON_CLI_DIR>
   <CLICON_CLI_MODE>$APPNAME</CLICON_CLI_MODE>
   <CLICON_SOCK>/usr/local/var/run/$APPNAME.sock</CLICON_SOCK>
@@ -62,7 +67,7 @@ up, cli_auto_up("datamodel");
 top, cli_auto_top("datamodel");
 set @datamodel, cli_auto_set();
 delete("Delete a configuration item") {
-      @datamodel, cli_auto_del(); 
+      @datamodel, @add:leafref-no-refer, cli_auto_del();
       all("Delete whole candidate configuration"), delete_all("candidate");
 }
 commit("Commit the changes"), cli_commit();
@@ -86,6 +91,7 @@ show("Show a particular state of the system"){
    treeref @treeref;
 }
 EOF
+
 
 # First file of mode does not have CLICON_PIPETREE, next have
 cat <<EOF > $clidir/before.cli
@@ -123,7 +129,7 @@ EOF
 
 cat <<EOF > $clidir/clipipe.cli
 CLICON_MODE="|mypipe"; # Must start with |
-\| { 
+\| {
    grep <arg:string>, pipe_grep_fn("-e", "arg");
    except <arg:string>, pipe_grep_fn("-v", "arg");
    tail <arg:string>, pipe_tail_fn("-n", "arg");
@@ -131,9 +137,23 @@ CLICON_MODE="|mypipe"; # Must start with |
    show {
      json, pipe_showas_fn("json");
      text, pipe_showas_fn("text");
+
    }
+   generic("Generic callbacks") <callback:string expand_dir("$pipedir", "\.sh$")>("Callback"), pipe_generic("callback");
 }
 EOF
+
+cat <<EOF > $pipedir/first.sh
+#!/usr/bin/env bash
+head -1
+EOF
+chmod 755  $pipedir/first.sh
+
+cat <<EOF > $pipedir/last.sh
+#!/usr/bin/env bash
+tail -1
+EOF
+chmod 755  $pipedir/last.sh
 
 new "test params: -f $cfg"
 if [ $BE -ne 0 ]; then
@@ -182,7 +202,7 @@ expectpart "$($clixon_cli -1 -m $mode -f $cfg show explicit config \| tail 5)" 0
 new "$mode show explicit | count"
 expectpart "$($clixon_cli -1 -m $mode -f $cfg show explicit config \| count)" 0 10
 
-# XXX dont work with valgrind?                                                                   
+# XXX dont work with valgrind?
 if [ $valgrindtest -eq 0 ]; then
 new "$mode show explicit | show json"
 expectpart "$($clixon_cli -1 -m $mode -f $cfg show explicit config \| show json)" 0 '"name": "x",' --not-- "<name>"
@@ -204,7 +224,6 @@ expectpart "$($clixon_cli -1 -m $mode -f $cfg show autocli table \| grep par 2>&
 
 new "Pipes with default rule"
 mode=default
-
 new "$mode show implicit"
 expectpart "$($clixon_cli -1 -m $mode -f $cfg show implicit config)" 0 "<parameter>" "</parameter>" "table" "value"
 
@@ -228,6 +247,13 @@ expectpart "$($clixon_cli -1 -m $mode -f $cfg show autocli table \| grep par 2>&
 
 new "$mode show autocli table parameter x value | grep value"
 expectpart "$($clixon_cli -1 -m $mode -f $cfg show autocli table parameter x value \| grep value)" 0 "<value>a</value>" --not-- "table" "parameter"
+
+# Generic callbacks
+new "generic pipe: first"
+expectpart "$($clixon_cli -1 -m $mode -f $cfg show explicit config \| generic first.sh)" 0 "^<table xmlns=\"urn:example:clixon\">$" --not-- "parameter"
+
+new "generic pipe: last"
+expectpart "$($clixon_cli -1 -m $mode -f $cfg show explicit config \| generic last.sh)" 0 "^</table>$" --not-- parameter
 
 if [ $BE -ne 0 ]; then
     new "Kill backend"

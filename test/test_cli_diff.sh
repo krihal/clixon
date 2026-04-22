@@ -86,7 +86,7 @@ CLICON_PLUGIN="example_cli";
 CLICON_PIPETREE="|mypipe";  # Only difference from nodefault
 
 set @datamodel, cli_auto_set();
-delete("Delete a configuration item") @datamodel, cli_auto_del(); 
+delete("Delete a configuration item") @datamodel, @add:leafref-no-refer, cli_auto_del(); 
 commit("Commit the changes"), cli_commit();
 show("Show a particular state of the system"){
    compare("Compare candidate and running databases") {
@@ -142,10 +142,10 @@ new "add d"
 expectpart "$($clixon_cli -1 -f $cfg set top section x table parameter d value 98)" 0 "^$"
 
 new "check compare xml"
-expectpart "$($clixon_cli -1 -f $cfg show compare xml)" 0 "^+  <top xmlns=\"urn:example:clixon\">" --not-- "\-" "<data>"
+expectpart "$($clixon_cli -1 -f $cfg show compare xml)" 0 "^+\ *<top xmlns=\"urn:example:clixon\">" --not-- "\-" "<data>"
 
 new "check compare text"
-expectpart "$($clixon_cli -1 -f $cfg show compare text)" 0 "^+  clixon-example:top {" --not-- "^\-" data
+expectpart "$($clixon_cli -1 -f $cfg show compare text)" 0 "^+\ *clixon-example:top {" --not-- "^\-" data
 
 new "commit"
 expectpart "$($clixon_cli -1 -f $cfg commit)" 0 "^$"

@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -142,7 +142,6 @@ strip_body_objects(cxobj *xt)
  * @param[in]   h      Clixon handle
  * @param[in]   xt     XML tree node
  * @param[in]   xsibling
- * @param[in]   yspec  Top-level YANG spec / mount-point
  * @param[out]  xerr   Reason for failure, or NULL
  * @retval      2      OK Yang assignment not made because yang parent is anyxml or anydata
  * @retval      1      OK Yang assignment made
@@ -155,7 +154,6 @@ static int
 populate_self_parent(clixon_handle h,
                      cxobj        *xt,
                      cxobj        *xsibling,
-                     yang_stmt    *yspec,
                      cxobj       **xerr)
 {
     int        retval = -1;
@@ -166,6 +164,9 @@ populate_self_parent(clixon_handle h,
     char      *ns = NULL;    /* XML namespace of xt */
     char      *nsy = NULL;   /* Yang namespace of xt */
     cbuf      *cb = NULL;
+    yang_stmt *yspec1;
+    yang_stmt *ymod;
+    int        ret;
 
     name = xml_name(xt);
     /* optimization for massive lists - use the first element as role model */
@@ -178,12 +179,14 @@ populate_self_parent(clixon_handle h,
         if (xerr &&
             netconf_bad_element_xml(xerr, "application", name, "Missing parent") < 0)
             goto done;
+        clixon_debug(OE_YANG, "Missing parent: %s", name);
         goto fail;
     }
     if ((yparent = xml_spec(xp)) == NULL){
         if (xerr &&
             netconf_bad_element_xml(xerr, "application", name, "Missing parent yang node") < 0)
             goto done;
+        clixon_debug(OE_YANG, "Missing parent yang node: %s", name);
         goto fail;
     }
     if (yang_keyword_get(yparent) == Y_ANYXML || yang_keyword_get(yparent) == Y_ANYDATA){
@@ -193,17 +196,42 @@ populate_self_parent(clixon_handle h,
     if (xml2ns(xt, xml_prefix(xt), &ns) < 0)
         goto done;
     /* Special case since action is not a datanode */
-    if ((y = yang_find(yparent, Y_ACTION, name)) == NULL)
-        if ((y = yang_find_datanode(yparent, name)) == NULL){
+    if ((y = yang_find(yparent, Y_ACTION, name)) == NULL){
+        if (h && clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT")){
+            if (yang_schema_mount_point(yparent)){
+                yspec1 = NULL;
+                if ((ret = yang_mount_get_yspec_any(yparent, &yspec1)) < 0)
+                    goto done;
+                if (ret == 1 && yspec1){
+                    if ((ymod = yang_find_module_by_namespace(yspec1, ns)) == NULL){
+                        if ((cb = cbuf_new()) == NULL){
+                            clixon_err(OE_UNIX, errno, "cbuf_new");
+                            goto done;
+                        }
+                        cprintf(cb, "Failed to find YANG spec of XML node: %s", name);
+                        cprintf(cb, " with parent: %s", xml_name(xp));
+                        if (ns)
+                            cprintf(cb, " in namespace: %s", ns);
+                        if (xerr &&
+                            netconf_unknown_element_xml(xerr, "application", name, "No YANG sp") < 0)
+                            goto done;
+                        clixon_debug(OE_YANG, "Unknown element xml, no YANG spec: %s", name);
+                        goto fail;
+                    }
+                    yparent = ymod;
+                }
+            }
+        }
+        if ((y = yang_find_datanode_ns(yparent, name, ns)) == NULL){
             if (_yang_unknown_anydata){
                 /* Add dummy Y_ANYDATA yang stmt, see ysp_add */
-                if ((y = yang_anydata_add(yparent, name)) < 0)
+                if (NULL == (y = yang_anydata_add(yparent, name)))
                     goto done;
                 xml_spec_set(xt, y);
                 retval = 2; /* treat as anydata */
                 clixon_log(h, LOG_WARNING,
                            "%s: %d: No YANG spec for %s, anydata used",
-                           __FUNCTION__, __LINE__, name);
+                           __func__, __LINE__, name);
                 goto done;
             }
             if ((cb = cbuf_new()) == NULL){
@@ -214,16 +242,20 @@ populate_self_parent(clixon_handle h,
             cprintf(cb, " with parent: %s", xml_name(xp));
             if (ns)
                 cprintf(cb, " in namespace: %s", ns);
+            cprintf(cb, " in file: %s", yang_filename_get(ys_module(yparent)));
             if (xerr &&
                 netconf_unknown_element_xml(xerr, "application", name, cbuf_get(cb)) < 0)
                 goto done;
+            clixon_debug(OE_YANG, "Unknown XML element %s", cbuf_get(cb));
             goto fail;
         }
+    }
     nsy = yang_find_mynamespace(y);
     if (ns == NULL || nsy == NULL){
         if (xerr &&
             netconf_bad_element_xml(xerr, "application", name, "Missing namespace") < 0)
             goto done;
+        clixon_debug(OE_YANG, "Missing namespace of %s", name);
         goto fail;
     }
     /* Assign spec only if namespaces match */
@@ -236,6 +268,7 @@ populate_self_parent(clixon_handle h,
         if (xerr &&
             netconf_bad_element_xml(xerr, "application", name, cbuf_get(cb)) < 0)
             goto done;
+        clixon_debug(OE_YANG, "Bad element XML of %s: %s", name, cbuf_get(cb));
         goto fail;
     }
  set:
@@ -312,13 +345,13 @@ populate_self_top(clixon_handle h,
     if ((y = yang_find_schemanode(ymod, name)) == NULL){ /* also rpc */
         if (_yang_unknown_anydata){
             /* Add dummy Y_ANYDATA yang stmt, see ysp_add */
-            if ((y = yang_anydata_add(ymod, name)) < 0)
+            if (NULL == (y = yang_anydata_add(ymod, name)))
                 goto done;
             xml_spec_set(xt, y);
             retval = 2; /* treat as anydata */
             clixon_log(h, LOG_WARNING,
                        "%s: %d: No YANG spec for %s, anydata used",
-                       __FUNCTION__, __LINE__, name);
+                       __func__, __LINE__, name);
             goto done;
         }
         if ((cb = cbuf_new()) == NULL){
@@ -360,6 +393,66 @@ populate_self_top(clixon_handle h,
     goto done;
 }
 
+/*! Translate from JSON module:name to XML default ns: xmlns="uri" recursively
+ *
+ * JSON data (eg in RESTCONF) have module-names instead of local namespaces as prefixes
+ * When this is translated to XML without YANG knowledge, the XML still has the module-
+ * names instead of proper namespaces. Its an internal problem that have to do with
+ * parsing first being made without YANG. Only after YANG is bound to the XML may
+ * proper namespaces be derived. Therefore in an intermediate state, the XML looks
+ * "JSON-like" and needs to be translated
+ * Example:
+ *  <ietf-restconf:data> <---
+ *    <example:cont1>    <--
+ *      <interface>
+ * Translates to:
+ *  <data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">
+ *    <cont1 xmlns="urn:example:clixon">
+ *      <interface>
+ * @param[in]     yspec Yang spec
+ * @param[in,out] x     XML tree. Translate it in-line
+ * @param[out]    xerr  Reason for invalid tree returned as netconf err msg or NULL
+ * @retval        1     OK
+ * @retval        0     Invalid, wrt namespace.  xerr set
+ * @retval       -1     Error
+ * @see RFC7951 Sec 4
+ */
+static int
+translate_jsonenc_xml(cxobj     *x,
+                      yang_stmt *yspec,
+                      cxobj    **xerr)
+{
+    int        retval = -1;
+    yang_stmt *ymod;
+    char      *modname = NULL;
+    char      *namespace;
+
+    if ((modname = xml_prefix(x)) != NULL){ /* prefix is here module name */
+        if (strcmp(modname, "ietf-restconf") == 0)
+            modname = "ietf-netconf";
+        if ((ymod = yang_find_module_by_name(yspec, modname)) == NULL){
+            if (xerr &&
+                netconf_unknown_namespace_xml(xerr, "application",
+                                              modname,
+                                              "No yang module found for corresponding prefix") < 0)
+                goto done;
+            goto fail;
+        }
+        if ((namespace = yang_find_mynamespace(ymod)) == NULL){
+            clixon_err(OE_YANG, 0, "No namespace");
+            goto done;
+        }
+        if (xml_namespace_change(x, namespace, NULL) < 0)
+            goto done;
+    }
+    retval = 1;
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
 /*! Find yang spec association of tree of XML nodes
  *
  * Populate xt:s children as top-level symbols
@@ -368,38 +461,57 @@ populate_self_top(clixon_handle h,
  * @param[in]   xt     XML tree node
  * @param[in]   yb     How to bind yang to XML top-level when parsing
  * @param[in]   yspec  Yang spec
- * @param[out]  xerr   Reason for failure, or NULL
+ * @param[in]   jsonenc JSON encoding according to RFC7951, prefixes are module-names
+ * @param[in]   skip_mnt If set, do not proceed binding across mount-points
+ * @param[out]  xerr   Reason for failure, on the form <rpc-reply><rpc-error> or NULL,
+ *                     free with xml_free()
  * @retval      1      OK yang assignment made
  * @retval      0      Partial or no yang assigment made (at least one failed) and xerr set
  * @retval     -1      Error
  * @code
  *   cxobj *xerr = NULL;
- *   if (xml_bind_yang(h, x, YB_MODULE, yspec, &xerr) < 0)
+ *   int    ret;
+ *   if ((ret = xml_bind_yang(h, x, YB_MODULE, yspec, &xerr)) < 0)
  *     err;
+ *   if (ret == 0){
+ *     ...
+ *     xml_free(xerr);
+ *   }
  * @endcode
  * There are several functions in the API family
- * @see xml_bind_yang_rpc     for incoming rpc 
+ * @see xml_bind_yang_rpc     for incoming rpc
  * @see xml_bind_yang0        If the calling xml object should also be populated
  * @note For subs to anyxml nodes will not have spec set
  */
 int
-xml_bind_yang(clixon_handle h,
-              cxobj        *xt,
-              yang_bind     yb,
-              yang_stmt    *yspec,
-              cxobj       **xerr)
+xml_bind_yang_mnt(clixon_handle h,
+                  cxobj        *xt,
+                  yang_bind     yb,
+                  yang_stmt    *yspec,
+                  int           jsonenc,
+                  int           skip_mnt,
+                  cxobj       **xerr)
 {
     int    retval = -1;
     cxobj *xc;         /* xml child */
+    int    ix;
     int    ret;
 
     strip_body_objects(xt);
-    xc = NULL;     /* Apply on children */
-    while ((xc = xml_child_each(xt, xc, CX_ELMNT)) != NULL) {
-        if ((ret = xml_bind_yang0(h, xc, yb, yspec, xerr)) < 0)
+    if (jsonenc){
+        if ((ret = translate_jsonenc_xml(xt, yspec, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
+    }
+    ix = 0;
+    while ((xc = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+        if ((ret = xml_bind_yang0(h, xc, yb, yspec, jsonenc, skip_mnt, xerr)) < 0)
+            goto done;
+        if (ret == 0){
+            clixon_debug(CLIXON_DBG_YANG, "Bind failed: %s", xml_name(xc));
+            goto fail;
+        }
     }
     retval = 1;
  done:
@@ -416,6 +528,8 @@ xml_bind_yang(clixon_handle h,
  * @param[in]   yb     How to bind yang to XML top-level when parsing
  * @param[in]   yspec  Yang spec
  * @param[in]   xsibling
+ * @param[in]   jsonenc JSON encoding according to RFC7951, prefixes are module-names
+ * @param[in]   skip_mnt If set, do not proceed binding across mount-points
  * @param[out]  xerr   Reason for failure, or NULL
  * @retval      1      OK yang assignment made
  * @retval      0      Partial or no yang assigment made (at least one failed) and xerr set
@@ -427,11 +541,12 @@ xml_bind_yang0_opt(clixon_handle h,
                    yang_bind     yb,
                    yang_stmt    *yspec,
                    cxobj        *xsibling,
+                   int           jsonenc,
+                   int           skip_mnt,
                    cxobj       **xerr)
 {
     int        retval = -1;
     cxobj     *xc;           /* xml child */
-    int        ret;
     yang_stmt *yc0 = NULL;
     cxobj     *xc0 = NULL;
     cxobj     *xs;
@@ -440,15 +555,22 @@ xml_bind_yang0_opt(clixon_handle h,
     char      *name;
     yang_bind  ybc;
     char      *prefix;
-    yang_stmt *yspec1 = NULL;
+    int        ix;
+    int        ret;
 
+    if (jsonenc){
+        if ((ret = translate_jsonenc_xml(xt, yspec, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
     switch (yb){
     case YB_MODULE:
         if ((ret = populate_self_top(h, xt, yspec, xerr)) < 0)
             goto done;
         break;
     case YB_PARENT:
-        if ((ret = populate_self_parent(h, xt, xsibling, yspec, xerr)) < 0)
+        if ((ret = populate_self_parent(h, xt, xsibling, xerr)) < 0)
             goto done;
         break;
     default:
@@ -456,44 +578,25 @@ xml_bind_yang0_opt(clixon_handle h,
         goto done;
         break;
     }
-    if (ret == 0)
+    if (ret == 0){
+        clixon_debug(CLIXON_DBG_YANG, "Bind failed: %s", xml_name(xt));
         goto fail;
+    }
     else if (ret == 2)     /* ret=2 for anyxml from parent^ */
         goto ok;
     strip_body_objects(xt);
     ybc = YB_PARENT;
-    if (h && clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT")){
-        yspec1 = NULL;
-        if ((ret = xml_yang_mount_get(h, xt, NULL, NULL, &yspec1)) < 0) // XXX read här
+    if (h && clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT") &&
+        xml_schema_mount_point(xt)){
+        if ((ret = yang_schema_mount_yspec(h, xt, skip_mnt, &ybc, &yspec, xerr)) < 0)
             goto done;
         if (ret == 0)
-            yspec1 = yspec;
-        else{
-            if (yspec1)
-                ybc = YB_MODULE;
-            else if (h == NULL)
-                goto ok; /* treat as anydata */
-            else{
-                if ((ret = yang_schema_yanglib_parse_mount(h, xt)) < 0) // XXX malloc + freed här
-                    goto done;
-                if (ret == 0){ /* Special flag if mount-point but no yanglib */
-                    xml_flag_set(xt, XML_FLAG_ANYDATA);
-                    goto ok;
-                }
-                /* Try again */
-                if ((ret = xml_yang_mount_get(h, xt, NULL, NULL, &yspec1)) < 0)
-                    goto done;
-                if (yspec1)
-                    ybc = YB_MODULE;
-                else
-                    goto ok;
-            }
-        }
+            goto ok;
+        if (skip_mnt)
+            goto ok;
     }
-    else
-        yspec1 = yspec;
-    xc = NULL;     /* Apply on children */
-    while ((xc = xml_child_each(xt, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         /* It is xml2ns in populate_self_parent that needs improvement */
         /* cache previous + prefix */
         name = xml_name(xc);
@@ -501,15 +604,15 @@ xml_bind_yang0_opt(clixon_handle h,
         if (yc0 != NULL &&
             clicon_strcmp(name0, name) == 0 &&
             clicon_strcmp(prefix0, prefix) == 0){
-            if ((ret = xml_bind_yang0_opt(h, xc, ybc, yspec1, xc0, xerr)) < 0)
+            if ((ret = xml_bind_yang0_opt(h, xc, ybc, yspec, xc0, jsonenc, skip_mnt, xerr)) < 0)
                 goto done;
         }
         else if (xsibling &&
                  (xs = xml_find_type(xsibling, prefix, name, CX_ELMNT)) != NULL){
-            if ((ret = xml_bind_yang0_opt(h, xc, ybc, yspec1, xs, xerr)) < 0)
+            if ((ret = xml_bind_yang0_opt(h, xc, ybc, yspec, xs, jsonenc, skip_mnt, xerr)) < 0)
                 goto done;
         }
-        else if ((ret = xml_bind_yang0_opt(h, xc, ybc, yspec1, NULL, xerr)) < 0)
+        else if ((ret = xml_bind_yang0_opt(h, xc, ybc, yspec, NULL, jsonenc, skip_mnt, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -533,7 +636,9 @@ xml_bind_yang0_opt(clixon_handle h,
  * @param[in]   xt     XML tree node
  * @param[in]   yb     How to bind yang to XML top-level when parsing
  * @param[in]   yspec  Yang spec
- * @param[out]  xerr   Reason for failure, or NULL
+ * @param[in]   jsonenc JSON encoding according to RFC7951, prefixes are module-names
+ * @param[in]   skip_mnt If set, do not proceed binding across mount-points
+ * @param[out]  xerr   Reason for failure, or NULL (call xml_free() after use)
  * @retval      1      OK yang assignment made
  * @retval      0      Partial or no yang assigment made (at least one failed) and xerr set
  * @retval     -1      Error
@@ -545,19 +650,28 @@ xml_bind_yang0(clixon_handle h,
                cxobj        *xt,
                yang_bind     yb,
                yang_stmt    *yspec,
+               int           jsonenc,
+               int           skip_mnt,
                cxobj       **xerr)
 {
     int        retval = -1;
     cxobj     *xc;           /* xml child */
+    int        ix;
     int        ret;
 
+    if (jsonenc){
+        if ((ret = translate_jsonenc_xml(xt, yspec, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+    }
     switch (yb){
     case YB_MODULE:
         if ((ret = populate_self_top(h, xt, yspec, xerr)) < 0)
             goto done;
         break;
     case YB_PARENT:
-        if ((ret = populate_self_parent(h, xt, NULL, yspec, xerr)) < 0)
+        if ((ret = populate_self_parent(h, xt, NULL, xerr)) < 0)
             goto done;
         break;
     case YB_NONE:
@@ -568,14 +682,27 @@ xml_bind_yang0(clixon_handle h,
         goto done;
         break;
     }
-    if (ret == 0)
+    if (ret == 0){
+        clixon_debug(CLIXON_DBG_YANG, "Bind failed: %s", xml_name(xt));
         goto fail;
+    }
     else if (ret == 2)     /* ret=2 for anyxml from parent^ */
         goto ok;
     strip_body_objects(xt);
-    xc = NULL;     /* Apply on children */
-    while ((xc = xml_child_each(xt, xc, CX_ELMNT)) != NULL) {
-        if ((ret = xml_bind_yang0_opt(h, xc, YB_PARENT, yspec, NULL, xerr)) < 0)
+    if (h && clicon_option_bool(h, "CLICON_YANG_SCHEMA_MOUNT")&&
+        xml_schema_mount_point(xt)){
+        if ((ret = yang_schema_mount_yspec(h, xt, skip_mnt,
+                                           NULL, // &ybc,
+                                           &yspec, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto ok;
+        if (skip_mnt)
+            goto ok;
+    }
+    ix = 0;
+    while ((xc = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+        if ((ret = xml_bind_yang0_opt(h, xc, YB_PARENT, yspec, NULL, jsonenc, skip_mnt, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -592,8 +719,8 @@ xml_bind_yang0(clixon_handle h,
 /*! RPC-specific
  *
  * @param[in]   h      Clixon handle
- * @param[in]   xn     XML action node
- * @param[in]   yspec  Yang spec
+ * @param[in]   x      XML rpc node on the form <myrpc><myarg1>
+ * @param[in]   yrpc   Yang spec of rpc, eg myrpc
  * @param[out]  xerr   Reason for failure, or NULL
  * @retval      1      OK yang assignment made
  * @retval      0      Partial or no yang assigment made (at least one failed) and xerr set
@@ -635,7 +762,7 @@ xml_bind_yang_rpc_rpc(clixon_handle h,
          * recursive population to work. Therefore, assign input yang
          * to rpc level although not 100% intuitive */
         xml_spec_set(x, yi);
-        if ((ret = xml_bind_yang(h, x, YB_PARENT, NULL, xerr)) < 0)
+        if ((ret = xml_bind_yang(h, x, YB_PARENT, NULL, 0, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -671,11 +798,11 @@ xml_bind_yang_rpc_action(clixon_handle h,
                          cxobj       **xerr)
 {
     int        retval = -1;
-    int        ret;
     cxobj     *xi;
     yang_stmt *yi;;
+    int        ret;
 
-    if ((ret = xml_bind_yang(h, xn, YB_MODULE, yspec, xerr)) < 0)
+    if ((ret = xml_bind_yang(h, xn, YB_MODULE, yspec, 0, xerr)) < 0)
         goto done;
     if (ret == 0)
         goto fail;
@@ -692,23 +819,86 @@ xml_bind_yang_rpc_action(clixon_handle h,
     goto done;
 }
 
-/*! Find yang spec association of XML node for incoming RPC starting with <rpc>
+/*! Find yang spec association of XML node for incoming RPC starting with method
  *
  * Incoming RPC has an "input" structure that is not taken care of by xml_bind_yang
- * @param[in]   h      Clixon handle
- * @param[in]   xrpc   XML rpc node
+ * @param[in]   xrpc   XML rpc node on the form: <myrpc><myarg1>
  * @param[in]   yspec  Yang spec
  * @param[out]  xerr   Reason for failure, or NULL
  * @retval      1      OK yang assignment made
  * @retval      0      Partial or no yang assigment made (at least one failed) and xerr set
  * @retval     -1      Error
- * The 
  * @code
  *   if ((ret = xml_bind_yang_rpc(h, x, NULL, &xerr)) < 0)
  *      err;
  * @endcode
  * @see xml_bind_yang  For other generic cases
- * @see xml_bind_yang_rpc_reply 
+ * @see xml_bind_yang_rpc_reply
+ */
+int
+xml_bind_yang_rpc_method(clixon_handle h,
+                         cxobj        *x,
+                         yang_stmt    *yspec,
+                         cxobj       **xerr)
+{
+    int        retval = -1;
+    yang_stmt *yrpc;    /* yang node */
+    yang_stmt *ymod=NULL; /* yang module */
+    char      *rpcname; /* RPC name */
+    int        ret;
+
+    rpcname = xml_name(x);
+    if ((ret = xml_rpc_isaction(x)) < 0)
+        goto done;
+    if (ret == 1){
+        if ((ret = xml_bind_yang_rpc_action(h, x, yspec, xerr)) < 0)
+            goto done;
+        if (ret == 0)
+            goto fail;
+        goto ok;
+    } /* if not action fall through */
+    if (ys_module_by_xml(yspec, x, &ymod) < 0)
+        goto done;
+    if (ymod == NULL){
+        if (xerr &&
+            netconf_unknown_element_xml(xerr, "application", rpcname, "Unrecognized RPC (wrong namespace?)") < 0)
+            goto done;
+        goto fail;
+    }
+    if ((yrpc = yang_find(ymod, Y_RPC, rpcname)) == NULL){
+        if (xerr &&
+            netconf_unknown_element_xml(xerr, "application", rpcname, "Unrecognized RPC") < 0)
+            goto done;
+        goto fail;
+    }
+    if ((ret = xml_bind_yang_rpc_rpc(h, x, yrpc, rpcname, xerr)) < 0)
+        goto done;
+    if (ret == 0)
+        goto fail;
+ ok:
+    retval = 1;
+ done:
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Find yang spec association of XML node for incoming RPC starting with <rpc>
+ *
+ * Incoming RPC has an "input" structure that is not taken care of by xml_bind_yang
+ * @param[in]   xrpc   XML rpc node on the form: <rpc><myrpc><myarg1>
+ * @param[in]   yspec  Yang spec
+ * @param[out]  xerr   Reason for failure, or NULL
+ * @retval      1      OK yang assignment made
+ * @retval      0      Partial or no yang assigment made (at least one failed) and xerr set
+ * @retval     -1      Error
+ * @code
+ *   if ((ret = xml_bind_yang_rpc(h, x, NULL, &xerr)) < 0)
+ *      err;
+ * @endcode
+ * @see xml_bind_yang  For other generic cases
+ * @see xml_bind_yang_rpc_reply
  */
 int
 xml_bind_yang_rpc(clixon_handle h,
@@ -717,14 +907,13 @@ xml_bind_yang_rpc(clixon_handle h,
                   cxobj       **xerr)
 {
     int        retval = -1;
-    yang_stmt *yrpc = NULL;    /* yang node */
-    yang_stmt *ymod=NULL; /* yang module */
     cxobj     *x;
-    int        ret;
     char      *opname;  /* top-level netconf operation */
-    char      *rpcname; /* RPC name */
     char      *name;
     cxobj     *xc;
+    int        ix;
+    int        ixc;
+    int        ret;
 
     opname = xml_name(xrpc);
     if ((strcmp(opname, "hello")) == 0){
@@ -734,14 +923,14 @@ xml_bind_yang_rpc(clixon_handle h,
          * Actually, there are no error replies to hello messages according to any RFC, so
          * rpc error reply here is non-standard, but may be useful.
          */
-        x = NULL;
-        while ((x = xml_child_each(xrpc, x, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((x = xml_child_iter(xrpc, &ix, CX_ELMNT)) != NULL) {
             name = xml_name(x);
             if (strcmp(name, "session-id") == 0)
                 continue;
             else if (strcmp(name, "capabilities") == 0){
-                xc = NULL;
-                while ((xc = xml_child_each(x, xc, CX_ELMNT)) != NULL) {
+                ixc = 0;
+                while ((xc = xml_child_iter(x, &ixc, CX_ELMNT)) != NULL) {
                     if (strcmp(xml_name(xc), "capability") != 0){
                         if (xerr &&
                             netconf_unknown_element_xml(xerr, "protocol", xml_name(xc),
@@ -782,33 +971,9 @@ xml_bind_yang_rpc(clixon_handle h,
             goto fail;
         }
     }
-    x = NULL;
-    while ((x = xml_child_each(xrpc, x, CX_ELMNT)) != NULL) {
-        rpcname = xml_name(x);
-        if ((ret = xml_rpc_isaction(x)) < 0)
-            goto done;
-        if (ret == 1){
-            if ((ret = xml_bind_yang_rpc_action(h, x, yspec, xerr)) < 0)
-                goto done;
-            if (ret == 0)
-                goto fail;
-            goto ok;
-        } /* if not action fall through */
-        if (ys_module_by_xml(yspec, x, &ymod) < 0)
-            goto done;
-        if (ymod == NULL){
-            if (xerr &&
-                netconf_unknown_element_xml(xerr, "application", rpcname, "Unrecognized RPC (wrong namespace?)") < 0)
-                goto done;
-            goto fail;
-        }
-        if ((yrpc = yang_find(ymod, Y_RPC, rpcname)) == NULL){
-            if (xerr &&
-                netconf_unknown_element_xml(xerr, "application", rpcname, "Unrecognized RPC") < 0)
-                goto done;
-            goto fail;
-        }
-        if ((ret = xml_bind_yang_rpc_rpc(h, x, yrpc, rpcname, xerr)) < 0)
+    ix = 0;
+    while ((x = xml_child_iter(xrpc, &ix, CX_ELMNT)) != NULL) {
+        if ((ret = xml_bind_yang_rpc_method(h, x, yspec, xerr)) < 0)
             goto done;
         if (ret == 0)
             goto fail;
@@ -823,7 +988,7 @@ xml_bind_yang_rpc(clixon_handle h,
 }
 
 /*! Find yang spec association of XML node for outgoing RPC starting with <rpc-reply>
- * 
+ *
  * Outgoing RPC has an "output" structure that is not taken care of by xml_bind_yang
  * @param[in]   h      Clixon handle (sometimes NULL)
  * @param[in]   xrpc   XML rpc node
@@ -843,7 +1008,7 @@ xml_bind_yang_rpc(clixon_handle h,
 int
 xml_bind_yang_rpc_reply(clixon_handle h,
                         cxobj        *xrpc,
-                        char         *name,
+                        const char   *name,
                         yang_stmt    *yspec,
                         cxobj       **xerr)
 {
@@ -852,11 +1017,12 @@ xml_bind_yang_rpc_reply(clixon_handle h,
     yang_stmt *ymod=NULL;      /* yang module */
     yang_stmt *yo = NULL;      /* output */
     cxobj     *x;
-    int        ret;
     cxobj     *xerr1 = NULL;
     char      *opname;
     cbuf      *cberr = NULL;
     cxobj     *xc;
+    int        ix;
+    int        ret;
 
     opname = xml_name(xrpc);
     if (strcmp(opname, "rpc-reply")){
@@ -869,8 +1035,8 @@ xml_bind_yang_rpc_reply(clixon_handle h,
             goto done;
         goto fail;
     }
-    x = NULL;
-    while ((x = xml_child_each(xrpc, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xrpc, &ix, CX_ELMNT)) != NULL) {
         if (ys_module_by_xml(yspec, x, &ymod) < 0)
             goto done;
         if (ymod == NULL)
@@ -895,7 +1061,7 @@ xml_bind_yang_rpc_reply(clixon_handle h,
             goto ok;
         }
         /* Use a temporary xml error tree since it is stringified in the original error on error */
-        if ((ret = xml_bind_yang(h, xrpc, YB_PARENT, NULL, &xerr1)) < 0)
+        if ((ret = xml_bind_yang(h, xrpc, YB_PARENT, NULL, 0, &xerr1)) < 0)
             goto done;
         if (ret == 0){
             if ((cberr = cbuf_new()) == NULL){
@@ -923,12 +1089,12 @@ xml_bind_yang_rpc_reply(clixon_handle h,
     goto done;
 }
 
-/*! Special case explicit binding 
+/*! Special case explicit binding
  */
 int
-xml_bind_special(cxobj     *xd,
-                 yang_stmt *yspec,
-                 char      *schema_nodeid)
+xml_bind_special(cxobj      *xd,
+                 yang_stmt  *yspec,
+                 const char *schema_nodeid)
 {
     int        retval = -1;
     yang_stmt *yd;

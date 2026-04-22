@@ -181,8 +181,9 @@ stream_add(clixon_handle   h,
 /*! Delete complete notification event stream list (not just single stream)
  *
  * @param[in] h     Clixon handle
- * @param[in] force Force deletion of 
- * @retval     0    OK
+ * @param[in] force Also free ss
+ * @retval    0     OK
+ * @retval   -1     Error
  */
 int
 stream_delete_all(clixon_handle h,
@@ -353,8 +354,8 @@ stream_timer_setup(int   fd,
  */
 struct stream_subscription *
 stream_ss_add(clixon_handle     h,
-              char             *stream,
-              char             *xpath,
+              const char       *stream,
+              const char       *xpath,
               struct timeval   *starttime,
               struct timeval   *stoptime,
               stream_fn_t       fn,
@@ -395,20 +396,20 @@ stream_ss_add(clixon_handle     h,
     return NULL;
 }
 
-/*! Delete event stream subscription to a stream given a callback and arg
+/*! Delete event stream subscription
  *
  * @param[in]  h      Clixon handle
- * @param[in]  stream Name of stream or NULL for all streams
- * @param[in]  fn     Callback when event occurs
- * @param[in]  arg    Argument to use with callback. Also handle when deleting
+ * @param[in]  es     Event stream
+ * @param[in]  ss     Stream subscription
+ * @param[in]  force  1: free ss
  * @retval     0      OK
  * @retval    -1      Error
  */
 int
-stream_ss_rm(clixon_handle                h,
-             event_stream_t              *es,
-             struct stream_subscription  *ss,
-             int                          force)
+stream_ss_rm(clixon_handle               h,
+             event_stream_t             *es,
+             struct stream_subscription *ss,
+             int                         force)
 {
     clixon_debug(CLIXON_DBG_STREAM, "");
     DELQ(ss, es->es_subscription, struct stream_subscription *);
@@ -423,6 +424,35 @@ stream_ss_rm(clixon_handle                h,
     }
     clixon_debug(CLIXON_DBG_STREAM, "retval: 0");
     return 0;
+}
+
+/*! Delete all event stream subscriptions to a stream given a name of a stream
+ *
+ * @param[in]  h      Clixon handle
+ * @param[in]  stream Name of stream
+ * @retval     0      OK
+ * @retval    -1      Error
+ */
+int
+stream_ss_rm_all(clixon_handle h,
+                 const char   *stream)
+{
+    int                        retval = -1;
+    event_stream_t             *es;
+
+    if (stream == NULL)
+        goto done;
+    if ((es = stream_find(h, stream)) == NULL)
+        goto done;
+    /* Don't iterate over queue, because removing element move pointer to a next
+     * element
+     */
+    while (es->es_subscription) {
+        stream_ss_rm(h, es, es->es_subscription, 1 /* force */);
+    }
+    retval = 0;
+  done:
+    return retval;
 }
 
 /*! Find stream callback given callback function and its (unique) argument
@@ -490,10 +520,10 @@ stream_ss_delete_all(clixon_handle     h,
  * @see stream_ss_delete_all (merge with this?)
  */
 int
-stream_ss_delete(clixon_handle     h,
-                 char             *name,
-                 stream_fn_t       fn,
-                 void             *arg)
+stream_ss_delete(clixon_handle h,
+                 const char   *name,
+                 stream_fn_t   fn,
+                 void         *arg)
 {
     int                          retval = -1;
     event_stream_t              *es;
@@ -576,7 +606,7 @@ stream_notify1(clixon_handle   h,
  */
 int
 stream_notify(clixon_handle h,
-              char         *stream,
+              const char   *stream,
               const char   *event, ...)
 {
     int             retval = -1;
@@ -654,7 +684,7 @@ stream_notify(clixon_handle h,
  */
 int
 stream_notify_xml(clixon_handle h,
-                  char         *stream,
+                  const char   *stream,
                   cxobj        *xml)
 {
     int        retval = -1;
@@ -712,7 +742,6 @@ stream_notify_xml(clixon_handle h,
         free(str);
     return retval;
 }
-
 
 /*! Replay a stream by sending notification messages
  *
@@ -921,8 +950,8 @@ struct curlbuf{
  */
 static size_t
 curl_get_cb(void  *ptr,
-            size_t size, 
-            size_t nmemb, 
+            size_t size,
+            size_t nmemb,
             void  *userdata)
 {
     struct curlbuf *buf = (struct curlbuf *)userdata;
@@ -1077,7 +1106,7 @@ stream_publish(clixon_handle h,
  done:
     return retval;
 #else
-    clixon_log(h, LOG_WARNING, "%s called but CLIXON_PUBLISH_STREAMS not enabled (enable with configure --enable-publish)", __FUNCTION__);
+    clixon_log(h, LOG_WARNING, "%s called but CLIXON_PUBLISH_STREAMS not enabled (enable with configure --enable-publish)", __func__);
     clixon_log_init(h, "xpath", LOG_WARNING, CLIXON_LOG_STDERR);
     return 0;
 #endif

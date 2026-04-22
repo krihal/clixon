@@ -104,7 +104,6 @@ mibyang_leaf_register(clixon_handle h,
     int                           retval = -1;
     netsnmp_handler_registration *nhreg = NULL;
     netsnmp_mib_handler          *handler;
-    int                           ret;
     char                         *modes_str = NULL;
     char                         *default_str = NULL;
     oid                           oid1[MAX_OID_LEN] = {0,};
@@ -113,6 +112,7 @@ mibyang_leaf_register(clixon_handle h,
     char                         *name;
     clixon_snmp_handle           *sh;
     cbuf                         *cboid = NULL;
+    int                           ret;
 
     if ((cboid = cbuf_new()) == NULL){
         clixon_err(OE_UNIX, errno, "cbuf_new");
@@ -227,7 +227,6 @@ mibyang_table_register(clixon_handle h,
     int                              retval = -1;
     netsnmp_handler_registration    *nhreg;
     clixon_snmp_handle              *sh;
-    int                              ret;
     netsnmp_mib_handler             *handler;
     netsnmp_table_registration_info *table_info = NULL;
     cvec                            *cvk = NULL; /* vector of index keys */
@@ -238,6 +237,7 @@ mibyang_table_register(clixon_handle h,
     yang_stmt                       *ys;
     char                            *name;
     int                              inext;
+    int                              ret;
 
     if ((ys = yang_parent_get(ylist)) == NULL ||
         yang_keyword_get(ys) != Y_CONTAINER){
@@ -417,8 +417,8 @@ mibyang_augment_register(clixon_handle h,
     size_t     oid1len = MAX_OID_LEN;
     oid        oid2[MAX_OID_LEN] = {0,};
     size_t     oid2len = MAX_OID_LEN;
-    int        ret;
     char      *ri;
+    int        ret;
 
     if ((ret = yangext_oid_get(yaug, oid2, &oid2len, &oidstr)) < 0)
         goto done;
@@ -475,9 +475,11 @@ mibyang_table_poll(clixon_handle h,
     cvec      *cvk_name;
     cvec      *cvk_val = NULL; /* vector of index keys: original index */
     yang_stmt *ys;
-    int        ret;
+    int        ixrow;
+    int        ixcol;
     oid        oidk[MAX_OID_LEN] = {0,};
     size_t     oidklen = MAX_OID_LEN;
+    int        ret;
 
     clixon_debug(CLIXON_DBG_SNMP, "");
     if ((ys = yang_parent_get(ylist)) == NULL ||
@@ -501,14 +503,14 @@ mibyang_table_poll(clixon_handle h,
             clixon_err(OE_YANG, 0, "No keys");
             goto done;
         }
-        xrow = NULL;
-        while ((xrow = xml_child_each(xtable, xrow, CX_ELMNT)) != NULL) {
+        ixrow = 0;
+        while ((xrow = xml_child_iter(xtable, &ixrow, CX_ELMNT)) != NULL) {
             if ((ret = snmp_xmlkey2val_oid(xrow, cvk_name, &cvk_val, oidk, &oidklen)) < 0)
                 goto done;
             if (ret == 0)
                 continue; /* skip row, not all indexes */
-            xcol = NULL;
-            while ((xcol = xml_child_each(xrow, xcol, CX_ELMNT)) != NULL) {
+            ixcol = 0;
+            while ((xcol = xml_child_iter(xrow, &ixcol, CX_ELMNT)) != NULL) {
                 if ((y = xml_spec(xcol)) == NULL)
                     continue;
                 if (mibyang_leaf_register(h, y, cvk_val, oidk, oidklen) < 0)
@@ -557,9 +559,9 @@ mibyang_traverse(clixon_handle h,
     int        retval = -1;
     yang_stmt *ys = NULL;
     yang_stmt *yp;
-    int        ret;
     int        inext;
     static oid zero_oid = 0;
+    int        ret;
 
     clixon_debug(CLIXON_DBG_SNMP, "%s", yang_argument_get(yn));
     switch(yang_keyword_get(yn)){
@@ -620,6 +622,7 @@ clixon_snmp_traverse_mibyangs(clixon_handle h)
     cxobj     *x;
     yang_stmt *yspec;
     yang_stmt *ymod;
+    int        ix;
 
     if ((yspec = clicon_dbspec_yang(h)) == NULL){
         clixon_err(OE_FATAL, 0, "No DB_SPEC");
@@ -628,8 +631,8 @@ clixon_snmp_traverse_mibyangs(clixon_handle h)
     /* Loop over clixon configuration file to find all CLICON_SNMP_MIB, and
      * then loop over all those MIBs to register OIDs with netsnmp
      */
-    x = NULL;
-    while ((x = xml_child_each(clicon_conf_xml(h), x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(clicon_conf_xml(h), &ix, CX_ELMNT)) != NULL) {
         if (strcmp(xml_name(x), "CLICON_SNMP_MIB") != 0)
             continue;
         if ((modname = xml_body(x)) == NULL)

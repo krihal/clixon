@@ -81,23 +81,6 @@
 #include "clixon_xml_io.h"
 #include "clixon_xml_map.h"
 
-/* Local types 
- */
-/* Merge code needs a two-phase pass where objects subject to merge are first checked for,
- * the actually inserted.
- * This is to mitigate a search problem where objects inserted are among the ones checked for
- */
-typedef struct  {
-    cxobj     *mt_x0c;
-    cxobj     *mt_x1c;
-    yang_stmt *mt_yc;
-} merge_twophase;
-
-/* Forward declaration */
-static int xml_diff1(cxobj *x0, cxobj *x1, cxobj ***x0vec, int *x0veclen,
-                     cxobj ***x1vec, int *x1veclen,
-                     cxobj ***changed_x0, cxobj ***changed_x1, int *changedlen);
-
 /*! Is attribute and is either of form xmlns="", or xmlns:x="" */
 int
 isxmlns(cxobj *x)
@@ -150,8 +133,9 @@ xml2cvec(cxobj      *xt,
     cg_var           *ycv;
     char             *body;
     char             *reason = NULL;
-    int               ret;
     char             *name;
+    int               ix;
+    int               ret;
 
     xc = NULL;
     /* Tried to allocate whole cvv here, but some cg_vars may be invalid */
@@ -159,9 +143,9 @@ xml2cvec(cxobj      *xt,
         clixon_err(OE_UNIX, errno, "cvec_new");
         goto err;
     }
-    xc = NULL;
     /* Go through all children of the xml tree */
-    while ((xc = xml_child_each(xt, xc, CX_ELMNT)) != NULL){
+    ix = 0;
+    while ((xc = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         name = xml_name(xc);
         if ((ys = yang_find_datanode(yt, name)) == NULL){
             clixon_debug(CLIXON_DBG_ALWAYS, "yang sanity problem: %s in xml but not present in yang under %s",
@@ -236,10 +220,10 @@ xml2cvec(cxobj      *xt,
  * @see cvec2xml   This does more but has an internal xml2cvec translation
 */
 int
-cvec2xml_1(cvec   *cvv,
-           char   *toptag,
-           cxobj  *xp,
-           cxobj **xt0)
+cvec2xml_1(cvec       *cvv,
+           const char *toptag,
+           cxobj      *xp,
+           cxobj     **xt0)
 {
     int               retval = -1;
     cxobj            *xt = NULL;
@@ -266,6 +250,7 @@ cvec2xml_1(cvec   *cvv,
             goto err;
         xml_parent_set(xn, xt);
         xml_child_i_set(xt, i++, xn);
+        xml_child_nr_set(xt, i);
         if ((xb = xml_new("body", xn, CX_BODY)) == NULL) /* this leaks */
             goto err;
         val = cv2str_dup(cv);
@@ -278,386 +263,6 @@ cvec2xml_1(cvec   *cvv,
  err:
     if (xt)
         xml_free(xt);
-    return retval;
-}
-
-/*! Handle order-by user(leaf)list for xml_diff
- *
- * Loop over sublists started by x0c and x1c respectively until end or yang is no longer yc
- * Just mark all nodes from x0c to end as DEL and all nodes from x1c as ADD
- * @param[in]  x0    First XML tree
- * @param[in]  x1    Second XML tree
- * @param[in]  x0c   Start of sublist in first XML tree
- * @param[in]  x1c   Start of sublist in second XML tree
- * @param[in]  yc    Yang of ordered-by user (leaf)list
- * @retval     0     Ok
- * @retval    -1     rror
- */
-static int
-xml_diff_ordered_by_user(cxobj     *x0,
-                         cxobj     *x1,
-                         cxobj     *x0c,
-                         cxobj     *x1c,
-                         yang_stmt *yc)
-{
-    int    retval = -1;
-    cxobj *xi;
-    cxobj *xj;
-
-    /* Simpler algoithm: Just delete whole old list and add new list if ANY changes */
-    xi = x0c;
-    do {
-        xml_flag_set(xi, XML_FLAG_DEL);
-    } while ((xi = xml_child_each(x0, xi, CX_ELMNT)) != NULL &&
-           xml_spec(xi) == yc);
-    xj = x1c;
-    do {
-        xml_flag_set(xj, XML_FLAG_ADD);
-    } while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
-             xml_spec(xj) == yc);
-    retval = 0;
-    // done:
-    return retval;
-}
-
-/*! Recursive help function to compute differences between two xml trees
- *
- * @param[in]  x0         First XML tree
- * @param[in]  x1         Second XML tree
- * @param[out] x0vec      Pointervector to XML nodes existing in only first tree
- * @param[out] x0veclen   Length of first vector
- * @param[out] x1vec      Pointervector to XML nodes existing in only second tree
- * @param[out] x1veclen   Length of x1vec vector
- * @param[out] changed_x0 Pointervector to XML nodes changed orig value
- * @param[out] changed_x1 Pointervector to XML nodes changed wanted value
- * @param[out] changedlen Length of changed vector
- * @retval     0          Ok
- * @retval    -1          Error
- * Algorithm to compare two sorted lists A, B:
- *   A 0 1 2 3 5 6
- *   B 0 2 4 5 6
- * Let (a, b) be first elements of (A, B) respectively(*)
- *   a = b :  EITHER leafs: a!=b : add a in changed_x0, b in changed_x1,
- *            OR: Set (A,B) to children of (a,b) and call algorithm recursively
- *         , get next (a,b)
- *   a < b : add a in x0, get next a 
- *   a > b : add b in x1, get next b
- * (*) "comparing" a&b here is made by xml_cmp() which judges equality from a structural
- *     perspective, ie both have the same yang spec, if they are lists, they have the
- *     the same keys. NOT that the values are equal!
- * @see xml_diff2cbuf, clixon_text_diff2cbuf  for +/- diff for XML and TEXT formats
- * @see text_diff2cbuf for curly
- * @see xml_tree_equal Equal or not
- * @note reordering in ordered-by user is NOT supported
- */
-static int
-xml_diff1(cxobj     *x0,
-          cxobj     *x1,
-          cxobj   ***x0vec,
-          int       *x0veclen,
-          cxobj   ***x1vec,
-          int       *x1veclen,
-          cxobj   ***changed_x0,
-          cxobj   ***changed_x1,
-          int       *changedlen)
-{
-    int        retval = -1;
-    cxobj     *x0c = NULL; /* x0 child */
-    cxobj     *x1c = NULL; /* x1 child */
-    yang_stmt *y0c;
-    yang_stmt *y1c;
-    char      *b0;
-    char      *b1;
-    int        eq;
-    cxobj     *xi;
-    cxobj     *xj;
-    int        extflag;
-
-    /* Traverse x0 and x1 in lock-step */
-    x0c = x1c = NULL;
-    x0c = xml_child_each(x0, x0c, CX_ELMNT);
-    x1c = xml_child_each(x1, x1c, CX_ELMNT);
-    for (;;){
-        if (x0c == NULL && x1c == NULL)
-            goto ok;
-        y0c = NULL;
-        y1c = NULL;
-        /* If cl:ignore-compare extension, return equal */
-        if (x0c && (y0c = xml_spec(x0c)) != NULL){
-            if (yang_extension_value(y0c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
-                goto done;
-            if (extflag){ /* skip */
-                if (x1c) {
-                    x0c = xml_child_each(x0, x0c, CX_ELMNT);
-                    continue;
-                }
-                else
-                    goto ok;
-            }
-        }
-        if (x1c && (y1c = xml_spec(x1c)) != NULL){
-            if (yang_extension_value(y1c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
-                goto done;
-            if (extflag){ /* skip */
-                if (x1c) {
-                    x1c = xml_child_each(x1, x1c, CX_ELMNT);
-                    continue;
-                }
-                else
-                    goto ok;
-            }
-        }
-        if (x0c == NULL){
-            if (cxvec_append(x1c, x1vec, x1veclen) < 0)
-                goto done;
-            x1c = xml_child_each(x1, x1c, CX_ELMNT);
-            continue;
-        }
-        else if (x1c == NULL){
-            if (cxvec_append(x0c, x0vec, x0veclen) < 0)
-                goto done;
-            x0c = xml_child_each(x0, x0c, CX_ELMNT);
-            continue;
-        }
-        /* Both x0c and x1c exists, check if they are yang-equal. */
-        eq = xml_cmp(x0c, x1c, 0, 0, NULL);
-        /* override ordered-by user with special look-ahead checks */
-        if (eq && y0c && y1c && y0c == y1c && yang_find(y0c, Y_ORDERED_BY, "user")){
-            if (xml_diff_ordered_by_user(x0, x1, x0c, x1c, y0c) < 0)
-                goto done;
-            /* Add all in x0 marked as DELETE in x0vec 
-             * Flags can remain: XXX should apply to all
-             */
-            xi = x0c;
-            do {
-                if (xml_flag(xi, XML_FLAG_DEL)){
-                    if (cxvec_append(xi, x0vec, x0veclen) < 0)
-                        goto done;
-                }
-            }
-            while ((xi = xml_child_each(x0, xi, CX_ELMNT)) != NULL &&
-                   xml_spec(xi) == y0c);
-            x0c = xi;
-
-            /* Add all in x1 marked as ADD in x1vec */
-            xj = x1c;
-            do {
-                if (xml_flag(xj, XML_FLAG_ADD))
-                    if (cxvec_append(xj, x1vec, x1veclen) < 0)
-                        goto done;
-            }
-            while ((xj = xml_child_each(x1, xj, CX_ELMNT)) != NULL &&
-                   xml_spec(xj) == y1c);
-            x1c = xj;
-            continue;
-        }
-        else if (eq < 0){
-            if (cxvec_append(x0c, x0vec, x0veclen) < 0)
-                goto done;
-            x0c = xml_child_each(x0, x0c, CX_ELMNT);
-            continue;
-        }
-        else if (eq > 0){
-            if (cxvec_append(x1c, x1vec, x1veclen) < 0)
-                goto done;
-            x1c = xml_child_each(x1, x1c, CX_ELMNT);
-            continue;
-        }
-        else{ /* equal */
-            /* xml-spec NULL could happen with anydata children for example,
-             * if so, continute compare children but without yang
-             */
-            if (y0c && y1c && y0c != y1c){ /* choice */
-                if (cxvec_append(x0c, x0vec, x0veclen) < 0)
-                    goto done;
-                if (cxvec_append(x1c, x1vec, x1veclen) < 0)
-                    goto done;
-            }
-            else if (y0c && yang_keyword_get(y0c) == Y_LEAF){
-                /* if x0c and x1c are leafs w bodies, then they may be changed */
-                b0 = xml_body(x0c);
-                b1 = xml_body(x1c);
-                if (b0 == NULL && b1 == NULL)
-                    ;
-                else if (b0 == NULL || b1 == NULL
-                         || strcmp(b0, b1) != 0
-                         ){
-                    if (cxvec_append(x0c, changed_x0, changedlen) < 0)
-                        goto done;
-                    (*changedlen)--; /* append two vectors */
-                    if (cxvec_append(x1c, changed_x1, changedlen) < 0)
-                        goto done;
-                }
-            }
-            else if (xml_diff1(x0c, x1c,
-                               x0vec, x0veclen,
-                               x1vec, x1veclen,
-                               changed_x0, changed_x1, changedlen)< 0)
-                goto done;
-        }
-        x0c = xml_child_each(x0, x0c, CX_ELMNT);
-        x1c = xml_child_each(x1, x1c, CX_ELMNT);
-    }
- ok:
-    retval = 0;
- done:
-    return retval;
-}
-
-/*! Compute differences between two xml trees
- *
- * @param[in]  x0         First XML tree
- * @param[in]  x1         Second XML tree
- * @param[out] first      Pointervector to XML nodes existing in only first tree
- * @param[out] firstlen   Length of first vector
- * @param[out] second     Pointervector to XML nodes existing in only second tree
- * @param[out] secondlen  Length of second vector
- * @param[out] changed_x0 Pointervector to XML nodes changed orig value
- * @param[out] changed_x1 Pointervector to XML nodes changed wanted value
- * @param[out] changedlen Length of changed vector
- * @retval     0          OK
- * @retval    -1          Error
- * All xml vectors should be freed after use.
- * @see xml_tree_equal  same algorithm but do not bother with what has changed
- * @see clixon_xml_diff_print  same algorithm but print in +/- diff format
- */
-int
-xml_diff(cxobj     *x0,
-         cxobj     *x1,
-         cxobj   ***first,
-         int       *firstlen,
-         cxobj   ***second,
-         int       *secondlen,
-         cxobj   ***changed_x0,
-         cxobj   ***changed_x1,
-         int       *changedlen)
-{
-    int retval = -1;
-
-    *firstlen = 0;
-    *secondlen = 0;
-    *changedlen = 0;
-    if (x0 == NULL && x1 == NULL)
-        return 0;
-    if (x1 == NULL){
-        if (cxvec_append(x0, first, firstlen) < 0)
-            goto done;
-        goto ok;
-    }
-    if (x0 == NULL){
-        if (cxvec_append(x0, second, secondlen) < 0)
-            goto done;
-        goto ok;
-    }
-    if (xml_diff1(x0, x1,
-                  first, firstlen,
-                  second, secondlen,
-                  changed_x0, changed_x1, changedlen) < 0)
-        goto done;
- ok:
-    retval = 0;
- done:
-    return retval;
-}
-
-/*! Compute if two XML trees are equal or not
- *
- * @param[in]  x0   First XML tree
- * @param[in]  x1   Second XML tree
- * @retval     1    Not equal
- * @retval     0    Equal
- * @see xml_diff which returns diff sets
- * @see xml_diff2cbuf   Diff buffer in XML
- * @see text_diff2cbuf  Diff buffer in curly
- */
-int
-xml_tree_equal(cxobj *x0,
-               cxobj *x1)
-{
-    int        retval = 1; /* Not equal */
-    int        eq;
-    yang_stmt *y0c;
-    yang_stmt *y1c;
-    char      *b0;
-    char      *b1;
-    cxobj     *x0c; /* x0 child */
-    cxobj     *x1c; /* x1 child */
-    int        extflag = 0;
-
-    /* Traverse x0 and x1 in lock-step */
-    x0c = x1c = NULL;
-    x0c = xml_child_each(x0, x0c, CX_ELMNT);
-    x1c = xml_child_each(x1, x1c, CX_ELMNT);
-    for (;;){
-        if (x0c == NULL && x1c == NULL)
-            goto ok;
-        y0c = NULL;
-        y1c = NULL;
-        /* If cl:ignore-compare extension, return equal */
-        if (x0c && (y0c = xml_spec(x0c)) != NULL){
-            if (yang_extension_value(y0c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
-                goto done;
-            if (extflag){ /* skip */
-                if (x1c) {
-                    x0c = xml_child_each(x0, x0c, CX_ELMNT);
-                    continue;
-                }
-                else
-                    goto ok;
-            }
-        }
-        if (x1c && (y1c = xml_spec(x1c)) != NULL){
-            if (yang_extension_value(y1c, "ignore-compare", CLIXON_LIB_NS, &extflag, NULL) < 0)
-                goto done;
-            if (extflag){ /* skip */
-                if (x1c) {
-                    x1c = xml_child_each(x1, x1c, CX_ELMNT);
-                    continue;
-                }
-                else
-                    goto ok;
-            }
-        }
-        if (x0c == NULL)
-            goto done;
-        else if (x1c == NULL)
-            goto done;
-        /* Both x0c and x1c exists, check if they are yang-equal. */
-        if ((eq = xml_cmp(x0c, x1c, 0, 0, NULL)) != 0){
-            goto done;
-        }
-        else{ /* equal */
-            /* xml-spec NULL could happen with anydata children for example,
-             * if so, continue compare children but without yang
-             */
-            if (y0c && y1c && y0c != y1c){ /* choice */
-                goto done;
-            }
-            else
-                if (y0c && yang_keyword_get(y0c) == Y_LEAF){
-                    /* if x0c and x1c are leafs w bodies, then they may be changed */
-                    b0 = xml_body(x0c);
-                    b1 = xml_body(x1c);
-                    if (b0 == NULL && b1 == NULL)
-                        ;
-                    else if (b0 == NULL || b1 == NULL
-                             || strcmp(b0, b1) != 0
-                             ){
-                        goto done;
-                    }
-                }
-                else {
-                    eq = xml_tree_equal(x0c, x1c);
-                    if (eq)
-                        goto done;
-                }
-        }
-        x0c = xml_child_each(x0, x0c, CX_ELMNT);
-        x1c = xml_child_each(x1, x1c, CX_ELMNT);
-    }
- ok:
-    retval = 0;
- done:
     return retval;
 }
 
@@ -676,7 +281,8 @@ xml_tree_equal(cxobj *x0,
  *    xml_tree_prune_flagged_sub(xt, XML_FLAG_MARK, 1, NULL);
  * @endcode
  * @note This function seems a little too complex semantics
- * @see xml_tree_prune_flagged for a simpler variant
+ * @see xml_tree_prune_flags1 for a simpler variant
+ * @see xml_tree_mark_flagged_sub  Mark instead of purge
  */
 int
 xml_tree_prune_flagged_sub(cxobj *xt,
@@ -688,20 +294,19 @@ xml_tree_prune_flagged_sub(cxobj *xt,
     int        submark;
     int        mark;
     cxobj     *x;
-    cxobj     *xprev;
     int        iskey;
     int        anykey=0;
     yang_stmt *yt;
+    int        ix;
 
     mark = 0;
     yt = xml_spec(xt); /* can be null */
     x = NULL;
-    xprev = x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if (xml_flag(x, flag) == (test?flag:0)){
             /* Pass test */
             mark++;
-            xprev = x;
             continue; /* mark and stop here */
         }
         /* If it is key dont remove it yet (see second round) */
@@ -710,7 +315,6 @@ xml_tree_prune_flagged_sub(cxobj *xt,
                 goto done;
             if (iskey){
                 anykey++;
-                xprev = x; /* skip if this is key */
                 continue;
             }
         }
@@ -720,27 +324,26 @@ xml_tree_prune_flagged_sub(cxobj *xt,
          */
         if (submark)
             mark++;
-        else{ /* Safe with xml_child_each if last */
+        else{ /* Safe with xml_child_iter if last */
             if (xml_purge(x) < 0)
                 goto done;
-            x = xprev;
+            ix--;
         }
-        xprev = x;
     }
     /* Second round: if any keys were found, and no marks detected, purge now */
     if (anykey && !mark){
-        x = NULL;
-        xprev = x = NULL;
-        while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+        ix = 0;
+        while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
             /* If it is key remove it here */
             if (yt){
                 if ((iskey = yang_key_match(yt, xml_name(x), NULL)) < 0)
                     goto done;
-                if (iskey && xml_purge(x) < 0)
-                    goto done;
-                x = xprev;
+                if (iskey){
+                    if (xml_purge(x) < 0)
+                        goto done;
+                    ix--;
+                }
             }
-            xprev = x;
         }
     }
     retval = 0;
@@ -750,46 +353,84 @@ xml_tree_prune_flagged_sub(cxobj *xt,
     return retval;
 }
 
-/*! Prune everything that passes test
+/*! Mark everything that does not pass test or have at least a child* does not
  *
  * @param[in]   xt      XML tree with some node marked
  * @param[in]   flag    Which flag to test for
  * @param[in]   test    1: test that flag is set, 0: test that flag is not set
+ * @param[in]   delmark Use this flag when mark
+ * @param[out]  upmark  Set if a child (recursively) has marked set.
  * @retval      0       OK
  * @retval     -1       Error
- * The function removes all branches that does not pass test
- * @code
- *    xml_tree_prune_flagged(xt, XML_FLAG_MARK, 1);
- * @endcode
+ * @see xml_tree_prune_flagged_sub  Purge instead of mark
  */
 int
-xml_tree_prune_flagged(cxobj *xt,
-                       int    flag,
-                       int    test)
+xml_tree_mark_flagged_sub(cxobj *xt,
+                          int    flag,
+                          int    test,
+                          int    delmark,
+                          int   *upmark)
 {
     int        retval = -1;
+    int        submark;
+    int        mark;
     cxobj     *x;
-    cxobj     *xprev;
+    int        iskey;
+    int        anykey=0;
+    yang_stmt *yt;
+    int        ix;
 
-    x = NULL;
-    xprev = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
-        if (xml_flag(x, flag) == (test?flag:0)){        /* Pass test means purge */
-            if (xml_purge(x) < 0)
-                goto done;
-            x = xprev;
-            continue;
+    mark = 0;
+    yt = xml_spec(xt); /* can be null */
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+        if (xml_flag(x, flag) == (test?flag:0)){
+            /* Pass test */
+            mark++;
+            continue; /* mark and stop here */
         }
-        if (xml_tree_prune_flagged(x, flag, test) < 0)
+        /* If it is key dont remove it yet (see second round) */
+        if (yt){
+            if ((iskey = yang_key_match(yt, xml_name(x), NULL)) < 0)
+                goto done;
+            if (iskey){
+                anykey++;
+                continue;
+            }
+        }
+        if (xml_tree_mark_flagged_sub(x, flag, test, delmark, &submark) < 0)
             goto done;
-        xprev = x;
+        /* if xt is list and submark anywhere, then key subs are also marked
+         */
+        if (submark)
+            mark++;
+        else{ /* Safe with xml_child_iter if last */
+            xml_flag_set(x, delmark);
+        }
+    }
+    /* Second round: if any keys were found, and no marks detected, purge now */
+    if (anykey && !mark){
+        x = NULL;
+        ix = 0;
+        while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
+            /* If it is key remove it here */
+            if (yt){
+                if ((iskey = yang_key_match(yt, xml_name(x), NULL)) < 0)
+                    goto done;
+                if (iskey){
+                    xml_flag_set(x, delmark);
+                }
+            }
+        }
     }
     retval = 0;
  done:
+    if (upmark)
+        *upmark = mark;
     return retval;
 }
 
-/*! Prune everything that passes test
+/*! Prune everything that passes test recursively
  *
  * @param[in]   xt      XML tree with some node marked
  * @param[in]   flags   Flags set
@@ -800,47 +441,74 @@ xml_tree_prune_flagged(cxobj *xt,
  * @code
  *    xml_tree_prune_flags(xt, XML_FLAG_MARK, XML_FLAG_MARK|XML_FLAG_DEFAULT);
  * @endcode
+ * @see xml_tree_prune_flags1
  */
 int
 xml_tree_prune_flags(cxobj *xt,
-                       int    flags,
-                       int    mask)
+                     int    flags,
+                     int    mask)
 {
-    int        retval = -1;
-    cxobj     *x;
-    cxobj     *xprev;
+    return xml_tree_prune_flags1(xt, flags, mask, 1, NULL);
+}
+
+/*! Prune everything that passes test
+ *
+ * @param[in]   xt      XML tree with some node marked
+ * @param[in]   flags   Flags set
+ * @param[in]   mask    Which flags to test for
+ * @param[in]   recurse 0: one level only, 1: recursive
+ * @param[out]  removed Number of entities removed
+ * @retval      0       OK
+ * @retval     -1       Error
+ * The function removes all branches that does pass test
+ * @code
+ *    xml_tree_prune_flags1(xt, XML_FLAG_MARK, XML_FLAG_MARK|XML_FLAG_DEFAULT, 1, NULL);
+ * @endcode
+ * @see  xml_tree_prune_flagged_sub  if child is flagged
+ */
+int
+xml_tree_prune_flags1(cxobj *xt,
+                      int    flags,
+                      int    mask,
+                      int    recursive,
+                      int   *removed)
+{
+    int     retval = -1;
+    cxobj  *x;
+    int     ix;
 
     x = NULL;
-    xprev = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if (xml_flag(x, mask) == flags){        /* Pass test means purge */
             if (xml_purge(x) < 0)
                 goto done;
-            x = xprev;
+            ix--;
+            if (removed)
+                (*removed)++;
             continue;
         }
-        if (xml_tree_prune_flags(x, flags, mask) < 0)
-            goto done;
-        xprev = x;
+        if (recursive)
+            if (xml_tree_prune_flags1(x, flags, mask, 1, removed) < 0)
+                goto done;
     }
     retval = 0;
  done:
     return retval;
 }
 
-
-/*! Change namespace of XML node 
+/*! Change prefix and namespace of XML node
  *
- * @param[in]  x         XML node
- * @param[in]  ns        Change to this namespace (if ns does not exist in tree)
- * @param[in]  prefix    If change, use this prefix
- * @param      0         OK
- * @param     -1         Error
+ * @param[in]  x      XML node
+ * @param[in]  ns     Change to this namespace (if ns does not exist in tree)
+ * @param[in]  prefix If change, use this prefix
+ * @param      0      OK
+ * @param     -1      Error
  */
 int
-xml_namespace_change(cxobj *x,
-                     char   *ns,
-                     char   *prefix)
+xml_namespace_change(cxobj      *x,
+                     const char *ns,
+                     const char *prefix)
 {
     int    retval = -1;
     char  *ns0 = NULL;     /* existing namespace */
@@ -925,11 +593,12 @@ xml_non_config_data(cxobj  *xt,
     int        retval = -1;
     cxobj     *x;
     yang_stmt *y;
-    int        ret;
     cbuf      *cb = NULL;
+    int        ix;
+    int        ret;
 
-    x = NULL;
-    while ((x = xml_child_each(xt, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xt, &ix, CX_ELMNT)) != NULL) {
         if ((y = (yang_stmt*)xml_spec(x)) == NULL)
             goto ok;
         if (!yang_config(y)){ /* config == false means state data */
@@ -1172,9 +841,11 @@ assign_namespace_body(cxobj *x0, /* source */
     char  *prefix0;
     char  *prefix1 = NULL;
     cxobj *xa;
+    int    ix;
 
-    xa = NULL;
-    while ((xa = xml_child_each_attr(x0, xa)) != NULL) {
+    ix = 0;
+    while ((xa = xml_child_iter_attr(x0, &ix)) != NULL) {
+    //    while ((xa = xml_child_iter(x0, &ixa, CX_ATTR)) != NULL) {
         prefix0 = xml_prefix(xa);
         name = xml_name(xa);
         namespace = xml_value(xa);
@@ -1209,293 +880,6 @@ assign_namespace_body(cxobj *x0, /* source */
     return retval;
 }
 
-/*! Merge a base tree x0 with x1 with yang spec y
- *
- * @param[in]  x0  Base xml tree (can be NULL in add scenarios)
- * @param[in]  y0  Yang spec corresponding to xml-node x0. NULL if x0 is NULL
- * @param[in]  x0p Parent of x0
- * @param[in]  x1  xml tree which modifies base
- * @param[out] reason If retval=0 a malloced string
- * @retval     1      OK
- * @retval     0      Yang error, reason is set
- * @retval    -1      Error
- * Assume x0 and x1 are same on entry and that y is the spec
- */
-static int
-xml_merge1(cxobj              *x0,  /* the target */
-           yang_stmt          *y0,
-           cxobj              *x0p,
-           cxobj              *x1,  /* the source */
-           char              **reason)
-{
-    int             retval = -1;
-    char           *x1cname; /* child name */
-    cxobj          *x0c; /* base child */
-    cxobj          *x0b; /* base body */
-    cxobj          *x1c; /* mod child */
-    char           *x1bstr; /* mod body string */
-    yang_stmt      *yc;  /* yang child */
-    cbuf           *cbr = NULL; /* Reason buffer */
-    int             ret;
-    int             i;
-    merge_twophase *twophase = NULL;
-    int             twophase_len;
-    cvec           *nsc = NULL;
-    cg_var         *cv;
-    char           *ns;
-    char           *px;
-    char           *pxe;
-
-    if (x1 == NULL || xml_type(x1) != CX_ELMNT || y0 == NULL){
-        clixon_err(OE_XML, EINVAL, "x1 is NULL or not XML element, or lacks yang spec");
-        goto done;
-    }
-    if (x0 == NULL){
-        if (xml_nsctx_node(x1, &nsc) < 0)
-            goto done;
-        if (xml_rm(x1) < 0)
-            goto done;
-        /* This is to make the anydata case a little more robust, more could be done */
-        if (xml_spec(x1) == NULL){
-            if (xml_addsub(x0p, x1) < 0)
-                goto done;
-        }
-        else
-            if (xml_insert(x0p, x1, INS_LAST, NULL, NULL) < 0)
-                goto done;
-        cv = NULL;
-        while ((cv = cvec_each(nsc, cv)) != NULL){
-            px = cv_name_get(cv);
-            ns = cv_string_get(cv);
-            /* Check if namespace exists */
-            if ((ret = xml2prefix(x1, ns, &pxe)) < 0)
-                goto done;
-            if (ret == 0 ||  /* Not exist */
-                clicon_strcmp(px, pxe) != 0){ /* Exists and not equal (can be NULL) */
-                if (xmlns_set(x1, px, ns) < 0)
-                    goto done;
-                xml_sort(x1);
-            }
-        }
-        goto ok;
-    }
-    if (yang_keyword_get(y0) == Y_LEAF_LIST || yang_keyword_get(y0) == Y_LEAF){
-        x1bstr = xml_body(x1);
-        if (x1bstr){
-            if ((x0b = xml_body_get(x0)) == NULL){
-                if ((x0b = xml_new("body", x0, CX_BODY)) == NULL)
-                    goto done;
-            }
-            if (xml_value_set(x0b, x1bstr) < 0)
-                goto done;
-        }
-        if (xml_parent(x0) == NULL &&
-            xml_insert(x0p, x0, INS_LAST, NULL, NULL) < 0)
-            goto done;
-        if (assign_namespace_element(x1, x0, x0p) < 0)
-            goto done;
-    } /* if LEAF|LEAF_LIST */
-    else { /* eg Y_CONTAINER, Y_LIST  */
-        if (assign_namespace_element(x1, x0, x0p) < 0)
-            goto done;
-        twophase_len = xml_child_nr(x1);
-        if ((twophase = calloc(twophase_len, sizeof(*twophase))) == NULL){
-            clixon_err(OE_UNIX, errno, "calloc");
-            goto done;
-        }
-        i = 0;
-        /* Loop through children of the modification tree */
-        x1c = NULL;
-        while ((x1c = xml_child_each(x1, x1c, CX_ELMNT)) != NULL) {
-            x1cname = xml_name(x1c);
-            /* Get yang spec of the child */
-            if ((yc = yang_find_datanode(y0, x1cname)) == NULL){
-                /*
-                 * Actually the CLICON_YANG_SCHEMA_MOUNT option should be checked below
-                 * to be consistent with what is done e.g. in
-                 * clixon_datastore_write.c::text_modify() when yang_find_datanode()
-                 * returns NULL.
-                 * However the clixon_handle needed to check this option is not
-                 * available here.
-                 * So check for the YANG_FLAG_MOUNTPOINT flag on y0 as an alternative.
-                 * It will only have been set if CLICON_YANG_SCHEMA_MOUNT is enabled
-                 * and it will be set for exactly those cases where the xml_spec()
-                 * call is needed.
-                 */
-                if (yang_flag_get(y0, YANG_FLAG_MOUNTPOINT))
-                    yc = xml_spec(x1c);
-            }
-            if (yc == NULL) {
-                if (reason){
-                    if ((cbr = cbuf_new()) == NULL){
-                        clixon_err(OE_XML, errno, "cbuf_new");
-                        goto done;
-                    }
-                    cprintf(cbr, "XML node %s/%s has no corresponding yang specification (Invalid XML or wrong Yang spec?", xml_name(x1), x1cname);
-                    if ((*reason = strdup(cbuf_get(cbr))) == NULL){
-                        clixon_err(OE_UNIX, errno, "strdup");
-                        goto done;
-                    }
-                }
-                goto fail;
-            }
-            /* See if there is a corresponding node in the base tree */
-            x0c = NULL;
-            if (yc && match_base_child(x0, x1c, yc, &x0c) < 0)
-                goto done;
-            /* If x0 already has a value, do not replace it with a default value in x1 */
-            if (x0c && xml_flag(x1c, XML_FLAG_DEFAULT))
-                continue;
-            /* Save x0c, x1c, yc and merge in second wave, so that x1c entries dont "interfer"
-             * with itself, ie that later searches are among earlier objects already added
-             * to x0 */
-            twophase[i].mt_x0c = x0c;
-            twophase[i].mt_x1c = x1c;
-            twophase[i].mt_yc  = yc;
-            i++;
-        } /* while */
-        twophase_len = i; /* Inital length included non-elements */
-        /* Second run where actual merging is done 
-         * Loop through children of the modification tree */
-        for (i=0; i<twophase_len; i++){
-            assert(twophase[i].mt_x1c);
-            if ((ret = xml_merge1(twophase[i].mt_x0c,
-                                  twophase[i].mt_yc,
-                                  x0,
-                                  twophase[i].mt_x1c,
-                                  reason)) < 0)
-                goto done;
-            if (ret == 0)
-                goto fail;
-        }
-        if (xml_parent(x0) == NULL &&
-            xml_insert(x0p, x0, INS_LAST, NULL, NULL) < 0)
-            goto done;
-    } /* else Y_CONTAINER  */
- ok:
-    retval = 1;
- done:
-    if (nsc)
-        cvec_free(nsc);
-    if (twophase)
-        free(twophase);
-    if (cbr)
-        cbuf_free(cbr);
-    return retval;
- fail:
-    retval = 0;
-    goto done;
-}
-
-/*! Merge XML trees x1 into x0 according to yang spec yspec
- *
- * @param[in]  x0     Base xml tree (can be NULL in add scenarios)
- * @param[in]  x1     xml tree which modifies base
- * @param[in]  yspec  Yang spec
- * @param[out] reason If retval=0, reason is set. Malloced. Needs to be freed by caller
- * @retval     1      OK
- * @retval     0      Yang error, reason is set
- * @retval    -1      Error
- * @note both x0 and x1 need to be top-level trees AND bound to YANG
- */
-int
-xml_merge(cxobj     *x0,
-          cxobj     *x1,
-          yang_stmt *yspec,
-          char     **reason)
-{
-    int        retval = -1;
-    char      *x1cname; /* child name */
-    cxobj     *x0c; /* base child */
-    cxobj     *x1c; /* mod child */
-    yang_stmt *yc;
-    yang_stmt *ymod;
-    cbuf      *cbr = NULL; /* Reason buffer */
-    int        i;
-    merge_twophase *twophase = NULL;
-    int        twophase_len;
-    int        ret;
-
-    if (x0 == NULL || x1 == NULL){
-        clixon_err(OE_UNIX, EINVAL, "parameters x0 or x1 is NULL");
-        goto done;
-    }
-    twophase_len = xml_child_nr(x1);
-    if ((twophase = calloc(twophase_len, sizeof(*twophase))) == NULL){
-        clixon_err(OE_UNIX, errno, "calloc");
-        goto done;
-    }
-    /* Loop through children of the modification tree */
-    i = 0;
-    x1c = NULL;
-    while ((x1c = xml_child_each(x1, x1c, CX_ELMNT)) != NULL) {
-        x1cname = xml_name(x1c);
-        if ((ys_module_by_xml(yspec, x1c, &ymod)) < 0)
-            goto done;
-        if (ymod == NULL){
-            if (reason &&
-                (*reason = strdup("Namespace not found or yang spec not loaded")) == NULL){
-                    clixon_err(OE_UNIX, errno, "strdup");
-                    goto done;
-            }
-            goto fail;
-        }
-        /* Get yang spec of the child */
-        if ((yc = yang_find_datanode(ymod, x1cname)) == NULL){
-            if (reason){
-                if ((cbr = cbuf_new()) == NULL){
-                    clixon_err(OE_XML, errno, "cbuf_new");
-                    goto done;
-                }
-                cprintf(cbr, "XML node %s/%s has no corresponding yang specification (Invalid XML or wrong Yang spec?)", xml_name(x1), x1cname);
-                if ((*reason = strdup(cbuf_get(cbr))) == NULL){
-                    clixon_err(OE_UNIX, errno, "strdup");
-                    goto done;
-                }
-            }
-            goto fail;
-        }
-        x0c = NULL;
-        /* See if there is a corresponding node (x1c) in the base tree (x0) */
-        if (yc && match_base_child(x0, x1c, yc, &x0c) < 0)
-            goto done;
-        /* If x0 already has a value, do not replace it with a default value in x1 */
-        if (x0c && xml_flag(x1c, XML_FLAG_DEFAULT))
-            continue;
-        /* Save x0c, x1c, yc and merge in second wave, so that x1c entries don't "interfere"
-         * with itself, ie that later searches are among earlier objects already added
-         * to x0 */
-        twophase[i].mt_x0c = x0c;
-        twophase[i].mt_x1c = x1c;
-        twophase[i].mt_yc  = yc;
-        i++;
-    }
-    twophase_len = i; /* Inital length included non-elements */
-    /* Second run where actual merging is done 
-     * Loop through children of the modification tree */
-    for (i=0; i<twophase_len; i++){
-        assert(twophase[i].mt_x1c);
-        if ((ret = xml_merge1(twophase[i].mt_x0c,
-                              twophase[i].mt_yc,
-                              x0,
-                              twophase[i].mt_x1c,
-                              reason)) < 0)
-            goto done;
-        if (ret == 0)
-            goto fail;
-    }
-    retval = 1; /* OK */
- done:
-    if (twophase)
-        free(twophase);
-    if (cbr)
-        cbuf_free(cbr);
-    return retval;
- fail:
-    retval = 0;
-    goto done;
-}
-
 /*! Given a YANG (enum) type node and a value, return the string containing corresponding int str
  *
  * @param[in]  ytype   YANG type noden
@@ -1505,13 +889,13 @@ xml_merge(cxobj     *x0,
  * @retval    -1       Error
  */
 int
-yang_valstr2enum(yang_stmt *ytype,
-                 char      *valstr,
-                 char     **enumstr)
+yang_valstr2enum(yang_stmt  *ytype,
+                 const char *valstr,
+                 char      **enumstr)
 {
     int        retval = -1;
     yang_stmt *yenum;
-    yang_stmt *yval; 
+    yang_stmt *yval;
     int        inext;
 
     if (enumstr == NULL){
@@ -1544,9 +928,9 @@ yang_valstr2enum(yang_stmt *ytype,
  * @see yang_enum2int handles implicit values
  */
 int
-yang_enum2valstr(yang_stmt *ytype,
-                 char      *enumstr,
-                 char     **valstr)
+yang_enum2valstr(yang_stmt  *ytype,
+                 const char *enumstr,
+                 char      **valstr)
 {
     int        retval = -1;
     yang_stmt *yenum;
@@ -1580,9 +964,9 @@ yang_enum2valstr(yang_stmt *ytype,
  * @retval    -1       Error
  */
 int
-yang_enum2int(yang_stmt *ytype,
-              char      *enumstr,
-              int32_t   *val)
+yang_enum2int(yang_stmt  *ytype,
+              const char *enumstr,
+              int32_t    *val)
 {
     int        retval = -1;
     yang_stmt *yenum;
@@ -1689,7 +1073,7 @@ yang_bits_pos(yang_stmt *ytype,
 int
 yang_bitsstr2val(clixon_handle   h,
                  yang_stmt      *ytype,
-                 char           *bitsstr,
+                 const char     *bitsstr,
                  unsigned char **outval,
                  size_t         *outlen)
 {
@@ -1708,7 +1092,7 @@ yang_bitsstr2val(clixon_handle   h,
         clixon_err(OE_UNIX, errno, "calloc");
         goto done;
     }
-    if ((vec = clicon_strsep(bitsstr, " ", &nvec)) == NULL){
+    if ((vec = clixon_strsep3(bitsstr, " ", &nvec)) == NULL){
         clixon_err(OE_UNIX, EINVAL, "split string failed");
         goto done;
     }
@@ -1759,9 +1143,9 @@ yang_bitsstr2val(clixon_handle   h,
  * @see yang_bitsstr2val for bit vector (snmp-like)
  */
 int
-yang_bitsstr2flags(yang_stmt *ytype,
-                   char      *bitsstr,
-                   uint32_t  *flags)
+yang_bitsstr2flags(yang_stmt  *ytype,
+                   const char *bitsstr,
+                   uint32_t   *flags)
 {
     int      retval = -1;
     int      i = 0;
@@ -1775,7 +1159,7 @@ yang_bitsstr2flags(yang_stmt *ytype,
         clixon_err(OE_UNIX, EINVAL, "flags is NULL");
         goto done;
     }
-    if ((vec = clicon_strsep(bitsstr, " ", &nvec)) == NULL){
+    if ((vec = clixon_strsep3(bitsstr, " ", &nvec)) == NULL){
         clixon_err(OE_UNIX, EINVAL, "split string failed");
         goto done;
     }
@@ -1818,7 +1202,7 @@ yang_bitsstr2flags(yang_stmt *ytype,
  * @see yang_bitsstr2val
  * @note that the output is a vector of bits originally made for SNMP bitvectors (not integers)
  */
-int 
+int
 yang_val2bitsstr(clixon_handle  h,
                  yang_stmt     *ytype,
                  unsigned char *inval,
@@ -1849,7 +1233,7 @@ yang_val2bitsstr(clixon_handle  h,
                     clixon_err(OE_UNIX, EINVAL, "cannot parse bit position val: %s", reason);
                     goto done;
                 }
-                if (ret == 0) 
+                if (ret == 0)
                     goto fail;
             } else {
                 /* Position not defined. Use last known position + 1 (skip first node to start with 0) */
@@ -1878,23 +1262,26 @@ yang_val2bitsstr(clixon_handle  h,
 
 /*! Map from bit string to integer bitfield given YANG mapping
  *
- * Given YANG node, schema-nodeid and a bits string, return a bitmap as u64
+ * Given YANG node, schema-nodeid and a bits string, return a bitmap as unsigned int
  * Example: "default app2" --> CLIXON_DBG_DEFAULT | CLIXON_DBG_APP2
  * @param[in]  yt     YANG node in tree (eg yspec)
  * @param[in]  str    String representation of Clixon debug bits, such as "msg app2"
  * @param[in]  nodeid Absolute schema node identifier to leaf of option
- * @param[out] u64    Bit representation
+ * @param[out] flags  Bit representation
+ * @retval     1      OK, value in flags
+ * @retval     0      No bit value match
+ * @retval    -1      Error
  */
 int
-yang_bits_map(yang_stmt *yt,
-              char      *str,
-              char      *nodeid,
-              uint32_t  *flags)
+yang_bits_map(yang_stmt  *yt,
+              const char *str,
+              const char *nodeid,
+              uint32_t   *flags)
 {
-    int            retval = -1;
-    yang_stmt     *yn = NULL;
-    yang_stmt     *yrestype;
-    int            ret;
+    int        retval = -1;
+    yang_stmt *yrestype;
+    int        ret;
+    yang_stmt *yn = NULL;
 
     if (yang_abs_schema_nodeid(yt, nodeid, &yn) < 0)
         goto done;
@@ -1907,14 +1294,15 @@ yang_bits_map(yang_stmt *yt,
     if (yrestype != NULL) {
         if ((ret = yang_bitsstr2flags(yrestype, str, flags)) < 0)
             goto done;
-        if (ret == 0){
-            clixon_err(OE_YANG, 0, "Bit string invalid: %s", str);
-            goto done;
-        }
+        if (ret == 0)
+            goto fail;
     }
-    retval = 0;
+    retval = 1;
  done:
     return retval;
+ fail:
+    retval = 0;
+    goto done;
 }
 
 /*! Get integer value from xml node from yang enumeration 
@@ -1973,10 +1361,10 @@ done:
  * until nodes marked with XML_FLAG_MARK are reached, where 
  * (2) the complete subtree of that node is copied. 
  * (3) Special case: key nodes in lists are copied if any node in list is marked
- * @param[in]   x0
- * @param[in]   x1
- * @retval      0       OK
- * @retval     -1       Error
+ * @param[in]   x0   XML tree source
+ * @param[in]   x1   XML tree target
+ * @retval      0    OK
+ * @retval     -1    Error
  *  @note you may want to check:!yang_config(ys)
  */
 int
@@ -1991,6 +1379,7 @@ xml_copy_marked(cxobj *x0,
     yang_stmt *yt;
     char      *name;
     char      *prefix;
+    int        ix;
 
     if (x0 == NULL || x1 == NULL){
         clixon_err(OE_UNIX, EINVAL, "x0 or x1 is NULL");
@@ -2003,8 +1392,8 @@ xml_copy_marked(cxobj *x0,
         if (xml_prefix_set(x1, prefix) < 0)
             goto done;
     /* Copy all attributes */
-    x = NULL;
-    while ((x = xml_child_each_attr(x0, x)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter_attr(x0, &ix)) != NULL) {
         name = xml_name(x);
         if ((xcopy = xml_new(name, x1, CX_ATTR)) == NULL)
             goto done;
@@ -2017,15 +1406,15 @@ xml_copy_marked(cxobj *x0,
      * node in list is marked
      */
     mark = 0;
-    x = NULL;
-    while ((x = xml_child_each(x0, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(x0, &ix, CX_ELMNT)) != NULL) {
         if (xml_flag(x, XML_FLAG_MARK|XML_FLAG_CHANGE)){
             mark++;
             break;
         }
     }
-    x = NULL;
-    while ((x = xml_child_each(x0, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(x0, &ix, CX_ELMNT)) != NULL) {
         name = xml_name(x);
         if (xml_flag(x, XML_FLAG_MARK)){
             /* (2) the complete subtree of that node is copied. */
@@ -2163,11 +1552,11 @@ yang_xml_mandatory(cxobj     *xt,
     cg_var       *cv;
     enum rfc_6020 keyw;
     cxobj        *xs = NULL;
-    int           ret;
     yang_stmt    *yc;
     int           hit;
     int           nr;
     int           inext;
+    int           ret;
 
     /* Create dummy xs if not exist */
     if ((xs = xml_new(yang_argument_get(ys), xt, CX_ELMNT)) == NULL)
@@ -2182,8 +1571,13 @@ yang_xml_mandatory(cxobj     *xt,
     keyw = yang_keyword_get(ys);
     if (keyw == Y_LEAF || keyw == Y_CHOICE || keyw == Y_ANYDATA || keyw == Y_ANYXML){
         if ((ym = yang_find(ys, Y_MANDATORY, NULL)) != NULL){
-            if ((cv = yang_cv_get(ym)) != NULL){ /* shouldnt happen */
+            /* cv set in ys_populate2 */
+            if ((cv = yang_cv_get(ym)) != NULL){
                 retval = cv_bool_get(cv);
+                goto done;
+            }
+            else {
+                clixon_err(OE_YANG, 0, "Mandatory cv not set");
                 goto done;
             }
         }
@@ -2256,8 +1650,10 @@ xml_find_action(cxobj  *xn,
     int        retval = -1;
     cxobj     *xc = NULL;
     yang_stmt *yc;
+    int        ix;
 
-    while ((xc = xml_child_each(xn, xc, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((xc = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         if ((yc = xml_spec(xc)) == NULL)
             continue;
         if (!top && yang_keyword_get(yc) == Y_ACTION){
@@ -2288,23 +1684,22 @@ xml_find_action(cxobj  *xn,
  * @retval    -1        Error
  */
 int
-purge_tagged_nodes(cxobj *xn,
-                   char  *ns,
-                   char  *name,
-                   char  *value,
-                   int    keepnode)
+purge_tagged_nodes(cxobj      *xn,
+                   const char *ns,
+                   const char *name,
+                   const char *value,
+                   int         keepnode)
 {
     int    retval = -1;
     cxobj *x;
     cxobj *xa;
-    cxobj *xprev;
     char  *prefix;
     char  *v;
+    int    ix;
     int    ret;
 
-    x = NULL;
-    xprev = NULL;
-    while ((x = xml_child_each(xn, x, CX_ELMNT)) != NULL) {
+    ix = 0;
+    while ((x = xml_child_iter(xn, &ix, CX_ELMNT)) != NULL) {
         if ((ret = xml2prefix(x, ns, &prefix)) < 0)
             goto done;
         if (ret == 0)
@@ -2314,14 +1709,13 @@ purge_tagged_nodes(cxobj *xn,
                 (v = xml_value(xa)) != NULL &&
                 strcmp(v, value) == 0){
                 xml_purge(x);
-                x = xprev;
+                ix--;
                 continue;
             }
             xml_purge(xa); /* remove attribute regardless */
         }
         if (purge_tagged_nodes(x, ns, name, value, keepnode) < 0)
             goto done;
-        xprev = x;
     }
     retval = 0;
  done:
@@ -2431,12 +1825,21 @@ xml_template_apply(cxobj *x,
 {
     int    retval = -1;
     cvec  *cvv = (cvec *)arg;
-    cxobj *xb;
+    cxobj *xb = NULL;
     char  *b;
     cbuf  *cb = NULL;
 
-    if ((xb = xml_body_get(x)) != NULL &&
-        (b = xml_value(xb)) != NULL){
+    switch (xml_type(x)){
+    case CX_ELMNT:
+        xb = xml_body_get(x);
+        break;
+    case CX_ATTR:
+        xb = x;
+        break;
+    default:
+        break;
+    }
+    if (xb && (b = xml_value(xb)) != NULL){
         if ((cb = cbuf_new()) == NULL){
             clixon_err(OE_UNIX, errno, "cbuf_new");
             goto done;
@@ -2449,5 +1852,65 @@ xml_template_apply(cxobj *x,
  done:
     if (cb)
         cbuf_free(cb);
+    return retval;
+}
+
+/*! Special handling of identityref:s whose body may be: <namespace prefix>:<id>
+ *
+ * Callback function used in xml_apply
+ * Ensure the namespace is declared if it exists in YANG
+ * @param[in]  x
+ * @param[in]  arg
+ * @retval     0    OK
+ * @retval    -1    Error
+*/
+int
+identityref_add_ns(cxobj *x,
+                    void  *arg)
+{
+    int        retval = -1;
+    yang_stmt *yspec = (yang_stmt *)arg;
+    yang_stmt *y;
+    yang_stmt *yrestype;        /* resolved type */
+    char      *restype;         /* resolved type */
+    char      *origtype = NULL; /* original type */
+    char      *pf = NULL;
+    yang_stmt *yns;
+    char      *ns = NULL;
+    char      *b;
+
+    if ((y = xml_spec(x)) != NULL &&
+        (yang_keyword_get(y) == Y_LEAF ||
+         yang_keyword_get(y) == Y_LEAF_LIST)){
+        if (yspec == NULL)
+            yspec = ys_spec(y);
+        if (yang_type_get(y, &origtype, &yrestype, NULL, NULL, NULL, NULL, NULL) < 0)
+            goto done;
+        restype = yrestype?yang_argument_get(yrestype):NULL;
+        if (restype &&
+            strcmp(restype, "identityref") == 0 &&
+            (b = xml_body(x)) != NULL){
+            if (nodeid_split(b, &pf, NULL) < 0)
+                goto done;
+            // search if already defined
+            if (pf != NULL){
+                if (xml2ns(x, pf, &ns) < 0)
+                    goto done;
+                if (ns == NULL &&
+                    yspec &&
+                    (yns = yang_find_module_by_prefix_yspec(yspec, pf)) != NULL){
+                    if ((ns = yang_find_mynamespace(yns)) != NULL)
+                        if (xmlns_set(x, pf, ns) < 0)
+                            goto done;
+                }
+            }
+        }
+    }
+    retval = 0;
+ done:
+    if (origtype)
+        free(origtype);
+    if (pf)
+        free(pf);
     return retval;
 }

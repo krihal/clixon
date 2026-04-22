@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2009-2016 Olof Hagsand and Benny Holmgren
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
@@ -25,7 +25,7 @@
   in which case the provisions of the GPL are applicable instead
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
-  use your version of this file under the terms of Apache License version 2, 
+  use your version of this file under the terms of Apache License version 2,
   indicate your decision by deleting the provisions above and replace them with
   the  notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
@@ -57,6 +57,8 @@
 #define CLIXON_LIB_PREFIX  "cl"
 #define CLIXON_AUTOCLI_NS  "http://clicon.org/autocli"
 #define CLIXON_RESTCONF_NS "http://clicon.org/restconf"
+/* NACM namespace for use with xml namespace contexts and xpath */
+#define NACM_NS "urn:ietf:params:xml:ns:yang:ietf-netconf-acm"
 
 /*
  * Types
@@ -97,8 +99,8 @@ enum regexp_mode{
 /*
  * Prototypes
  */
-char *format_int2str(enum format_enum showas);
-enum format_enum format_str2int(char *str);
+const char *format_int2str(enum format_enum showas);
+int format_str2int(const char *str);
 
 /* Debug dump config options */
 int clicon_option_dump(clixon_handle h, int dblevel);
@@ -107,20 +109,20 @@ int clicon_option_dump(clixon_handle h, int dblevel);
 int clicon_option_dump1(clixon_handle h, FILE *f, int format, int pretty);
 
 /* Add a clicon options overriding file setting */
-int clicon_option_add(clixon_handle h, const char *name, char *value);
+int clicon_option_add(clixon_handle h, const char *name, const char *value);
 
 /* Initialize options: set defaults, read config-file, etc */
 int clicon_options_main(clixon_handle h);
 
 /* Options debug and log helper function */
-int clixon_options_main_helper(clixon_handle h, uint32_t dbg, uint32_t logdst, char *ident);
+int clixon_options_main_helper(clixon_handle h, uint32_t dbg, uint32_t logdst, const char *ident);
 
 /*! Check if a clicon option has a value */
 int clicon_option_exists(clixon_handle h, const char *name);
 
 /* String options, default NULL */
 char *clicon_option_str(clixon_handle h, const char *name);
-int clicon_option_str_set(clixon_handle h, const char *name, char *val);
+int clicon_option_str_set(clixon_handle h, const char *name, const char *val);
 
 /* Option values gixen as int, default -1 */
 int clicon_option_int(clixon_handle h, const char *name);

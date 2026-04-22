@@ -1,7 +1,7 @@
 /*
  *
   ***** BEGIN LICENSE BLOCK *****
- 
+
   Copyright (C) 2017-2019 Olof Hagsand
   Copyright (C) 2020-2022 Olof Hagsand and Rubicon Communications, LLC(Netgate)
 
@@ -25,20 +25,21 @@
   of those above. If you wish to allow use of your version of this file only
   under the terms of the GPL, and not to allow others to
   use your version of this file under the terms of Apache License version 2, indicate
-  your decision by deleting the provisions above and replace them with the 
+  your decision by deleting the provisions above and replace them with the
   notice and other provisions required by the GPL. If you do not delete
   the provisions above, a recipient may use your version of this file under
   the terms of any one of the Apache License version 2 or the GPL.
 
   ***** END LICENSE BLOCK *****
 
- * 
- * Secondary backend for testing more than one backend plugin, with the following 
+ *
+ * Secondary backend for testing more than one backend plugin, with the following
  * features:
  * - nacm
  * - transaction test
  *  -t  enable transaction logging (call syslog for every transaction)
  *  -v <xpath> Failing validate and commit if <xpath> is present (synthetic error)
+ * Note example_backend uses -V
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,7 +89,7 @@ nacm_begin(clixon_handle    h,
            transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     return 0;
 }
 /*! This is called on validate (and commit). Check validity of candidate
@@ -98,13 +99,21 @@ nacm_validate(clixon_handle    h,
               transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     if (_validate_fail_xpath){
-        if (_validate_fail_toggle==0 &&
-            xpath_first(transaction_target(td), NULL, "%s", _validate_fail_xpath)){
-            _validate_fail_toggle = 1; /* toggle if triggered */
-            clixon_err(OE_XML, 0, "User error");
-            return -1; /* induce fail */
+        if (xpath_first(transaction_target(td), NULL, "%s", _validate_fail_xpath)) {
+            if (_validate_fail_toggle==0) {
+                _validate_fail_toggle = 1; /* toggle if triggered */
+                clixon_err(OE_XML, 0, "User error");
+                return -1; /* induce fail */
+            } else if (_validate_fail_toggle==2) {
+                _validate_fail_toggle = 0; /* toggle if triggered */
+                clixon_plugin_rpc_err(h, NULL,
+                                      "application", "test_error_tag",
+                                      "test_error_info", "error",
+                                      "test_error_data %d", 1234);
+                return -1; /* induce fail */
+            }
         }
     }
     return 0;
@@ -115,7 +124,7 @@ nacm_complete(clixon_handle    h,
               transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     return 0;
 }
 
@@ -126,11 +135,11 @@ nacm_commit(clixon_handle    h,
             transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     if (_validate_fail_xpath){
         if (_validate_fail_toggle==1 &&
             xpath_first(transaction_target(td), NULL, "%s", _validate_fail_xpath)){
-            _validate_fail_toggle = 0; /* toggle if triggered */
+            _validate_fail_toggle = 2; /* toggle if triggered */
             clixon_err(OE_XML, 0, "User error");
             return -1; /* induce fail */
         }
@@ -143,7 +152,7 @@ nacm_commit_done(clixon_handle    h,
                  transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     return 0;
 }
 
@@ -152,7 +161,7 @@ nacm_revert(clixon_handle    h,
             transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     return 0;
 }
 
@@ -161,7 +170,7 @@ nacm_end(clixon_handle    h,
          transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE, __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE, __func__);
     return 0;
 }
 
@@ -170,7 +179,7 @@ nacm_abort(clixon_handle    h,
            transaction_data td)
 {
     if (_transaction_log)
-        transaction_log(h, td, LOG_NOTICE,  __FUNCTION__);
+        transaction_log(h, td, LOG_NOTICE,  __func__);
     return 0;
 }
 
@@ -179,11 +188,11 @@ nacm_abort(clixon_handle    h,
  * @param[in]    h      Clixon handle
  * @param[in]    nsc    External XML namespace context, or NULL
  * @param[in]    xpath  String with XPath syntax. or NULL for all
- * @param[in]    xtop   XML tree, <config/> on entry. 
+ * @param[in]    xtop   XML tree, <config/> on entry.
  * @retval       0      OK
  * @retval      -1      Error
  * @see xmldb_get
- * @note this example code returns a static statedata used in testing. 
+ * @note this example code returns a static statedata used in testing.
  * Real code would poll state
  */
 int
@@ -259,7 +268,7 @@ clixon_plugin_init(clixon_handle h)
 
     nacm_mode = clicon_option_str(h, "CLICON_NACM_MODE");
     if (nacm_mode==NULL || strcmp(nacm_mode, "disabled") == 0){
-        clixon_log(h, LOG_DEBUG, "%s CLICON_NACM_MODE not enabled: example nacm module disabled", __FUNCTION__);
+        clixon_log(h, LOG_DEBUG, "%s CLICON_NACM_MODE not enabled: example nacm module disabled", __func__);
         /* Skip nacm module if not enabled _unless_ we use transaction tests */
         if (_transaction_log == 0)
             return NULL;

@@ -68,10 +68,16 @@
 #include "clixon_options.h"
 #include "clixon_xml_nsctx.h"
 #include "clixon_xml_map.h"
+#include "clixon_xml_bind.h"
+#include "clixon_xml_sort.h"
+#include "clixon_xml_default.h"
+#include "clixon_xpath_ctx.h"
+#include "clixon_xpath.h"
 #include "clixon_yang_module.h"
 #include "clixon_netconf_lib.h"
 #include "clixon_validate.h"
 #include "clixon_proc.h"
+#include "clixon_data.h"
 #include "clixon_plugin.h"
 
 /*
@@ -140,7 +146,7 @@ static int
 plugin_module_struct_set(clixon_handle         h,
                          plugin_module_struct *ms)
 {
-    clicon_hash_t  *cdat = clicon_data(h);
+    clicon_hash_t *cdat = clicon_data(h);
 
     /* It is the pointer to ys that should be copied by hash,
        so we send a ptr to the ptr to indicate what to copy.
@@ -389,7 +395,7 @@ plugin_load_one(clixon_handle h,
     }
     clixon_err_reset();
     wh = NULL;
-    if (clixon_resource_check(h, &wh, file, __FUNCTION__) < 0)
+    if (clixon_resource_check(h, &wh, file, __func__) < 0)
         goto done;
     if ((api = initfn(h)) == NULL) {
         if (!clixon_err_category()){     /* if clixon_err() is not called then log and continue */
@@ -398,11 +404,14 @@ plugin_load_one(clixon_handle h,
             goto done;
         }
         else{
-            clixon_err(OE_PLUGIN, errno, "Failed to initiate %s", strrchr(file,'/')?strchr(file, '/'):file);
+            char *reason = clixon_err_reason();
+            clixon_err(OE_PLUGIN, errno, "Failed to load plugin %s: %s",
+                       strrchr(file,'/')?strchr(file, '/'):file,
+                       reason?reason:"unknown");
             goto done;
         }
     }
-    if (clixon_resource_check(h, &wh, file, __FUNCTION__) < 0)
+    if (clixon_resource_check(h, &wh, file, __func__) < 0)
         goto done;
 
     /* Extract string after last '/' in filename, if any */
@@ -444,8 +453,8 @@ clixon_plugins_load(clixon_handle h,
     struct dirent        *dp = NULL;
     int                   i;
     char                  filename[MAXPATHLEN];
-    int                   ret;
     int                   dlflags;
+    int                   ret;
 
     clixon_debug(CLIXON_DBG_INIT | CLIXON_DBG_DETAIL, "");
 
@@ -496,7 +505,6 @@ clixon_pseudo_plugin(clixon_handle     h,
     return plugin_add_one(h, name, NULL, NULL, cpp);
 }
 
-
 /*! Call single plugin start callback
  *
  * @param[in]  cp      Plugin handle
@@ -514,16 +522,16 @@ clixon_plugin_start_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_start) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Start callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -573,16 +581,16 @@ clixon_plugin_exit_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_exit) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Exit callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     if (cp->cp_handle && dlclose(cp->cp_handle) != 0) {
@@ -649,16 +657,16 @@ clixon_plugin_auth_one(clixon_plugin_t   *cp,
     clixon_debug(CLIXON_DBG_DEFAULT, "");
     if ((fn = cp->cp_api.ca_auth) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if ((retval = fn(h, req, auth_type, authp)) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Auth callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     else
@@ -735,16 +743,16 @@ clixon_plugin_extension_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_extension) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h, yext, ys) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Extension callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -806,16 +814,16 @@ clixon_plugin_datastore_upgrade_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_datastore_upgrade) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h, db, xt, msd) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Datastore upgrade callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -878,16 +886,16 @@ clixon_plugin_yang_mount_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_yang_mount) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h, xt, config, vl, yanglib) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Yang mount callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -927,6 +935,166 @@ clixon_plugin_yang_mount_all(clixon_handle   h,
     return retval;
 }
 
+/*! Call single backend system-only callback
+ *
+ * Create an xml tree (xret) for one callback only on the form:
+ *   <config>...</config>,
+ * call a user supplied function (ca_system_only) which can do two things:
+ *  - Fill in config XML in the tree and return 0
+ *  - Call cli_error() and return -1
+ * In the former case, this function returns the config XML tree to the caller (which
+ * typically merges the tree with other config trees).
+ * In the latter error case, this function returns 0 (invalid) to the caller with no tree
+ * If a fatal error occurs in this function, -1 is returned.
+ *
+ * @param[in]  cp      Plugin handle
+ * @param[in]  h       clicon handle
+ * @param[in]  nsc     namespace context for xpath
+ * @param[in]  xpath   String with XPATH syntax. or NULL for all
+ * @param[out] xp      If retval=1, tree created and returned: <config>...
+ * @retval     1       OK if callback found (and called) xret is set
+ * @retval     0       Callback failed. no XML tree returned
+ * @retval    -1       Fatal error
+ */
+static int
+clixon_plugin_system_only_one(clixon_plugin_t *cp,
+                              clixon_handle    h,
+                              cvec            *nsc,
+                              char            *xpath,
+                              cxobj          **xp)
+{
+    int             retval = -1;
+    plgstatedata_t *fn;          /* Plugin statedata fn */
+    cxobj          *x = NULL;
+    void           *wh = NULL;
+
+    if ((fn = clixon_plugin_api_get(cp)->ca_system_only) != NULL){
+        if ((x = xml_new(DATASTORE_TOP_SYMBOL, NULL, CX_ELMNT)) == NULL)
+            goto done;
+        wh = NULL;
+        if (clixon_resource_check(h, &wh, clixon_plugin_name_get(cp), __func__) < 0)
+            goto done;
+        if (fn(h, nsc, xpath, x) < 0){
+            if (clixon_resource_check(h, &wh, clixon_plugin_name_get(cp), __func__) < 0)
+                goto done;
+            if (clixon_err_category() < 0)
+                clixon_log(h, LOG_WARNING, "%s: Internal error: Stateonly callback in plugin: %s returned -1 but did not make a clixon_err call",
+                           __func__, clixon_plugin_name_get(cp));
+            goto fail;  /* Dont quit here on user callbacks */
+        }
+        if (clixon_resource_check(h, &wh, clixon_plugin_name_get(cp), __func__) < 0)
+            goto done;
+    }
+    if (xp && x){
+        *xp = x;
+        x = NULL;
+    }
+    retval = 1;
+ done:
+    if (x)
+        xml_free(x);
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
+/*! Go through all backend system-only callbacks and collect config data
+ *
+ * @param[in]     h       clicon handle
+ * @param[in]     yspec   Yang spec
+ * @param[in]     nsc     Namespace context
+ * @param[in]     xpath   String with XPATH syntax. or NULL for all
+ * @param[in,out] xret    Config XML tree is merged with existing tree.
+ * @retval        1       OK
+ * @retval        0       Callback failed (xret set with netconf-error)
+ * @retval       -1       Error
+ * @note xret can be replaced in this function
+ */
+int
+clixon_plugin_system_only_all(clixon_handle   h,
+                              yang_stmt      *yspec,
+                              cvec           *nsc,
+                               char          *xpath,
+                              cxobj         **xret)
+{
+    int              retval = -1;
+    cxobj           *x = NULL;
+    clixon_plugin_t *cp = NULL;
+    cbuf            *cberr = NULL;
+    cxobj           *xerr = NULL;
+    int              ret;
+
+    clixon_debug(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, "");
+    while ((cp = clixon_plugin_each(h, cp)) != NULL) {
+        if ((ret = clixon_plugin_system_only_one(cp, h, nsc, xpath, &x)) < 0)
+            goto done;
+        if (ret == 0){
+            if ((cberr = cbuf_new()) == NULL){
+                clixon_err(OE_UNIX, errno, "cbuf_new");
+                goto done;
+            }
+            /* error reason should be in clixon_err_reason */
+            cprintf(cberr, "Internal error, system-only callback in plugin %s returned invalid XML: %s",
+                    clixon_plugin_name_get(cp), clixon_err_reason());
+            if (netconf_operation_failed_xml(&xerr, "application", cbuf_get(cberr)) < 0)
+                goto done;
+            xml_free(*xret);
+            *xret = xerr;
+            xerr = NULL;
+            goto fail;
+        }
+        if (x == NULL)
+            continue;
+        if (xml_child_nr(x) == 0){
+            xml_free(x);
+            x = NULL;
+            continue;
+        }
+        clixon_debug_xml(CLIXON_DBG_BACKEND | CLIXON_DBG_DETAIL, x, "%s SYSTEM-ONLY:", clixon_plugin_name_get(cp));
+        /* XXX: ret == 0 invalid yang binding should be handled as internal error */
+        if ((ret = xml_bind_yang(h, x, YB_MODULE, yspec, 0, &xerr)) < 0)
+            goto done;
+        if (ret == 0){
+            if (clixon_netconf_internal_error(xerr,
+                                              ". Internal error, system-only callback returned invalid XML from plugin: ",
+                                              clixon_plugin_name_get(cp)) < 0)
+                goto done;
+            xml_free(*xret);
+            *xret = xerr;
+            xerr = NULL;
+            goto fail;
+        }
+        if (xml_sort_recurse(x) < 0)
+            goto done;
+        /* Remove global defaults and empty non-presence containers */
+        if (xml_default_nopresence(x, 2, 0) < 0)
+            goto done;
+        if (xpath_first(x, nsc, "%s", xpath) != NULL){
+            if ((ret = netconf_trymerge(x, yspec, xret)) < 0)
+                goto done;
+            if (ret == 0)
+                goto fail;
+        }
+        if (x){
+            xml_free(x);
+            x = NULL;
+        }
+    } /* while plugin */
+    retval = 1;
+ done:
+    if (xerr)
+        xml_free(xerr);
+    if (cberr)
+        cbuf_free(cberr);
+    if (x)
+        xml_free(x);
+    return retval;
+ fail:
+    retval = 0;
+    goto done;
+}
+
 /*! Call plugin YANG schema patch
  *
  * @param[in]  cp      Plugin handle
@@ -946,16 +1114,16 @@ clixon_plugin_yang_patch_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_yang_patch) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h, ymod) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: Yang patch callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -1022,16 +1190,16 @@ clixon_plugin_errmsg_one(clixon_plugin_t     *cp,
 
     if ((fn = cp->cp_api.ca_errmsg) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h, fn0, line, type, category, suberr, xerr, format, ap, cbmsg) < 0) {
             if (clixon_err_category() < 0)
-                clixon_log(h, LOG_WARNING, "%s: Internal error: Logmsg callback in plugin: %s returned -1 but did not make a clixon_err call", 
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                clixon_log(h, LOG_WARNING, "%s: Internal error: Logmsg callback in plugin: %s returned -1 but did not make a clixon_err call",
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -1102,16 +1270,16 @@ clixon_plugin_version_one(clixon_plugin_t *cp,
 
     if ((fn = cp->cp_api.ca_version) != NULL){
         wh = NULL;
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
         if (fn(h, f) < 0) {
             if (clixon_err_category() < 0)
                 clixon_log(h, LOG_WARNING, "%s: Internal error: version callback in plugin: %s returned -1 but did not make a clixon_err call",
-                           __FUNCTION__, cp->cp_name);
-            clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__);
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
             goto done;
         }
-        if (clixon_resource_check(h, &wh, cp->cp_name, __FUNCTION__) < 0)
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
             goto done;
     }
     retval = 0;
@@ -1135,6 +1303,74 @@ clixon_plugin_version_all(clixon_handle h,
     cp = NULL;
     while ((cp = clixon_plugin_each(h, cp)) != NULL) {
         if (clixon_plugin_version_one(cp, h, f) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Call user-defined callback in one plugin
+ *
+ * @param[in]  cp    Plugin handle
+ * @param[in]  h     Clixon handle
+ * @param[in]  type  User-defined type
+ * @param[in]  xn    XML tree
+ * @param[in]  arg   User-defined argument
+ * @retval     0     OK
+ * @retval    -1     Error
+ */
+int
+clixon_plugin_userdef_one(clixon_plugin_t *cp,
+                          clixon_handle    h,
+                          int              type,
+                          cxobj           *xn,
+                          void            *arg)
+{
+    int           retval = -1;
+    plguserdef_t *fn;
+    void         *wh = NULL;
+
+    if ((fn = cp->cp_api.ca_userdef) != NULL){
+        wh = NULL;
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
+            goto done;
+        if (fn(h, type, xn, arg) < 0) {
+            if (clixon_err_category() < 0)
+                clixon_log(h, LOG_WARNING, "%s: Internal error: userdef callback in plugin: %s returned -1 but did not make a clixon_err call",
+                           __func__, cp->cp_name);
+            clixon_resource_check(h, &wh, cp->cp_name, __func__);
+            goto done;
+        }
+        if (clixon_resource_check(h, &wh, cp->cp_name, __func__) < 0)
+            goto done;
+    }
+    retval = 0;
+ done:
+    return retval;
+}
+
+/*! Call user-defined callbacks in all plugins
+ *
+ * @param[in]  h    Clixon handle
+ * @param[in]  type User-defined type
+ * @param[in]  xn   XML tree
+ * @param[in]  arg  User-defined argument
+ * @retval     0    OK
+ * @retval    -1    Error
+ */
+int
+clixon_plugin_userdef_all(clixon_handle h,
+                          int           type,
+                          cxobj        *xn,
+                          void         *arg)
+{
+    int              retval = -1;
+    clixon_plugin_t *cp = NULL;
+
+    cp = NULL;
+    while ((cp = clixon_plugin_each(h, cp)) != NULL) {
+        if (clixon_plugin_userdef_one(cp, h, type, xn, arg) < 0)
             goto done;
     }
     retval = 0;
@@ -1181,7 +1417,7 @@ rpc_callback_register(clixon_handle  h,
                       const char    *ns,
                       const char    *name)
 {
-    rpc_callback_t *rc = NULL;
+    rpc_callback_t       *rc = NULL;
     plugin_module_struct *ms = plugin_module_struct_get(h);
 
     clixon_debug(CLIXON_DBG_RPC, "%s", name);
@@ -1237,6 +1473,7 @@ rpc_callback_delete_all(clixon_handle h)
 
 /*! Search RPC callbacks and invoke if XML match with tag
  *
+ * Also hello messages
  * @param[in]   h       clicon handle
  * @param[in]   xn      Sub-tree (under xorig) at child of rpc: <rpc><xn></rpc>.
  * @param[in]   arg     Domain-speific arg (eg client_entry)
@@ -1280,15 +1517,21 @@ rpc_callback_call(clixon_handle h,
                 ns && rc->rc_namespace &&
                 strcmp(rc->rc_namespace, ns) == 0){
                 wh = NULL;
-                if (clixon_resource_check(h, &wh, rc->rc_name, __FUNCTION__) < 0)
+                if (clixon_resource_check(h, &wh, rc->rc_name, __func__) < 0)
                     goto done;
+                /* This is for callback functions to check if this is part of an
+                 * incoming synchronous RPC (or another event such as timeout
+                 */
+                clicon_data_int_set(h, "clixon-client-rpc", 1);
                 if (rc->rc_callback(h, xe, cbret, arg, rc->rc_arg) < 0){
+                    clicon_data_int_set(h, "clixon-client-rpc", 0);
                     clixon_debug(CLIXON_DBG_RPC, "Error in: %s", rc->rc_name);
-                    clixon_resource_check(h, &wh, rc->rc_name, __FUNCTION__);
+                    clixon_resource_check(h, &wh, rc->rc_name, __func__);
                     goto done;
                 }
+                clicon_data_int_set(h, "clixon-client-rpc", 0);
                 nr++;
-                if (clixon_resource_check(h, &wh, rc->rc_name, __FUNCTION__) < 0)
+                if (clixon_resource_check(h, &wh, rc->rc_name, __func__) < 0)
                     goto done;
                 /* Ensure only one reply: first wins */
                 if (cbuf_len(cbret) > 0)
@@ -1298,6 +1541,7 @@ rpc_callback_call(clixon_handle h,
         } while (rc != ms->ms_rpc_callbacks);
     /* action reply checked in action_callback_call */
     if (nr &&
+        strcmp(name, "hello") != 0 &&
         clicon_option_bool(h, "CLICON_VALIDATE_STATE_XML") &&
         !xml_rpc_isaction(xe)){
         if ((ret = rpc_reply_check(h, name, cbret)) < 0)
@@ -1412,15 +1656,15 @@ action_callback_call(clixon_handle h,
         do {
             if (strcmp(rc->rc_name, name) == 0){
                 wh = NULL;
-                if (clixon_resource_check(h, &wh, rc->rc_name, __FUNCTION__) < 0)
+                if (clixon_resource_check(h, &wh, rc->rc_name, __func__) < 0)
                     goto done;
                 if (rc->rc_callback(h, xa, cbret, arg, rc->rc_arg) < 0){
                     clixon_debug(CLIXON_DBG_RPC, "Error in: %s", rc->rc_name);
-                    clixon_resource_check(h, &wh, rc->rc_name, __FUNCTION__);
+                    clixon_resource_check(h, &wh, rc->rc_name, __func__);
                     goto done;
                 }
                 nr++;
-                if (clixon_resource_check(h, &wh, rc->rc_name, __FUNCTION__) < 0)
+                if (clixon_resource_check(h, &wh, rc->rc_name, __func__) < 0)
                     goto done;
             }
             rc = NEXTQ(rpc_callback_t *, rc);
@@ -1531,11 +1775,10 @@ upgrade_callback_call(clixon_handle h,
                       uint32_t      to,
                       cbuf         *cbret)
 {
-    int                 retval = -1;
-    upgrade_callback_t *uc;
-    int                 nr = 0; /* How many callbacks */
-    int                 ret;
+    int                   retval = -1;
+    upgrade_callback_t   *uc;
     plugin_module_struct *ms = plugin_module_struct_get(h);
+    int                   ret;
 
     if (ms == NULL){
         clixon_err(OE_PLUGIN, EINVAL, "plugin module not initialized");
@@ -1564,7 +1807,6 @@ upgrade_callback_call(clixon_handle h,
                     }
                     goto fail;
                 }
-                nr++;
             }
             uc = NEXTQ(upgrade_callback_t *, uc);
         } while (uc != ms->ms_upgrade_callbacks);
@@ -1592,7 +1834,7 @@ static const map_str2int clixon_auth_type[] = {
 /*! Translate from string to auth-type
  */
 const int
-clixon_auth_type_str2int(char *auth_type)
+clixon_auth_type_str2int(const char *auth_type)
 {
     return clicon_str2int(clixon_auth_type, auth_type);
 }
@@ -1603,6 +1845,207 @@ const char *
 clixon_auth_type_int2str(clixon_auth_type_t auth_type)
 {
     return clicon_int2str(clixon_auth_type, auth_type);
+}
+
+/*! Save an RPC error to be reported by clixon.
+ *
+ * @param[in]  h        Clixon
+ * @param[in]  ns       Namespace.  If NULL the netconf base ns will be used
+ * @param[in]  type     Error type: "rpc", "application" or "protocol"
+ * @param[in]  severity Severity: "error" or "warning"
+ * @param[in]  tag      Error tag, like "invalid-value" or "unknown-attribute"
+ * @param[in]  info     bad-attribute or bad-element xml.  If NULL not included.
+ * @param[in]  fmt      Error message format.  May be NULL.
+ * @retval     0        Success
+ * @retval    -1        Error
+ */
+int
+clixon_plugin_rpc_err(clixon_handle h,
+                      const char *ns,
+                      const char *type,
+                      const char *tag,
+                      const char *info,
+                      const char *severity,
+                      const char *fmt, ...)
+{
+    int retval = -1;
+    int err;
+    cvec *cvv = NULL;
+    cvec *old_cvv = clicon_data_cvec_get(h, "rpc_err");
+
+    cvv = cvec_new(0);
+    if (!cvv)
+        goto done;
+    if (ns) {
+        if (cvec_add_string(cvv, "ns", ns))
+            goto done;
+    }
+    if (cvec_add_string(cvv, "type", type))
+        goto done;
+    if (cvec_add_string(cvv, "tag", tag))
+        goto done;
+    if (info) {
+        if (cvec_add_string(cvv, "info", info))
+            goto done;
+    }
+    if (cvec_add_string(cvv, "severity", severity))
+        goto done;
+    if (fmt) {
+        va_list args;
+        cbuf *cb;
+
+        cb = cbuf_new();
+        if (!cb)
+            goto done;
+        va_start(args, fmt);
+        err = vcprintf(cb, fmt, args);
+        va_end(args);
+        if (err < 0) {
+            cbuf_free(cb);
+            goto done;
+        }
+        cvec_add_string(cvv, "message", cbuf_get(cb));
+        cbuf_free(cb);
+    }
+
+    err = clicon_data_cvec_set(h, "rpc_err", cvv);
+    if (err)
+        goto done;
+
+    retval = 0;
+
+ done:
+    if (retval && cvv)
+        cvec_free(cvv);
+    if (!retval && old_cvv)
+        cvec_free(old_cvv);
+    return retval;
+}
+
+/*! Frees memory associated with clixon_rpc_err().
+ *
+ * @param[in]  h        Clixon
+ */
+static void
+clixon_plugin_rpc_err_exit(clixon_handle h)
+{
+    cvec *cvv = clicon_data_cvec_get(h, "rpc_err");
+
+    clicon_ptr_del(h, "rpc_err");
+    cvec_free(cvv);
+}
+
+/*! Returns if the rpc error has already been set.
+ *
+ * @param[in]  h        Clixon
+ *
+ * @retval     0        The rpc error is not set
+ * @retval     1        The rpc error is set
+ */
+int
+clixon_plugin_rpc_err_set(clixon_handle h)
+{
+    return clicon_data_cvec_get(h, "rpc_err") != NULL;
+}
+
+static int
+netconf_gen_rpc_err(clixon_handle h, cbuf *cbret)
+{
+    cvec *cvv = clicon_data_cvec_get(h, "rpc_err");
+    int retval;
+
+    /* Delete the pointer so the cvec doesn't get freed. */
+    clicon_ptr_del(h, "rpc_err");
+    retval = netconf_common_rpc_err(cbret,
+                                    cvec_find_str(cvv, "ns"),
+                                    cvec_find_str(cvv, "type"),
+                                    cvec_find_str(cvv, "tag"),
+                                    cvec_find_str(cvv, "severity"),
+                                    cvec_find_str(cvv, "info"),
+                                    cvec_find_str(cvv, "message"));
+    cvec_free(cvv);
+
+    return retval;
+}
+
+static int
+netconf_gen_rpc_err_xml(clixon_handle h, cxobj **xret)
+{
+    cvec *cvv = clicon_data_cvec_get(h, "rpc_err");
+    int retval;
+
+    /* Delete the pointer so the cvec doesn't get freed. */
+    clicon_ptr_del(h, "rpc_err");
+    retval = netconf_common_rpc_err_xml(xret,
+                                        cvec_find_str(cvv, "ns"),
+                                        cvec_find_str(cvv, "type"),
+                                        cvec_find_str(cvv, "tag"),
+                                        cvec_find_str(cvv, "severity"),
+                                        NULL,
+                                        cvec_find_str(cvv, "info"),
+                                        cvec_find_str(cvv, "message"));
+    cvec_free(cvv);
+
+    return retval;
+}
+
+/*! Report an error from a plugin.
+ *
+ * @param[in]  h      Clixon
+ * @param[out] cbret  CLIgen buffer w error stmt if retval = 0
+ * @retval     0      Success
+ * @retval    -1      Error
+ */
+int
+clixon_plugin_report_err(clixon_handle h,
+                         cbuf *cbret)
+{
+    int ret;
+
+    if (clixon_plugin_rpc_err_set(h)) {
+        if ((ret = netconf_gen_rpc_err(h, cbret)) < 0)
+            return ret;
+    } else if ((ret = netconf_operation_failed(cbret, "application", "%s",
+                                               clixon_err_reason())) < 0) {
+        return ret;
+    }
+
+    return 0;
+}
+
+/*! Report an error from a plugin.
+ *
+ * @param[in]  h     Clixon
+ * @param[out] xret  Error XML tree. Free with xml_free after use
+ * @retval     0     Success
+ * @retval    -1     Error
+ */
+int
+clixon_plugin_report_err_xml(clixon_handle h,
+                             cxobj       **xret,
+                             const char   *err,
+                             ...)
+{
+    int ret = -1;
+    cbuf *cberr;
+    va_list ap;
+
+    if (clixon_plugin_rpc_err_set(h)) {
+        ret = netconf_gen_rpc_err_xml(h, xret);
+    } else {
+        if ((cberr = cbuf_new()) == NULL) {
+            clixon_err(OE_UNIX, errno, "cbuf_new");
+            goto done;
+        }
+        va_start(ap, err);
+        vcprintf(cberr, err, ap);
+        ret = netconf_operation_failed_xml(xret, "application",
+                                           cbuf_get(cberr));
+        cbuf_free(cberr);
+    }
+
+done:
+    return ret;
 }
 
 /*! Initialize plugin module by creating a handle holding plugin and callback lists
@@ -1656,5 +2099,7 @@ clixon_plugin_module_exit(clixon_handle h)
         free(ph);
         plugin_module_struct_set(h, NULL);
     }
+    /* Free memory associated with plugin_rpc_err() */
+    clixon_plugin_rpc_err_exit(h);
     return 0;
 }

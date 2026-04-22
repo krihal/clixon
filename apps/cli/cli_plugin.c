@@ -288,11 +288,11 @@ clispec_load_file(clixon_handle h,
                    filename, plgnam, plgnam);
         goto done;
     }
-     if (cligen_expandv_str2fn(pt, (expandv_str2fn_t*)clixon_str2fn, handle) < 0)
-         goto done;
-     /* Variable translation functions */
-     if (cligen_translate_str2fn(pt, (translate_str2fn_t*)clixon_str2fn, handle) < 0)
-         goto done;
+    if (cligen_expand_str2fn(pt, (expand_str2fn_t*)clixon_str2fn, handle) < 0)
+        goto done;
+    /* Variable translation functions */
+    if (cligen_translate_str2fn(pt, (translate_str2fn_t*)clixon_str2fn, handle) < 0)
+        goto done;
 
     /* Make sure we have a syntax mode specified */
     if (mode == NULL || strlen(mode) < 1) { /* may be null if not given in file */
@@ -303,7 +303,7 @@ clispec_load_file(clixon_handle h,
         }
     }
     /* Find all modes in CLICON_MODE string: where to append the pt syntax tree */
-    if ((vec = clicon_strsep(mode, ":", &nvec)) == NULL)
+    if ((vec = clixon_strsep1(mode, ":", &nvec)) == NULL)
         goto done;
 
     if (nvec == 1 && strcmp(vec[0], "*") == 0){
@@ -335,7 +335,7 @@ clispec_load_file(clixon_handle h,
                     goto done;
                 }
                 cv_string_set(cv, name);
-                if (cvec_append_var(modes, cv) < 0){
+                if (NULL == cvec_append_var(modes, cv)){
                     clixon_err(OE_UNIX, errno, "cvec_append_var");
                     goto done;
                 }
@@ -359,7 +359,7 @@ clispec_load_file(clixon_handle h,
     }
     cligen_parsetree_free(pt, 1);
     retval = 0;
-done:
+ done:
     if (cvv)
         cvec_free(cvv);
     if (vec)
@@ -417,10 +417,10 @@ clispec_load(clixon_handle h)
             goto done;
         /* Load the syntax parse trees into cli_syntax stx structure */
         for (i = 0; i < ndp; i++) {
-            clixon_debug(CLIXON_DBG_CLI, "Loading clispec syntax: '%s/%s'",
-                         clispec_dir, dp[i].d_name);
             if (clispec_load_file(h, dp[i].d_name, clispec_dir, ptall, modes) < 0)
                 goto done;
+            clixon_debug(CLIXON_DBG_CLI, "Loaded clispec syntax: '%s/%s'",
+                         clispec_dir, dp[i].d_name);
         }
     }
     /* Were any syntax modes successfully loaded? If not, leave */
@@ -453,7 +453,6 @@ clispec_load(clixon_handle h)
                 goto done;
     }
  ok:
-    /* All good. We can now proudly return a new group */
     retval = 0;
 done:
     cligen_parsetree_free(ptall, 1);
@@ -527,7 +526,6 @@ clicon_parse(clixon_handle  h,
 {
     int               retval = -1;
     char             *modename;
-    int               ret;
     parse_tree       *pt;     /* Orig */
     cg_obj           *match_obj = NULL;
     cvec             *cvv = NULL;
@@ -535,6 +533,7 @@ clicon_parse(clixon_handle  h,
     char             *reason = NULL;
     cligen_handle     ch;
     pt_head          *ph;
+    int               ret;
 
     ch = cli_cligen(h);
     if (clixon_logflags_get()&CLIXON_LOG_STDOUT)
@@ -571,6 +570,8 @@ clicon_parse(clixon_handle  h,
             }
             cli_output_reset();
             if (!cligen_exiting(ch)) {
+                if (hist_expand_callback(ch, cmd, cvv) < 0)
+                    goto done;
                 clixon_err_reset();
                 if ((ret = cligen_eval(ch, match_obj, cvv)) < 0) {
                     cli_handler_err(stdout);
@@ -613,9 +614,9 @@ done:
  */
 static char *
 cli_prompt_get(clixon_handle h,
-               char         *fmt)
+               const char   *fmt)
 {
-    char   *s = fmt;
+    const char *s = fmt;
     char    hname[1024];
     char    tty[32];
     char   *tmp;
@@ -624,6 +625,10 @@ cli_prompt_get(clixon_handle h,
     char   *promptstr = NULL;
     char   *str0;
 
+    if (fmt == NULL){
+        clixon_err(OE_UNIX, EINVAL, "fmt is NULL");
+        goto done;
+    }
     if ((cb = cbuf_new()) == NULL){
         clixon_err(OE_XML, errno, "cbuf_new");
         goto done;
@@ -796,4 +801,3 @@ cli_syntax_mode(clixon_handle h)
         return NULL;
     return cligen_ph_name_get(ph);
 }
-
